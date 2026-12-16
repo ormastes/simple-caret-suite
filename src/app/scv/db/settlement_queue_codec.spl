@@ -89,21 +89,124 @@ fn _queue_item_bytes(item: DbSettlementWorkItem, paged: bool) -> Result<[u8], te
     if paged: payload = payload + paged_bytes
     Ok(db_frame(109u8, payload))
 
+# Per-item memos (lockless, interpreter-proven; contract: db_signature_memo.spl).
+# Every canonical check still runs on every operation: the whole-queue
+# encode(decode(x)) == x comparison, the two-pass error order and every error
+# code are unchanged. A memo only skips recomputing a pure function whose complete
+# input is exactly equal to one already computed successfully.
+# - Encode memo: key (item, paged) by deep equality (batch_id pre-check), value the
+#   encoded item frame. Entries come only from a real _queue_item_bytes success.
+# - Decode memo: key the exact item payload + paged, value the decoded item. An
+#   entry is stored only after a real decode whose canonical re-encode equals the
+#   frame; it is never seeded from commit-side values (encode is not injective).
+# Both hold at most 64 entries (the queue maximum) and are replaced, never edited
+# in place. One pass rebuilds each list once: entries this pass used move to the
+# newest end, so a full 64-item queue never evicts its own live items.
+struct _DbQueueEncodeMemo:
+    item: DbSettlementWorkItem
+    paged: bool
+    bytes: [u8]
+
+struct _DbQueueDecodeMemo:
+    payload: [u8]
+    paged: bool
+    item: DbSettlementWorkItem
+
+var _db_queue_encode_memo: [_DbQueueEncodeMemo] = []
+var _db_queue_decode_memo: [_DbQueueDecodeMemo] = []
+var _scv_telem_queue_item_encodes_v1: i64 = 0
+var _scv_telem_queue_item_decodes_v1: i64 = 0
+
+fn db_settlement_queue_telemetry_reset_v1():
+    _scv_telem_queue_item_encodes_v1 = 0
+    _scv_telem_queue_item_decodes_v1 = 0
+
+fn db_settlement_queue_item_encodes_v1() -> i64:
+    _scv_telem_queue_item_encodes_v1
+
+fn db_settlement_queue_item_decodes_v1() -> i64:
+    _scv_telem_queue_item_decodes_v1
+
+fn _queue_encode_memo_find(memo: [_DbQueueEncodeMemo], item: DbSettlementWorkItem, paged: bool) -> i64:
+    var index = 0
+    for entry in memo:
+        if entry.paged == paged and entry.item.patch.batch_id == item.patch.batch_id and entry.item == item: return index
+        index = index + 1
+    -1
+
+fn _queue_decode_memo_find(memo: [_DbQueueDecodeMemo], payload: [u8], paged: bool) -> i64:
+    var index = 0
+    for entry in memo:
+        if entry.paged == paged and entry.payload == payload: return index
+        index = index + 1
+    -1
+
+fn _queue_encode_memo_retain(memo: [_DbQueueEncodeMemo], used: [_DbQueueEncodeMemo], hits: [i64]):
+    var older: [_DbQueueEncodeMemo] = []
+    for index in 0..memo.len():
+        if not hits.contains(index): older.push(memo[index])
+    val room = if used.len() < 64: 64 - used.len() else: 0
+    val skip = if older.len() > room: older.len() - room else: 0
+    var retained: [_DbQueueEncodeMemo] = []
+    for index in skip..older.len(): retained.push(older[index])
+    val used_skip = if used.len() > 64: used.len() - 64 else: 0
+    for index in used_skip..used.len(): retained.push(used[index])
+    _db_queue_encode_memo = retained
+
+fn _queue_decode_memo_retain(memo: [_DbQueueDecodeMemo], used: [_DbQueueDecodeMemo], hits: [i64]):
+    var older: [_DbQueueDecodeMemo] = []
+    for index in 0..memo.len():
+        if not hits.contains(index): older.push(memo[index])
+    val room = if used.len() < 64: 64 - used.len() else: 0
+    val skip = if older.len() > room: older.len() - room else: 0
+    var retained: [_DbQueueDecodeMemo] = []
+    for index in skip..older.len(): retained.push(older[index])
+    val used_skip = if used.len() > 64: used.len() - 64 else: 0
+    for index in used_skip..used.len(): retained.push(used[index])
+    _db_queue_decode_memo = retained
+
 fn db_settlement_queue_encode(queue: DbSettlementQueue) -> Result<text, text>:
     if queue.items.len() > 64: return Err("SCVDB_QUEUE_BACKPRESSURE")
     if not _queue_hex(queue.context_digest, 64): return Err("SCVDB_QUEUE_CONTEXT")
     var payload = db_canonical_text(queue.context_digest)?
     var seen: [text] = []
     val paged = queue.items.len() > 0 and queue.items[0].patch.reducer_revision == "scv-merkle-reducer-v1"
+    val memo = _db_queue_encode_memo
+    var used: [_DbQueueEncodeMemo] = []
+    var hits: [i64] = []
     for item in queue.items:
         if seen.contains(item.patch.batch_id): return Err("SCVDB_QUEUE_DUPLICATE")
         seen.push(item.patch.batch_id)
-        payload = payload + _queue_item_bytes(item, paged)?
+        val slot = _queue_encode_memo_find(memo, item, paged)
+        if slot >= 0:
+            hits.push(slot)
+            used.push(memo[slot])
+            payload = payload + memo[slot].bytes
+        else:
+            _scv_telem_queue_item_encodes_v1 = _scv_telem_queue_item_encodes_v1 + 1
+            val item_bytes = _queue_item_bytes(item, paged)?
+            used.push(_DbQueueEncodeMemo(item: item, paged: paged, bytes: item_bytes))
+            payload = payload + item_bytes
         if payload.len() > 8388500: return Err("SCVDB_QUEUE_BACKPRESSURE")
+    _queue_encode_memo_retain(memo, used, hits)
     val prefix = if paged: "SCVDB-SETTLEMENT-WORK-v2\n" else: "SCVDB-SETTLEMENT-WORK-v1\n"
     val encoded = prefix + db_snapshot_hex(db_domain_bytes(if paged: "settlement-work-paged-v2" else: "settlement-work", db_frame(110u8, payload))?) + "\n"
     if encoded.len() > 16777216: return Err("SCVDB_QUEUE_BACKPRESSURE")
     Ok(encoded)
+
+# Real (memo-miss) decode of one item payload.
+fn _queue_decode_item(frame_payload: [u8], paged: bool) -> Result<DbSettlementWorkItem, text>:
+    val parts = db_read_children(frame_payload)?
+    if parts.len() != (if paged: 9 else: 8) or parts[4].tag != 4u8: return Err("SCVDB_QUEUE_ENCODING")
+    var journal: DbSettlementJournal? = None
+    var paged_journal: DbPagedSettlementJournal? = None
+    if parts[3].tag == 3u8: journal = Some(db_settlement_journal_decode(db_read_text(parts[3])?)?)
+    elif parts[3].tag != 0u8 or parts[3].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
+    if paged:
+        if parts[8].tag == 3u8: paged_journal = Some(db_paged_settlement_journal_decode(db_read_text(parts[8])?)?)
+        elif parts[8].tag != 0u8 or parts[8].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
+    _scv_telem_queue_item_decodes_v1 = _scv_telem_queue_item_decodes_v1 + 1
+    Ok(DbSettlementWorkItem(patch: db_patch_decode(db_read_text(parts[0])?)?, phase: db_read_text(parts[1])?, attempts: db_read_unsigned(parts[2])?, journal: journal, paged_journal: paged_journal, candidate_commit: validated_utf8_bytes_to_text_linear(parts[4].payload)?, observed_index_head: db_read_text(parts[5])?, last_error: db_read_text(parts[6])?, preparation_structure: db_read_text(parts[7])?))
 
 fn db_settlement_queue_decode(encoded: text) -> Result<DbSettlementQueue, text>:
     if encoded.len() > 16777216: return Err("SCVDB_QUEUE_BACKPRESSURE")
@@ -120,22 +223,43 @@ fn db_settlement_queue_decode(encoded: text) -> Result<DbSettlementQueue, text>:
     val fields = db_read_children(frame.payload)?
     if fields.len() == 0 or fields.len() > 65: return Err("SCVDB_QUEUE_ENCODING")
     var items: [DbSettlementWorkItem] = []
+    val memo = _db_queue_decode_memo
+    var used: [_DbQueueDecodeMemo] = []
+    var hits: [i64] = []
+    var fresh: [bool] = []
     for index in 1..fields.len():
         if fields[index].tag != 109u8: return Err("SCVDB_QUEUE_ENCODING")
-        val parts = db_read_children(fields[index].payload)?
-        if parts.len() != (if paged: 9 else: 8) or parts[4].tag != 4u8: return Err("SCVDB_QUEUE_ENCODING")
-        var journal: DbSettlementJournal? = nil
-        var paged_journal: DbPagedSettlementJournal? = nil
-        if parts[3].tag == 3u8: journal = Some(db_settlement_journal_decode(db_read_text(parts[3])?)?)
-        elif parts[3].tag != 0u8 or parts[3].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
-        if paged:
-            if parts[8].tag == 3u8: paged_journal = Some(db_paged_settlement_journal_decode(db_read_text(parts[8])?)?)
-            elif parts[8].tag != 0u8 or parts[8].payload.len() != 0: return Err("SCVDB_QUEUE_ENCODING")
-        items.push(DbSettlementWorkItem(patch: db_patch_decode(db_read_text(parts[0])?)?, phase: db_read_text(parts[1])?, attempts: db_read_unsigned(parts[2])?, journal: journal, paged_journal: paged_journal, candidate_commit: validated_utf8_bytes_to_text_linear(parts[4].payload)?, observed_index_head: db_read_text(parts[5])?, last_error: db_read_text(parts[6])?, preparation_structure: db_read_text(parts[7])?))
+        val slot = _queue_decode_memo_find(memo, fields[index].payload, paged)
+        if slot >= 0:
+            hits.push(slot)
+            used.push(memo[slot])
+            fresh.push(false)
+            items.push(memo[slot].item)
+        else:
+            val item = _queue_decode_item(fields[index].payload, paged)?
+            used.push(_DbQueueDecodeMemo(payload: fields[index].payload, paged: paged, item: item))
+            fresh.push(true)
+            items.push(item)
     val queue = DbSettlementQueue(context_digest: db_read_text(fields[0])?, items: items)
     if db_settlement_queue_encode(queue)? != encoded: return Err("SCVDB_QUEUE_NONCANONICAL")
+    # Remember a freshly decoded item only now that it round-tripped exactly.
+    val enc_memo = _db_queue_encode_memo
+    var verified: [_DbQueueDecodeMemo] = []
+    for position in 0..used.len():
+        if not fresh[position]:
+            verified.push(used[position])
+        else:
+            val slot = _queue_encode_memo_find(enc_memo, used[position].item, paged)
+            var item_bytes: [u8] = []
+            if slot >= 0: item_bytes = enc_memo[slot].bytes
+            else:
+                val recomputed = _queue_item_bytes(used[position].item, paged)
+                if recomputed.is_ok(): item_bytes = recomputed.unwrap()
+            if item_bytes == db_frame(109u8, used[position].payload): verified.push(used[position])
+    _queue_decode_memo_retain(memo, verified, hits)
     Ok(queue)
 
 export DbSettlementWorkItem, DbSettlementQueue, DbSettlementQueueView
 export db_settlement_queue_context, db_settlement_queue_structure, db_settlement_queue_encode, db_settlement_queue_decode
 export db_settlement_work_receipt
+export db_settlement_queue_telemetry_reset_v1, db_settlement_queue_item_encodes_v1, db_settlement_queue_item_decodes_v1
