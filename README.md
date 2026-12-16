@@ -47,3 +47,23 @@ Example compile command from installed SDK root (`$SDK_ROOT`):
 ```
 
 > **Phase 2 Note:** Phase-3b `native-build` enforces `SCV-E-ADMISSION` (`source-inventory-scope-unsupported`) on external checkouts outside `ormastes/simple`, and full `main.spl` native builds depend on extracting shared SDK contracts (`version_manifest.spl`, `email_config_sdn.spl`, `distributed_grant_verification_v2.spl`, `multimodal_*`, and `compiler.driver.scv.*` boundaries) before legacy deletion in Phase 2.
+
+## Visual Gallery
+
+All captures are `1280x800` Pure-Simple Engine2D renders featuring bespoke `studio_icon_catalog_v2` icons (`caret_suite`, `devhub`, `orchestrator`, `smux`, `scv`), `100%` opaque content wells with `0px` interior blur, closed-form DHO spring physics (`85-185ms` settle, `0%` opacity overshoot), and WCAG AAA body contrast (`>= 16.5:1`).
+
+### Caret Suite & DevHub
+
+| Theme | Preview |
+|---|---|
+| **Liquid Dark** | ![Caret Suite and DevHub Liquid Dark](doc/screenshots/caret_devhub_liquid_dark.png) |
+| **Aqua Light** | ![Caret Suite and DevHub Aqua Light](doc/screenshots/caret_devhub_aqua_light.png) |
+| **Aqua Dark** | ![Caret Suite and DevHub Aqua Dark](doc/screenshots/caret_devhub_aqua_dark.png) |
+
+### Orchestrator & Smux Multiplexer
+
+| Theme | Preview |
+|---|---|
+| **Liquid Dark** | ![Orchestrator and Smux Liquid Dark](doc/screenshots/orchestrator_smux_liquid_dark.png) |
+| **Aqua Light** | ![Orchestrator and Smux Aqua Light](doc/screenshots/orchestrator_smux_aqua_light.png) |
+
