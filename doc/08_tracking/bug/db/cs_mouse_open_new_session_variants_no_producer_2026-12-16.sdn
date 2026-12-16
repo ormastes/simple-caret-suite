@@ -1,10 +1,11 @@
 strings |id, value|
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    cs_mouse_open_new_session_variants_no_producer_2026-12-16, P3, open, "OpenNewSession/OpenHostPicker mouse actions have no producer in cs: layout emits no controls, a click cannot open the new-session dialog or host picker", src/app/llm_caret/workbench/mouse_router.spl, 49, test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl, 2026-12-16, 2026-12-16, true
+    cs_mouse_open_new_session_variants_no_producer_2026-12-16, P3, fix-implemented-verification-pending, "OpenNewSession/OpenHostPicker mouse actions have no producer in cs: layout emits no controls, a click cannot open the new-session dialog or host picker", src/app/llm_caret/workbench/mouse_router.spl, 49, test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl, 2026-12-16, 2026-12-16, true
 
 bug_investigation_logs |bug_id, line_num, content|
     cs_mouse_open_new_session_variants_no_producer_2026-12-16, 0, "2026-12-16 lane R3: only fixtures build these actions (cso_03 :119,:125; cso_08 :190); _cs_live_layout_snapshot returns controls []. Fix = header affordance or remove variants + fixtures."
+    cs_mouse_open_new_session_variants_no_producer_2026-12-16, 1, "2026-12-16 lane T2 fix (ormastes/simple#17868): cs_header_buttons (cs_dashboard.spl) draws [+new] [hosts] right-anchored on header row 0 (both >=60 cols, [+new] only 30..59, none <30); _cs_live_layout_snapshot maps them to CaretHitControlV1 topbar:new_session/topbar:host_picker; cs_main mouse match opens the launcher/picker via _cs_modal_open. Evidence: cs_main_spec header-click block 22/22; cs_launch_dialogs_pty_spec SGR click scenario."
 
 bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
     cs_mouse_open_new_session_variants_no_producer_2026-12-16, 3, "needs a visible header affordance and hit controls in the live layout", 2026-12-16, laner3
