@@ -1,0 +1,36 @@
+# Tracking DB Migration Manifest (simple-caret-suite)
+
+migration_metadata |key, value|
+    destination_repo, https://github.com/ormastes/simple-caret-suite
+    donor_repo, https://github.com/ormastes/simple
+    donor_branch, release/1.0.0
+    donor_sha, a7f8889c39a5d5fd9b37a76ab9a1410e2cac4211
+    migrated_at, 2026-12-16
+    migrated_bugs, 5
+    migrated_todos, 17
+
+migrated_bugs |bug_id, status, severity, source_shard|
+    caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12, verification_pending, P2, doc/08_tracking/bug/db/caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12.sdn
+    caret_linux_podman_launch_no_session_record_2026-11-30, verification_pending, P2, doc/08_tracking/bug/db/caret_linux_podman_launch_no_session_record_2026-11-30.sdn
+    caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10, open, P2, doc/08_tracking/bug/db/caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10.sdn
+    llm_caret_native_closure_admission_2026-08-11, verification_pending, P2, doc/08_tracking/bug/db/llm_caret_native_closure_admission_2026-08-11.sdn
+    llm_strict_host_completion_blockers_2026-06-29, verification_pending, P3, doc/08_tracking/bug/db/llm_strict_host_completion_blockers_2026-06-29.sdn
+
+migrated_todos |todo_id, status, priority, linked_bug_id|
+    42, blocked, P2, 
+    43, blocked, P2, 
+    450, blocked, P2, 
+    451, blocked, P2, 
+    452, blocked, P2, 
+    453, blocked, P3, 
+    454, blocked, P2, 
+    456, blocked, P2, 
+    458, blocked, P2, 
+    459, blocked, P3, 
+    493, blocked, P1, 
+    494, blocked, P2, 
+    888, blocked, P2, 
+    970, open, P3, linux_service_multi_agent_per_incarnation
+    1152, open, P2, caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10
+    1224, open, P2, 
+    1310, open, P2, caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12

@@ -1,0 +1,94 @@
+# Migrated TODO database subset from ormastes/simple (release/1.0.0 @ a7f8889c39a5d5fd9b37a76ab9a1410e2cac4211)
+# Date: 2026-12-16
+
+todos |id, keyword, area, priority, description, file, line, issue, blocked, status, valid|
+    42, TODO, llm-caret, P2, "Delete this EOF ceiling once the fixed seed ships; same workaround as chat_tui.spl and obsolete for the same reason", src/app/llm_caret/cs_main.spl, 40, , "seed-deploy", blocked, true
+    43, TODO, llm-caret, P2, "Delete this EOF ceiling and rely on the loop's existing nil branch once the fixed seed ships; removing it earlier breaks caret on the current binary (doc/08_tracking/bug/seed_interpreter_stdin_read_line_erases_eof_2026-09-06.md)", src/app/llm_caret/chat_tui.spl, 765, , "seed-deploy", blocked, true
+    450, TODO, llm-caret, P2, "CU-001 remote fleet: run caret with LLM_CARET_FLEET_HOSTS=<id>=<user@host>:<snapshot path> against a real ssh host; confirm <host>/<id> agents appear, host kill shows Disconnected/Lost, and reconnect recovers", doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md, 57, , "needs-real-ssh-host | 2026-12-11 Claude host-blocked triage: BLOCKER HOST real remote ssh host. RUN: caret with LLM_CARET_FLEET_HOSTS=ID=USER@HOST:SNAPSHOT_PATH; confirm agents appear, kill shows Disconnected/Lost, reconnect recovers.", blocked, true
+    451, TODO, llm-caret, P2, "CU-017 screen reader: drive the workbench GUI with NVDA or Narrator; confirm roles/aria-labels are read and the aria-live status footer announces changes", doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md, 73, , "needs-human-screen-reader | 2026-12-11 Claude host-blocked triage: BLOCKER HUMAN with NVDA/Narrator on a desktop. RUN: drive the caret workbench GUI; confirm roles/aria-labels read and aria-live footer announces.", blocked, true
+    452, TODO, llm-caret, P2, "CU-017 high-DPI: capture the workbench GUI at 150-200% display scaling (or ?scale=1500); confirm no clipping or blur and attach the screenshot", doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md, 73, , "needs-human-hidpi-display | 2026-12-11 Claude host-blocked triage: BLOCKER HUMAN with 150-200 percent hi-DPI display. RUN: capture caret workbench GUI at that scaling (or ?scale=1500); attach screenshot.", blocked, true
+    453, TODO, llm-caret, P3, "CU-020 Codex skill signal: verify codex_loaded_skill/codex_requested_skills payload shapes against a live Codex session transcript (current shapes are assumed)", doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md, 76, , needs-live-codex-run, blocked, true
+    454, TODO, llm-caret, P2, "CU-018 per-child CPU: run cu018_native_perf_measurement on a binary redeployed with rt_process_last_child_cpu_ms (C+Rust twins landed); expect cpu_ms>=0 row green", doc/03_plan/app/llm_caret/caret_suite_cu_verification_status.md, 33, , needs-runtime-redeploy, blocked, true
+    456, TODO, orchestrator, P2, "BLOCKED: Windows, FreeBSD and VM host rows of the orchestrator and container feature have no hosts; resume per host once provided by running the audit rows through the shared lifecycle specs; see also rows 365 373 374", doc/03_plan/agent_tasks/simple_orchestrator_remote_completion.md, 48, , "no Windows, FreeBSD or VM host available", blocked, true
+    458, TODO, orchestrator, P2, "BLOCKED: operator key-policy enrollment of host_execute_associated_v3, host_agent_cancel_v4, helper-abandon, service-handoff-abandon, remote-run-abandon, retention-release, and out-of-band Linux controller root provisioning; resume by rerunning the signing acceptance specs after enrollment", doc/03_plan/agent_tasks/simple_orchestrator_remote_completion.md, 50, , "needs operator key-policy enrollment", blocked, true
+    459, TODO, orchestrator, P3, "BLOCKED: agent workspace close deferred by owner on 2026-11-19; resume on owner go after verifying the landed agent workspace v2 specs", doc/03_plan/agent_tasks/simple_orchestrator_remote_completion.md, 51, , "deferred by owner 2026-11-19", blocked, true
+    493, TODO, orchestrator, P1, "Native re-qualification of the enrolled-host system specs; owner Linux host operator (root) + bootstrap owner; prereq self-hosted CLI deployed by bootstrap; resume sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>", doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md, 293, , "seed only: provision/startup, V6 attach and installer pending BLOCKED exit 6; enrolled_host_signed_fixture_spec executed=10 passed=7 blocked=3 | 2026-12-11 Claude host-blocked triage: BLOCKER HOST Linux root + QEMU. RUN there: sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs BIN", blocked, true
+    494, TODO, orchestrator, P2, "BLOCKED: produce genuine Windows Controller/Host qualification fixtures (C:/SimpleQualification/controller-host-route-v3.sdn, controller-custody-v3.sdn, host-auth-route-v6.sdn and SIMPLE_WINDOWS_CONTROLLER_PRIVATE_ROOT/CONFIG_FILE/POLICY_FILE) from an installed Windows Controller and live authenticated Host; owner orchestrator Windows verification; consumers controller_host_route_v3/host_authenticated_route_v6/controller_dispatch_canonical_custody_v3/controller_local_root_v3 specs (BLOCKED while absent)", test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl, 3, , "no in-repo producer; needs a real Windows host", blocked, true
+    888, TODO, orchestrator, P2, "Owner claude. Orchestrator/container spec status on the Rust seed (DIAGNOSTIC only, seed is not the product binary), probe 2026-12-05: agent_cli 0/1 failed, agent_linux_request 1/1, agent_placement 0/1 failed, container_execution_v2 8/8, container_exec_v3 8/8, container_exec_installed_v3 4/4, container_primary_attach_v1 5/5, caret_controller_cli_acceptance 0 run 6 blocked, caret_orchestrator_container_agy_acceptance 0 run 2 blocked. Causes (reproduced in the main clone at ec01b85fe68): agent_cli and agent_placement are untracked local fixtures test/fixtures/orchestration/agent_cli_native_probe.spl and agent_placement_native_probe.spl (from the 2026-11-07 verification records) that fail with a semantic error before any example runs, because build_checked_agent_launch_plan_v1 and controller_workload_store_plan_agent_v1 are not defined anywhere in release/1.0.0 src; not assertion failures. Caret agy acceptance is blocked on compiled binaries plus a peer. The Linux container lane is blocked on host userns privilege: owner/host action, no sudo or host sysctl change allowed. Re-run all of these on the P4 binary. Resume: cd /home/yoon/dev/p4rel-lane-20261205; mv build-p4r build-p4r.stopped-1641; rm -f p4r.rc; nohup /bin/bash ./gate_launch.sh p4rel-p4r ./run_p4r.sh > gate_p4r.out 2>&1 & then poll ./waitpoll.sh p4r.rc build-p4r/logs p4rel-p4r (every 30 min). Verify commands: /home/yoon/dev/p4rel-lane-20261205/LANE_NOTES.txt RESUME/VERIFY block (lines 65-77), each under systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0, record sha256 and peak RSS. Retained artifacts: as row 882.", test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_acceptance_spec.spl, 1, , "Needs the P4 binary (TODO 882), a compiled peer for caret agy, and host userns privilege (owner action) for the Linux container lane | 2026-12-08: host-only parts split out and corrected: caret agy acceptance needs a macOS host with Seatbelt (TODO 1095; on this Linux host agy is on PATH and both examples block on the Seatbelt probe); the Linux container lane is host-blocked only for bare rootless runc (TODO 1096), rootless Podman runs here (see TODO 194) | 2026-12-09 macOS M4 26.5: macOS agy+Seatbelt slice verified 2/2 (w2_orch_agy_acc_bin sha256 00d2c072... PASS; SECTION_6_ORCH_AGY PASS).", blocked, true
+    970, TODO, linux, P3, "Qualify Linux service multi-agent incarnation lifecycle [priority untriaged]", doc/08_tracking/todo/linux_service_multi_agent_per_incarnation.md, 3, linux_service_multi_agent_per_incarnation, "2026-12-08 ARM64: Confirmed open — V4 installed Linux service still limits to one agent per incarnation via single workspace-root/service loans.", open, true
+    1152, TODO, windows, P2, "[host: windows] run caret_workbench_e2e_spec on Windows and read the smux_send_text error text the spec now asserts on (PR #16028)", doc/08_tracking/bug/caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10.md, 1, caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10, "2026-12-11 subsystem plan 2: not verifiable on the Linux aarch64 pass host (no windows); registered for a session on that host. See doc/03_plan/release/1.0.0/subsystem2_simpleos_devices_platforms_2026-12-11.md", open, true
+    1224, TODO, app, P2, "Run the WP-11 mail (#16405) and WP-05 adapter (#16399) follow-up specs on the full self-hosted CLI: test/02_integration/app/mail_protocol/mail_fixture_workflow_spec.spl, test/01_unit/lib/smtp/async_header_owner_delegation_spec.spl, test/01_unit/lib/common/ui/access_surface_adapter_spec.spl; both PRs merged before spec execution (re-filed: original todo 1219 row was lost in a tracking merge)", src/app/llm_caret/infra_mail.spl, 1, , "needs the full self-hosted CLI", open, true
+    1310, TODO, caret, P2, "Production mixed-team preflight passed. Resolve missing smux module state _svc in owner snapshot and reset and exercise the full pane lifecycle for kimi and kimi_cli with the intervening Claude fixture. Require both Kimi panes to start via the checked launch plan.", doc/08_tracking/bug/db/caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12.sdn, 4, caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12, , open, true
+
+todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
+
+todo_classification |todo_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    1152, platform_specific, developer_tools.caret, verification, reviewed, test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl, doc/09_report/release/plan10_windows_native_and_vulkan_resolution_report_2026-12-15.md, 2026-12-15, plan10-w5-audit
+    450, environment_specific, developer_tools.caret, verification, reviewed, src/app/llm_caret/workbench/fleet_transport.spl, doc/03_plan/release/1.0.0/qemu_simpleos_riscv_bsd_multiplatform_carbon_review_replan_2026-12-15.md, 2026-12-15, antigravity_rel100_qmp
+    456, multi_platform, developer_tools.caret, verification, reviewed, src/app/orchestrator/remote_build_service_port_v3.spl, doc/03_plan/release/1.0.0/qemu_simpleos_riscv_bsd_multiplatform_carbon_review_replan_2026-12-15.md, 2026-12-15, antigravity_rel100_qmp
+    493, environment_specific, apps.orchestrator, verification, reviewed, scripts/check/check-linux-orchestrator-host-qemu.shs, test/03_system/app/orchestrator/feature/enrolled_host_signed_fixture_spec.spl, 2026-12-15, plan11-triage
+    1224, configuration_specific, developer_tools.caret, verification, reviewed, src/app/llm_caret/infra_mail.spl, test/02_integration/app/mail_protocol/mail_fixture_workflow_spec.spl, 2026-12-15, plan11-wave2-triage
+    1310, common, developer_tools.caret, implementation, reviewed, src/app/llm_caret/agent_plan.spl, doc/08_tracking/bug/db/caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12.sdn; build_checked_agent_launch_plan_v1 at agent_plan.spl:147 lacks product caller and smux _svc state, 2026-12-15, plan11-wave2-triage
+    42, configuration_specific, developer_tools.caret, maintenance, reviewed, src/app/llm_caret/cs_main.spl, src/app/llm_caret/cs_main.spl:115; TODO marks the blank-line/EOF spin ceiling as blocked on the fixed seed rt_stdin_read_line deploy., 2026-12-15, plan11-wave2-triage
+    43, configuration_specific, developer_tools.caret, implementation, reviewed, src/app/llm_caret/chat_tui.spl, src/app/llm_caret/chat_tui.spl; doc/08_tracking/bug/seed_interpreter_stdin_read_line_erases_eof_2026-09-06.md, 2026-12-15, plan11-wave2-triage
+    451, environment_specific, developer_tools.caret, verification, reviewed, src/app/llm_caret/workbench/gui_a11y.spl, doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md; gui_dpi_a11y_spec 12/12 covers markup roles and aria-live only; live NVDA/Narrator desktop run still required., 2026-12-15, plan11-wave2-triage
+    452, environment_specific, developer_tools.caret, verification, reviewed, doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md, doc/03_plan/app/llm_caret/caret_workbench_ui_plan.md, 2026-12-15, plan11-wave2-triage
+    453, configuration_specific, developer_tools.caret, verification, reviewed, src/app/llm_caret/messaging/adapter/agent/hook_bridge.spl, src/app/llm_caret/messaging/adapter/agent/hook_bridge.spl: codex_loaded_skill/codex_requested_skills payload shapes are assumed in Caret hook/observer adapters; needs validation against a live Codex session transcript., 2026-12-15, plan11-wave2-triage
+    454, configuration_specific, developer_tools.caret, verification, reviewed, test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl, doc/03_plan/app/llm_caret/caret_suite_cu_verification_status.md:33; test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl awaits redeployed binary with rt_process_last_child_cpu_ms, 2026-12-15, plan11-wave2-triage
+    458, environment_specific, developer_tools.caret, verification, reviewed, doc/03_plan/agent_tasks/simple_orchestrator_remote_completion.md, doc/03_plan/agent_tasks/simple_orchestrator_remote_completion.md, 2026-12-15, plan11-wave2-triage
+    459, common, developer_tools.caret, verification, reviewed, src/app/llm_caret/agent_workspace.spl, doc/03_plan/agent_tasks/simple_orchestrator_remote_completion.md: row 459 owner-deferred agent workspace close on 2026-11-19; resume on owner go after verifying landed workspace v2 specs., 2026-12-15, plan11-wave2-triage
+    494, platform_specific, apps.orchestrator, verification, reviewed, test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl, test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl, 2026-12-15, plan11-wave2-triage
+    888, configuration_specific, developer_tools.caret, verification, reviewed, test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_acceptance_spec.spl, doc/08_tracking/todo/todo_db.sdn; macOS agy slice 2/2 PASS; P4 binary peer binary and Linux userns remain, 2026-12-15, plan11-wave2-triage
+    970, common, developer_tools, implementation, reviewed, src/app/orchestrator/agent_run_admission_v1.spl, doc/08_tracking/todo/linux_service_multi_agent_per_incarnation.md; milestone_0021 DESIGN.md limits one agent per service incarnation via workspace-root and service loans, 2026-12-15, plan11-wave2-triage
+
+todo_effort |todo_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|
+    42, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    43, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    450, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    451, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    452, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    453, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    454, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    456, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    458, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    459, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    493, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    494, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    888, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    970, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    1152, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    1224, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
+    1310, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-14, codex-rel100
+
+todo_acceptance |todo_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+
+todo_acceptance_receipts |todo_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+
+todo_disposition |todo_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+
+todo_scope_selectors |todo_id, group_id, dimension, value|
+    1152, primary, host_os, windows
+    450, primary, environment, ssh_fleet
+    456, primary, target_os, freebsd
+    456, primary, host_os, windows
+    456, primary, host_os, macos
+    493, primary, host_os, linux
+    493, primary, target_arch, aarch64
+    493, primary, environment, qemu
+    1224, primary, stage, stage4
+    42, primary, stage, seed
+    42, primary, execution, interpreter
+    43, primary, stage, seed
+    451, primary, host_os, windows
+    451, primary, provider, nvda
+    452, primary, environment, human_hidpi_display
+    453, primary, provider, codex
+    454, primary, execution, native
+    458, primary, environment, operator_key_enrollment
+    494, primary, host_os, windows
+    888, primary, stage, stage4
+
+todo_blockers |todo_id, blocker_id, kind, target_ref, resume_condition, recorded_at|
+    450, qmp_w3_blk_450, cross_host, src/app/llm_caret/workbench/fleet_transport.spl, Collect native Windows/macOS/FreeBSD/Linux or SSH fleet host receipts (D-prerequisite-classify), 2026-12-15
+    456, qmp_w3_blk_456, cross_host, src/app/orchestrator/remote_build_service_port_v3.spl, Collect native Windows/macOS/FreeBSD/Linux or SSH fleet host receipts (D-prerequisite-classify), 2026-12-15
+    1152, blk_todo1152_caret_smux_send_text, dependency, test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl, "Requires native Windows Caret/smux workbench fixture run capturing exact smux_send_text error diagnostic without WSL substitution", 2026-12-15
