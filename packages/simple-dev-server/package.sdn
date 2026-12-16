@@ -1,5 +1,6 @@
 package:
   id: simple-dev-server
+  name: simple-dev-server
   version: 0.1.0
   license: Apache-2.0
   repository: https://github.com/ormastes/simple-caret-suite
