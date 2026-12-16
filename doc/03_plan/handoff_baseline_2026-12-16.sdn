@@ -1,0 +1,53 @@
+# Phase 1 Handoff Baseline — simple-caret-suite (2026-12-16)
+# Schema: ecosystem repo-split Phase 1 baseline (SDN)
+
+baseline:
+  destination_repo: https://github.com/ormastes/simple-caret-suite
+  destination_branch: main
+  donor_repo: https://github.com/ormastes/simple
+  donor_branch: release/1.0.0
+  donor_commit: 8e3dd3504bc1cf4c263bd4ae5073d56bcc874e1e
+  tested_sdk: rc-1.0.0-rc.74
+  tested_target: linux-aarch64
+  native_build_phase2_blocker: "Phase-3b native-build enforces SCV-E-ADMISSION (source-inventory-scope-unsupported) outside ormastes/simple checkout"
+
+suite_components |member_id, src_dir, file_count, entrypoints|
+  simple-caret, src/app/llm_caret, 954, "src/app/llm_caret/main.spl src/app/llm_caret/cs_main.spl"
+  simple-devhub, src/app/devhub, 83, "src/app/devhub/main.spl"
+  simple-scv, src/app/scv, 79, "src/app/scv/main.spl src/app/scv/gateway_main.spl"
+  simple-orchestrator, src/app/orchestrator, 49, "src/app/orchestrator/main.spl"
+  simple-dev-server, src/app/dev_server, 13, "src/app/dev_server/main.spl"
+
+retained_in_simple_boundaries |path, reason|
+  "src/compiler/80.driver/scv (191 files)", "Core compiler SCV stays in ormastes/simple SDK"
+  scripts/bootstrap/stage2-build-input-app-dirs.txt, "Phase 1 keeps devhub/llm_caret/orchestrator/scv in stage2 input list until Phase 2 decoupling"
+  config/build/caret_suite_lib_packs.sdn, "UI/IDE/Caret lib pack graph stays in SDK build config until Phase 2"
+  "bin/{caret,caret_suite,caret_suite.cmd,devhub,devhub.cmd,smux,smux.cmd}", "Kept in ormastes/simple during Phase 1 alongside snapshots in destination bin/"
+
+parent_plans |plan_path|
+  doc/03_plan/infra/ecosystem_presentation/two_phase_repository_split_plan_2026-12-16.md
+  doc/03_plan/infra/ecosystem_presentation/two_phase_repository_split_carbon_review_replan_2026-12-16.md
+  doc/03_plan/release/1.0.0/plan12_p5_app_linux_qemu_bug_todo_closure_2026-12-16.md
+  doc/03_plan/release/1.0.0/caret_suite_tui_and_container_orchestrator_2026-12-14.md
+  doc/03_plan/app/tools/scv_release_1_0_0_completion_master_plan_2026-11-29.md
+  doc/03_plan/app/tools/devhub_multi_target_gateway_plan.md
+
+phase2_coupling_seams |direction, caller_scope, target_module, notes|
+  inbound_to_suite, "src/app/pkg/registry_install_cli.spl + src/app/release/{product_inventory,version_authority,windows_package_artifacts}.spl", src/app/devhub/version_manifest.spl, "251 lines; extract shared version_manifest into src/lib/ or src/app/common/"
+  inbound_to_suite, src/app/mail_credentials/main.spl, src/app/devhub/email_config_sdn.spl, "107 lines; extract shared email_config_sdn helper"
+  inbound_to_suite, "src/app/buildrunner/{remote_authority_v1,remote_container_authority_v2,remote_container_authority_v3,remote_context_v1,unit_offload_cas_v1}.spl", src/app/llm_caret/workbench/distributed_grant_verification_v2.spl, "114 lines; extract distributed grant verification contract into SDK"
+  inbound_to_suite, "src/app/image_to_markdown/* + src/app/spipe/image_read/{action,main}.spl", "src/app/llm_caret/{multimodal_types,image_profile,image_completion,image_format,config}", "Extract multimodal/image config contracts before Phase 2 deletion"
+  inbound_to_suite, src/app/editor/profile_plan.spl, "src/app/llm_caret/workbench/{key_resolver,session_source}", "Extract editor workbench key/session interface"
+  inbound_to_suite, "src/app/cli/{full_tools_dispatch,orchestrator_entry_v1,command_registry,bootstrap_check}.spl + src/compositions/core_host_slim/app/llm_caret/cs_gui_surface.spl", "app.devhub.main / app.orchestrator.* / app.llm_caret", "Switch static dispatch to optional_tool_dispatch_v1 + external packages in Phase 2"
+  outbound_to_compiler, "src/app/scv (65 files, 306 imports)", compiler.driver.scv.*, "Publish/extract SDK SCV contract API or keep compiler bridge in Phase 2"
+  outbound_to_compiler, "src/app/devhub (9 files)", compiler.driver.scv.*, "db_checkpoint, lifecycle.*, distributed_identity*, db_reducer, db_patch, db_identity_resolve"
+  outbound_to_compiler, src/app/llm_caret/finish_review_v1.spl, compiler.semantics.lint.implementation_comment, "1 import; decouple or inline lint check"
+
+sdk_compile_proofs |label, source_path, exit_code, smf_sha256|
+  standalone_suite_check, tests/standalone_suite_check.spl, 0, 0e3c7932ec44a871864060f21c01db56794245fb9f1a91381d15aadb29e24991
+  leaf_llm_caret, src/app/llm_caret/agent_plan.spl, 0, ca49d8c1dfa49fbe8dbbeda8d07d15c481eb5e2d86f83a13c5582835370296e3
+  leaf_scv, src/app/scv/gateway_github_publish_contract_v2.spl, 0, 22bba6b23f1ebd1cd7ec8bb3833e623eed6f0720c81f437c7d613030982da8a5
+  leaf_orchestrator, src/app/orchestrator/caret_session_codec_v1.spl, 0, 94321de3fc449a280f92d736d08ea53c611f89a0be86774eb87e22e26ef171e7
+  leaf_devhub, src/app/devhub/atlassian_site.spl, 0, 03e33f42373c55318c33146c419842311b4bbc68775d63070d177a7f8b75e460
+  leaf_dev_server, src/app/dev_server/types_v1.spl, 0, 004fcb0ebbd58ef47d606a44ac0743b4b8945e806c057fd35273d52f3c0d5b75
+  deliberate_fail, /tmp/repo-split-cohort-caret-20261216/proof-out/deliberate_fail.spl, 1, none

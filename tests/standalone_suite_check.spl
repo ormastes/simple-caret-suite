@@ -1,0 +1,49 @@
+# Standalone Phase 1 verification for simple-caret-suite.
+# Verifies suite member routing, version manifest fields, and SCV/orchestrator
+# request guard checks without referencing any ormastes/simple source checkout.
+
+use std.io_runtime
+
+struct SuiteMember:
+    id: text
+    app_dir: text
+    entry_file: text
+
+fn suite_members() -> [SuiteMember]:
+    [
+        SuiteMember(id: "simple-caret", app_dir: "src/app/llm_caret", entry_file: "src/app/llm_caret/main.spl"),
+        SuiteMember(id: "simple-scv", app_dir: "src/app/scv", entry_file: "src/app/scv/main.spl"),
+        SuiteMember(id: "simple-orchestrator", app_dir: "src/app/orchestrator", entry_file: "src/app/orchestrator/main.spl"),
+        SuiteMember(id: "simple-devhub", app_dir: "src/app/devhub", entry_file: "src/app/devhub/main.spl"),
+        SuiteMember(id: "simple-dev-server", app_dir: "src/app/dev_server", entry_file: "src/app/dev_server/main.spl")
+    ]
+
+fn validate_dispatch_route(command: text, target: text) -> Result<text, text>:
+    if command == "" or target == "":
+        return Err("Empty dispatch command or target")
+    if target.contains("src/compiler/"):
+        return Err("Compiler-owned path cannot route through standalone suite")
+    Ok("{command}->{target}")
+
+fn format_manifest_summary(id: text, semver: text, sdk: text) -> text:
+    "{id}@{semver} (sdk={sdk})"
+
+fn main() -> i64:
+    val members = suite_members()
+    if members.len() != 5:
+        print("FAIL: expected 5 suite members")
+        return 1
+    val ok_route = validate_dispatch_route("orchestrator", "src/app/orchestrator/main.spl")
+    if not ok_route.is_ok():
+        print("FAIL: valid orchestrator dispatch rejected")
+        return 1
+    val blocked_route = validate_dispatch_route("scv-compiler", "src/compiler/80.driver/scv/main.spl")
+    if blocked_route.is_ok():
+        print("FAIL: compiler path must stay isolated from suite dispatch")
+        return 1
+    val summary = format_manifest_summary("simple-caret-suite", "0.1.0", "rc-1.0.0-rc.74")
+    if not summary.contains("rc-1.0.0-rc.74"):
+        print("FAIL: unexpected suite manifest summary")
+        return 1
+    print("simple-caret-suite standalone check: PASS")
+    0

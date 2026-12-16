@@ -1,0 +1,13 @@
+package:
+  id: simple-dev-server
+  version: 0.1.0
+  license: Apache-2.0
+  repository: https://github.com/ormastes/simple-caret-suite
+  suite_member: true
+  entrypoints:
+    - src/app/dev_server/main.spl
+  donor_repository: https://github.com/ormastes/simple
+  donor_branch: release/1.0.0
+  donor_commit: 8e3dd3504bc1cf4c263bd4ae5073d56bcc874e1e
+  tested_sdk: rc-1.0.0-rc.74
+  tested_target: linux-aarch64
