@@ -1,0 +1,17 @@
+# Tracking DB Migration Manifest (Plan 12 P5 W5 — simple-caret-suite)
+
+migration_metadata |key, value|
+    destination_repo, https://github.com/ormastes/simple-caret-suite
+    donor_repo, https://github.com/ormastes/simple
+    donor_branch, release/1.0.0
+    donor_sha, 349501741d20533f80038333f5816aee19ea892a
+    migrated_at, 2026-12-17
+    migrated_bugs, 1
+    migrated_todos, 2
+
+migrated_bugs |bug_id, status, severity, source_shard|
+    app_launchers_no_admitted_runtime_aarch64_linux_2026_10_19, verification_pending, P2, doc/08_tracking/bug/db/app_launchers_no_admitted_runtime_aarch64_linux_2026_10_19.sdn
+
+migrated_todos |todo_id, status, priority, linked_bug_id|
+    1280, open, P2, 
+    1283, open, P2, 
