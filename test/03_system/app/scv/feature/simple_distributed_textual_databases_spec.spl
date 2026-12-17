@@ -178,16 +178,16 @@ struct DbReplicaFixture:
     context: DbAliasContext
     head: text
 
-var _db_replica_cached: Result<DbReplicaFixture, text>? = nil
-var _db_settlement_cached: Result<DbSettlementFixture, text>? = nil
-var _db_evidence_cached: Result<DbTestEvidenceFixture, text>? = nil
-var _db_bridge_cached: DbBridgeFixture? = nil
-var _db_retention_cached: Result<DbRetentionFixture, text>? = nil
+var _db_replica_cached: Result<DbReplicaFixture, text>? = None
+var _db_settlement_cached: Result<DbSettlementFixture, text>? = None
+var _db_evidence_cached: Result<DbTestEvidenceFixture, text>? = None
+var _db_bridge_cached: DbBridgeFixture? = None
+var _db_retention_cached: Result<DbRetentionFixture, text>? = None
 
 fn setup_replica_fixture() -> Result<DbReplicaFixture, text>:
     match _db_replica_cached:
         case Some(res): return res
-        case nil: pass_do_nothing
+        case None: pass_do_nothing
     val root = setup_item2_paged_root()
     val policy = setup_item2_paged_policy()
     val res = match db_paged_initialize(root, policy):
@@ -213,7 +213,7 @@ struct DbSettlementFixture:
 fn setup_settlement_fixture() -> Result<DbSettlementFixture, text>:
     match _db_settlement_cached:
         case Some(res): return res
-        case nil: pass_do_nothing
+        case None: pass_do_nothing
     val root = setup_item2_apply_root()
     val policy = setup_item2_apply_policy()
     val patch = setup_item2_apply_patch(1u64, "")
@@ -234,7 +234,7 @@ struct DbTestEvidenceFixture:
 fn setup_test_evidence_fixture() -> Result<DbTestEvidenceFixture, text>:
     match _db_evidence_cached:
         case Some(res): return res
-        case nil: pass_do_nothing
+        case None: pass_do_nothing
     val (raw_source, raw_external) = setup_item2_retention_paths()
     val source = path_final_existing(raw_source).unwrap().path
     val external = path_final_existing(raw_external).unwrap().path
@@ -253,7 +253,7 @@ struct DbBridgeFixture:
 fn setup_bridge_fixture() -> DbBridgeFixture:
     match _db_bridge_cached:
         case Some(fix): return fix
-        case nil: pass_do_nothing
+        case None: pass_do_nothing
     val provider = DbProviderBindingIdentity(instance: "gh.example", project: "owner/repo", external_id: "42")
     var intent = DbBridgeIntent(revision: "", provider: provider, operation: "update",
         payload_digest: sha256_text("payload-1"), correlation_id: "corr-1",
@@ -273,7 +273,7 @@ struct DbRetentionFixture:
 fn setup_retention_fixture() -> Result<DbRetentionFixture, text>:
     match _db_retention_cached:
         case Some(res): return res
-        case nil: pass_do_nothing
+        case None: pass_do_nothing
     val (raw_source, raw_external) = setup_item2_retention_paths()
     val source = path_final_existing(raw_source).unwrap().path
     val external = path_final_existing(raw_external).unwrap().path

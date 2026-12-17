@@ -217,7 +217,7 @@ describe "Unified SCV, SJ, DevHub, and Spipe lifecycle":
         val policy = parse_canonical_lifecycle_vcs_policy(policy_payload)
         expect(policy.valid).to_be(true)
         expect(policy.schema).to_equal("spipe-vcs/3")
-        expect(lifecycle_policy_ref(policy, "integration/main") != nil).to_be(true)
+        expect(lifecycle_policy_ref(policy, "integration/main").is_some()).to_be(true)
 
         val (pol_json, pol_code) = lifecycle_policy_json(PROTECTED_REF_POLICY_PATH)
         expect(pol_code).to_equal(0)

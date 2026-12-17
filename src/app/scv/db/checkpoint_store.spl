@@ -60,11 +60,11 @@ fn _checkpoint_paged_preview(initial: DbCheckpointReader, manifest: DbPagedManif
                     val bucket = db_pages_bucket(key)?
                     if buckets.contains_key(bucket): continue
                     buckets[bucket] = true
-                    if db_pages_entry(request.manifest.pages, key)? != nil:
+                    if (db_pages_entry(request.manifest.pages, key)?).is_some():
                         source_bytes = source_bytes + request.manifest.pages.quota.max_page_bytes
                 var proof_bytes = 0u64
                 for proof in request.proofs:
-                    if proof.page != nil: proof_bytes = proof_bytes + request.manifest.pages.quota.max_page_bytes
+                    if proof.page.is_some(): proof_bytes = proof_bytes + request.manifest.pages.quota.max_page_bytes
                 reader = db_checkpoint_reader_reserve(reader, source_bytes, (source_bytes + proof_bytes) * 4u64 + keys.len() as u64 * 131072u64 + reader.policy_bytes * 4u64)?
                 progress = db_paged_advance(progress, db_paged_load_proofs(reader.root, request, keys)?)?
             Ready(plan): return Ok((reader, if plan.conflict_ids.len() > 0: "Conflict" else: if plan.replay: "AcceptedReplay" else: "RebaseReady"))
@@ -121,7 +121,7 @@ fn _checkpoint_pending(initial: DbCheckpointReader, checkpoint: DbDatabaseCheckp
         for dependency in patch.causal_dependencies:
             val loaded = db_checkpoint_batch(reader, checkpoint, dependency)?
             reader = loaded.0
-            if loaded.1 == nil:
+            if loaded.1.is_none():
                 var queued = false
                 for candidate in queue.items:
                     if candidate.patch.batch_id == dependency: queued = true
@@ -152,7 +152,7 @@ fn _checkpoint_pending(initial: DbCheckpointReader, checkpoint: DbDatabaseCheckp
             if patch.base_revision != "" and patch.base_revision != checkpoint.current_revision:
                 val history = db_checkpoint_reader_record(reader, checkpoint.metadata, db_checkpoint_history_key(patch.base_revision)?)?
                 reader = history.0
-                if history.1 == nil:
+                if history.1.is_none():
                     results.push("ResnapshotRequired")
                     continue
             match checkpoint.storage:
@@ -212,7 +212,7 @@ fn _checkpoint_current_preserved(initial: DbCheckpointReader, current: DbStoreVi
                 if next.accepted.get(batch.batch_id) != Some(batch): return Err("SCVDB_CHECKPOINT_ACCEPTED_REGRESSION")
             for old in previous.state.rows:
                 val found = next.rows.get(old.entity)
-                if found == nil: return Err("SCVDB_CHECKPOINT_ROW_REGRESSION")
+                if found.is_none(): return Err("SCVDB_CHECKPOINT_ROW_REGRESSION")
                 val row = found.unwrap()
                 if row.kind != old.kind or (old.tombstoned and not row.tombstoned): return Err("SCVDB_CHECKPOINT_ROW_REGRESSION")
             for record in previous.catalog.records:
@@ -236,7 +236,7 @@ fn _checkpoint_current_preserved(initial: DbCheckpointReader, current: DbStoreVi
                             val found = db_checkpoint_reader_record(reader, manifest.pages, old.key)?
                             reader = found.0
                             val next = found.1
-                            if next == nil: return Err("SCVDB_CHECKPOINT_INDEX_REGRESSION")
+                            if next.is_none(): return Err("SCVDB_CHECKPOINT_INDEX_REGRESSION")
                             match value:
                                 CurrentRow(entity, row):
                                     match db_typed_page_record_decode(next.unwrap())?:

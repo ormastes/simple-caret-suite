@@ -73,8 +73,8 @@ describe "database value-record equality":
                 SettledAlias(database_namespace: "11111111111111111111111111111111", authority_epoch: 1u64, entity_kind: "x", sequence: 7u64),
                 SettledAlias(database_namespace: "11111111111111111111111111111111", authority_epoch: 1u64, entity_kind: "bug", sequence: 8u64)]:
             expect(settled.__eq__(entity_ref_settled(changed))).to_be(false)
-        val none = EntityRef(provisional: nil, settled: nil)
-        expect(none.__eq__(EntityRef(provisional: nil, settled: nil))).to_be(true)
+        val none = EntityRef(provisional: None, settled: None)
+        expect(none.__eq__(EntityRef(provisional: None, settled: None))).to_be(true)
         expect(entity_ref_validate(none).valid).to_be(false)
         val both = EntityRef(provisional: Some(uid), settled: Some(alias))
         expect(both.__eq__(EntityRef(provisional: Some(uid), settled: Some(alias)))).to_be(true)

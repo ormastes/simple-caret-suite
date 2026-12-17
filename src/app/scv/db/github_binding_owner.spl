@@ -30,7 +30,7 @@ fn _binding_reference_live(field: DbField, view: DbLocalView, admission: DbAdmis
         _: ()
     Err("SCVDB_BINDING_INTENT_CONTEXT_MISSING")
 
-fn _binding_context(root: text, admission: DbAdmissionPolicy, request: DbGithubBridgeRequest, target: DbGithubBindingTarget, original: DbPatch? = nil) -> Result<DbGithubBindingContext, text>:
+fn _binding_context(root: text, admission: DbAdmissionPolicy, request: DbGithubBridgeRequest, target: DbGithubBindingTarget, original: DbPatch? = None) -> Result<DbGithubBindingContext, text>:
     val scoped = db_binding_delivery(root, admission, request, target)?
     val delivery = scoped.delivery
     val view = db_read_local_view(root, admission)?
