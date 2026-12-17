@@ -119,7 +119,7 @@ fn _paged_git_read_owned(root: text, owner: DbGitPreparedCandidate, receipt: DbS
         marks = _paged_git_page_marks(page, marks)?
         # Stage one actual verified immutable page at a time; never flatten the
         # corpus or publish a local paged HEAD as a side effect of readback.
-        db_page_store_publish_objects(root, db_pages_build(page.records, policy.quota)?, nil)?
+        db_page_store_publish_objects(root, db_pages_build(page.records, policy.quota)?, None)?
     val projection = db_paged_git_projection(manifest, marks)?
     if projection != claimed: return Err("SCVDB_PAGED_GIT_MARK")
     db_paged_validate_import(root, manifest, policy)?
@@ -149,7 +149,7 @@ fn _paged_git_plan(root: text, prior: DbPagedGitProjection, patch: DbPatch, poli
 
 fn _paged_git_prepare_owned(root: text, owner: DbGitPreparedCandidate, prior: DbPagedGitProjection, previous: DbSettlementReceipt, patch: DbPatch, policy: DbPagedPolicy, authority: DbReceiptAuthority, now: u64, sign_receipt: fn(DbSettlementReceipt) -> Result<DbSettlementReceipt, text>) -> Result<DbPagedSettlementPreparation, text>:
     val plan = _paged_git_plan(root, prior, patch, policy, now)?
-    if plan.replay: return Ok(DbPagedSettlementPreparation(projection: prior, candidate: nil, journal: nil, candidate_commit: "", replay: true))
+    if plan.replay: return Ok(DbPagedSettlementPreparation(projection: prior, candidate: None, journal: None, candidate_commit: "", replay: true))
     if plan.conflict_ids.len() != 0: return Err("SCVDB_QUEUE_SEMANTIC_CONFLICT")
     db_page_store_publish_objects(root, plan.build, Some(prior.manifest.pages))?
     var marks = prior.high_water
@@ -211,7 +211,7 @@ fn _paged_git_restore_owned(root: text, owner: DbGitPreparedCandidate, journal: 
     _paged_git_accepted(root, projection, journal.receipt)?
     # Recovery reconstructs the complete exact tree from retained immutable
     # pages. No cached parent summary supplied by a caller can skip a bucket.
-    db_paged_git_write_index(owner, root, projection, nil)?
+    db_paged_git_write_index(owner, root, projection, None)?
     val candidate = db_git_candidate_finish_index(owner, "SCV queued paged recovery", raw_commit, journal.receipt.accepted_head)?
     val objects = db_paged_git_inventory(candidate, journal.receipt)?
     _paged_git_remember(root, projection, objects)
