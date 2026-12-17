@@ -19,6 +19,8 @@ todos |id, keyword, area, priority, description, file, line, issue, blocked, sta
     1152, TODO, windows, P2, "[host: windows] run caret_workbench_e2e_spec on Windows and read the smux_send_text error text the spec now asserts on (PR #16028)", doc/08_tracking/bug/caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10.md, 1, caret_workbench_e2e_seam2_send_text_fails_windows_2026_11_10, "2026-12-11 subsystem plan 2: not verifiable on the Linux aarch64 pass host (no windows); registered for a session on that host. See doc/03_plan/release/1.0.0/subsystem2_simpleos_devices_platforms_2026-12-11.md", open, true
     1224, TODO, app, P2, "Run the WP-11 mail (#16405) and WP-05 adapter (#16399) follow-up specs on the full self-hosted CLI: test/02_integration/app/mail_protocol/mail_fixture_workflow_spec.spl, test/01_unit/lib/smtp/async_header_owner_delegation_spec.spl, test/01_unit/lib/common/ui/access_surface_adapter_spec.spl; both PRs merged before spec execution (re-filed: original todo 1219 row was lost in a tracking merge)", src/app/llm_caret/infra_mail.spl, 1, , "needs the full self-hosted CLI", open, true
     1310, TODO, caret, P2, "Production mixed-team preflight passed. Resolve missing smux module state _svc in owner snapshot and reset and exercise the full pane lifecycle for kimi and kimi_cli with the intervening Claude fixture. Require both Kimi panes to start via the checked launch plan.", doc/08_tracking/bug/db/caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12.sdn, 4, caret_kimi_cli_pane_refused_no_checked_launch_plan_caller_2026-12-12, , open, true
+    1280, TODO, app, P2, "Reconcile 1156 missing Caret matrix targets with current source ownership. Verify actual implementations and required coverage before admitting parity.", scripts/check/check-llm-caret-full-parity-implementation.shs, 1, check_scripts_vacuity_census_2026-08-17, , open, true
+    1283, TODO, testing, P2, "Reconcile stale Caret symbol traces and cover missing mappings. The release scan traced 1220 of 1497 symbols.", scripts/check/check-llm-caret-claude-cli-trace.shs, 1, check_scripts_vacuity_census_2026-08-17, , open, true
 
 todo_work_claims |todo_id, state, session_id, claimed_at, heartbeat_at, prev_status, note|
 
@@ -40,6 +42,8 @@ todo_classification |todo_id, applicability, component_id, work_kind, confidence
     494, platform_specific, apps.orchestrator, verification, reviewed, test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl, test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl, 2026-12-15, plan11-wave2-triage
     888, configuration_specific, developer_tools.caret, verification, reviewed, test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_acceptance_spec.spl, doc/08_tracking/todo/todo_db.sdn; macOS agy slice 2/2 PASS; P4 binary peer binary and Linux userns remain, 2026-12-15, plan11-wave2-triage
     970, common, developer_tools, implementation, reviewed, src/app/orchestrator/agent_run_admission_v1.spl, doc/08_tracking/todo/linux_service_multi_agent_per_incarnation.md; milestone_0021 DESIGN.md limits one agent per service incarnation via workspace-root and service loans, 2026-12-15, plan11-wave2-triage
+    1280, common, developer_tools.caret, test_development, reviewed, scripts/check/check-llm-caret-full-parity-implementation.shs, doc/03_plan/release/1.0.0/plan9_unclassified_records_classification_2026-12-15.sdn, 2026-12-15, plan9-triage-v1
+    1283, common, developer_tools.caret, test_development, reviewed, scripts/check/check-llm-caret-claude-cli-trace.shs, doc/03_plan/release/1.0.0/plan9_unclassified_records_classification_2026-12-15.sdn, 2026-12-15, plan9-triage-v1
 
 todo_effort |todo_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|
     42, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
@@ -59,6 +63,8 @@ todo_effort |todo_id, estimate_id, phase, metric, state, low_min, likely_min, hi
     1152, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
     1224, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-13, migration_candidate_v2
     1310, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-14, codex-rel100
+    1280, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-14, codex-rel100
+    1283, est_init_active, remaining, active, unknown, , , , unknown, untriaged, , 2026-12-14, codex-rel100
 
 todo_acceptance |todo_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
 
@@ -92,3 +98,5 @@ todo_blockers |todo_id, blocker_id, kind, target_ref, resume_condition, recorded
     450, qmp_w3_blk_450, cross_host, src/app/llm_caret/workbench/fleet_transport.spl, Collect native Windows/macOS/FreeBSD/Linux or SSH fleet host receipts (D-prerequisite-classify), 2026-12-15
     456, qmp_w3_blk_456, cross_host, src/app/orchestrator/remote_build_service_port_v3.spl, Collect native Windows/macOS/FreeBSD/Linux or SSH fleet host receipts (D-prerequisite-classify), 2026-12-15
     1152, blk_todo1152_caret_smux_send_text, dependency, test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl, "Requires native Windows Caret/smux workbench fixture run capturing exact smux_send_text error diagnostic without WSL substitution", 2026-12-15
+    1280, blk_p5a_w3_1280, host_or_prereq, doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn, src/app/llm_caret is phase1_frozen (migrated to simple-caret-llm-caret); parity check fails on frozen tree, 2026-12-16
+    1283, blk_p5a_w3_1283, host_or_prereq, doc/09_report/evidence/p5_app_rel100_20261216/thor_linux_qemu_receipts.sdn, src/app/llm_caret is phase1_frozen (migrated to simple-caret-llm-caret); symbol trace check fails on frozen tree, 2026-12-16
