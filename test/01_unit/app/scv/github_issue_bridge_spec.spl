@@ -7,8 +7,8 @@ use compiler.driver.scv.db_bridge.*
 use app.scv.db.github_provider.{DbGithubSource, DbGithubTransport, DbGithubProcessReply}
 use app.scv.db.github_issue_bridge.*
 
-var _item2_issue_request: DbGithubBridgeRequest? = nil
-var _item2_issue_persisted: DbBridgeDelivery? = nil
+var _item2_issue_request: DbGithubBridgeRequest? = None
+var _item2_issue_persisted: DbBridgeDelivery? = None
 var _item2_issue_mode = "normal"
 var _item2_issue_remote_body = ""
 var _item2_issue_effects = 0
@@ -26,7 +26,7 @@ fn check_item2_issue_text(result: Result<text, text>) -> text:
             ""
 
 fn setup_item2_issue_request(kind: text) -> DbGithubBridgeRequest:
-    _item2_issue_persisted = nil
+    _item2_issue_persisted = None
     _item2_issue_mode = "normal"
     _item2_issue_remote_body = ""
     _item2_issue_effects = 0

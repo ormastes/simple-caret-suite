@@ -258,7 +258,7 @@ fn db_github_discover(source: DbGithubSource, transport: DbGithubTransport) -> R
     var requests = 0u64
     var page = 1u64
     var runs_done = false
-    var expected_runs: u64? = nil
+    var expected_runs: u64? = None
     val base = "repos/{source.owner}/{source.repository}/actions/runs"
     while page <= source.maximum_pages and not runs_done:
         if requests >= source.maximum_requests:
@@ -318,7 +318,7 @@ fn db_github_discover(source: DbGithubSource, transport: DbGithubTransport) -> R
     for run in runs:
         page = 1u64
         var jobs_done = false
-        var expected_jobs: u64? = nil
+        var expected_jobs: u64? = None
         val prior_job_count = jobs.len()
         while page <= source.maximum_pages and not jobs_done:
             if requests >= source.maximum_requests:

@@ -233,7 +233,7 @@ fn _db_store_commit_owned(root: text, expected_head: text, transaction_id: text,
             Ok(active):
                 if active: return _db_store_error("SCVDB_CHECKPOINT_INSTALL_PENDING")
             Err(error): return _db_store_error(error)
-    _db_store_publish_owned(root, expected_head, transaction_id, state, channel, nil, publish_allowed)
+    _db_store_publish_owned(root, expected_head, transaction_id, state, channel, None, publish_allowed)
 
 # Trusted internal publication; the ordinary entry above always checks the
 # install barrier. The install-specific entry verifies the actual descriptor

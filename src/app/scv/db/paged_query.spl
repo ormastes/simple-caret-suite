@@ -68,7 +68,7 @@ fn db_paged_query_rows(query: DbPagedQuery, entities: [EntityRef]) -> Result<DbP
 fn db_paged_query_record(query: DbPagedQuery, key: text) -> Result<DbPageRecord?, text>:
     if not query.buckets.contains_key(db_pages_bucket(key)?): return Err("SCVDB_PAGED_PROOF_REQUIRED")
     if query.records.contains_key(key): return Ok(Some(query.records[key]))
-    Ok(nil)
+    Ok(None)
 
 fn db_paged_resolve_at(query: DbPagedQuery, entity: EntityRef) -> Result<EntityRef, text>:
     val context = query.view.manifest.context
@@ -83,7 +83,7 @@ fn db_paged_resolve_at(query: DbPagedQuery, entity: EntityRef) -> Result<EntityR
 fn db_paged_row_at(query: DbPagedQuery, entity: EntityRef) -> Result<DbRow?, text>:
     val uid = db_paged_resolve_at(query, entity)?
     val record = db_paged_query_record(query, db_page_row_key(uid)?)?
-    if record.is_none(): return Ok(nil)
+    if record.is_none(): return Ok(None)
     match db_typed_page_record_decode(record.unwrap())?:
         CurrentRow(_, row): Ok(Some(row))
         _: Err("SCVDB_PAGED_INDEX_CORRUPT")
@@ -121,9 +121,9 @@ fn db_paged_query_unique(query: DbPagedQuery, kind: text, fields: [DbField]) -> 
 fn db_paged_unique_at(query: DbPagedQuery, kind: text, fields: [DbField]) -> Result<DbRow?, text>:
     val key = _paged_unique_key(query, kind, fields)?
     val record = db_paged_query_record(query, key)?
-    if record.is_none(): return Ok(nil)
+    if record.is_none(): return Ok(None)
     match db_paged_index_value(record.unwrap(), 170u8)?:
-        Absent: Ok(nil)
+        Absent: Ok(None)
         Reference(entity):
             val row = db_paged_row_at(query, entity)?
             if row.is_none() or row.unwrap().tombstoned or row.unwrap().kind != kind: return Err("SCVDB_PAGED_INDEX_CORRUPT")

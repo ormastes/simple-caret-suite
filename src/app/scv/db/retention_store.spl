@@ -127,7 +127,7 @@ fn _retention_pins_owned(root: text, parent: text, holder: text, expected: text,
     if current.head != expected: return Err("SCVDB_STORE_HEAD_ADVANCED")
     if pins.len() > 256: return Err("SCVDB_RETENTION_QUOTA")
     val nodes = _retention_nodes(root, parent, current.catalog)?
-    val closure = _retention_plan_owned(nodes, current.catalog, pins, now_day, nil, "")?
+    val closure = _retention_plan_owned(nodes, current.catalog, pins, now_day, None, "")?
     current.catalog.pins = pins
     _retention_publish(root, holder, current.head, current.catalog)
 
@@ -143,7 +143,7 @@ fn _retention_resume_owned(root: text, parent: text, holder: text, expected: tex
     if current.head != expected: return Err("SCVDB_STORE_HEAD_ADVANCED")
     val nodes = _retention_nodes(root, parent, current.catalog)?
     # Current pins are reread under exactly the same writer lease as unlink.
-    val plan = _retention_plan_owned(nodes, current.catalog, current.catalog.pins, now_day, nil, "")?
+    val plan = _retention_plan_owned(nodes, current.catalog, current.catalog.pins, now_day, None, "")?
     # A readable pending HEAD may come from an earlier failed sync. Restore its
     # durability before any unlink, including after a process restart.
     current = _retention_publish(root, holder, current.head, current.catalog)?

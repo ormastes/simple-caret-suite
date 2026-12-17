@@ -22,13 +22,13 @@ fn _ci_read(root: text, instance: text, project: text) -> Result<(DbStoreView, D
     var registry = DbCiRegistry(lanes: [])
     if stored.code == "empty":
         val cursor = DbCiCursor(provider_instance: instance, project: project, opaque_position: "", high_water_seconds: 0, overlap_from_seconds: 0)
-        return Ok((stored, DbCiState(cursor: cursor, tracked_run_ids: [], manifests: [], last_receipt: nil), registry))
+        return Ok((stored, DbCiState(cursor: cursor, tracked_run_ids: [], manifests: [], last_receipt: None), registry))
     if stored.code != "ok": return Err(stored.code)
     registry = db_ci_registry_decode(stored.state)?
     for state in registry.lanes:
         if state.cursor.provider_instance == instance and state.cursor.project == project: return Ok((stored, state, registry))
     val cursor = DbCiCursor(provider_instance: instance, project: project, opaque_position: "", high_water_seconds: 0, overlap_from_seconds: 0)
-    Ok((stored, DbCiState(cursor: cursor, tracked_run_ids: [], manifests: [], last_receipt: nil), registry))
+    Ok((stored, DbCiState(cursor: cursor, tracked_run_ids: [], manifests: [], last_receipt: None), registry))
 
 fn db_ci_store_read(root: text, instance: text, project: text) -> Result<DbCiStoreView, text>:
     val (stored, state, registry) = _ci_read(root, instance, project)?
@@ -118,13 +118,13 @@ fn db_ci_advance_durable(root: text, scratch_parent: text, evidence_parent: text
         val accepted = db_ci_git_receipt_readback(root, scratch_parent, receipt)?
     var verified: [DbEvidenceReceipt] = []
     for item in page.items:
-        var manifest: DbCiDurableManifest? = nil
+        var manifest: DbCiDurableManifest? = None
         for candidate in loaded.manifests:
             if db_evidence_same_ref(candidate.manifest, item.manifest): manifest = Some(candidate)
         if val durable = manifest:
             if not db_ref_context(durable.manifest.entity, authority.namespace, authority.epoch): return Err("SCVDB_CI_MANIFEST_AUTHORITY")
             if durable.bundle_digest != item.bundle_digest: return Err("SCVDB_CI_MANIFEST_COLLISION")
-            var acceptance: DbSettlementReceipt? = nil
+            var acceptance: DbSettlementReceipt? = None
             for receipt in receipts:
                 if receipt.batch_digests.contains(durable.accepted_batch_digest): acceptance = Some(receipt)
             if val accepted = acceptance:

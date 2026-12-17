@@ -100,7 +100,7 @@ fn db_checkpoint_stage_pages(root: text, manifests: [DbPageManifest], source: Db
             # One bounded page build; no corpus-sized staging array.
             val build = db_pages_build(page.records, manifest.quota)?
             if build.pages.len() != 1 or build.pages[0] != page: return Err("SCVDB_CHECKPOINT_PAGE_MISMATCH")
-            db_page_store_publish_objects(root, build, nil)?
+            db_page_store_publish_objects(root, build, None)?
     Ok(true)
 
 export DbCheckpointPageSource, db_checkpoint_object_read, db_checkpoint_object_put

@@ -32,7 +32,7 @@ fn db_semantic_pages_row(root: text, opened: DbSemanticPages, entity: EntityRef)
     if val alias = entity.settled:
         if alias.database_namespace != context.namespace or alias.authority_epoch != context.epoch: return Err("SCVDB_TYPED_CONTEXT")
         val indexed = db_page_store_lookup(root, opened.stored, db_page_alias_key(alias)?)?
-        if indexed.is_none(): return Ok(nil)
+        if indexed.is_none(): return Ok(None)
         match db_typed_page_record_decode(indexed.unwrap())?:
             Alias(binding): uid = entity_ref_provisional(binding.uid)
             _: return Err("SCVDB_TYPED_ALIAS")
@@ -40,21 +40,21 @@ fn db_semantic_pages_row(root: text, opened: DbSemanticPages, entity: EntityRef)
     val record = db_page_store_lookup(root, opened.stored, db_page_row_key(uid)?)?
     if record.is_none():
         if entity.settled.is_some(): return Err("SCVDB_TYPED_ALIAS_ROW_MISSING")
-        return Ok(nil)
+        return Ok(None)
     match db_typed_page_record_decode(record.unwrap())?:
         CurrentRow(_, row): Ok(Some(row))
         _: Err("SCVDB_TYPED_ROW_IDENTITY")
 
 fn db_semantic_pages_batch(root: text, opened: DbSemanticPages, batch_id: text) -> Result<DbAcceptedBatch?, text>:
     val record = db_page_store_lookup(root, opened.stored, db_page_batch_key(batch_id)?)?
-    if record.is_none(): return Ok(nil)
+    if record.is_none(): return Ok(None)
     match db_typed_page_record_decode(record.unwrap())?:
         Accepted(batch): Ok(Some(batch))
         _: Err("SCVDB_TYPED_BATCH")
 
 fn db_semantic_pages_actor_counter(root: text, opened: DbSemanticPages, actor_hex: text, counter: u64) -> Result<DbAcceptedBatch?, text>:
     val record = db_page_store_lookup(root, opened.stored, db_page_actor_counter_key(actor_hex, counter)?)?
-    if record.is_none(): return Ok(nil)
+    if record.is_none(): return Ok(None)
     match db_typed_page_record_decode(record.unwrap())?:
         ActorCounter(batch):
             val paired = db_semantic_pages_batch(root, opened, batch.batch_id)?
@@ -65,7 +65,7 @@ fn db_semantic_pages_actor_counter(root: text, opened: DbSemanticPages, actor_he
 fn db_semantic_pages_highwater(root: text, opened: DbSemanticPages, kind: text) -> Result<u64?, text>:
     val context = opened.revision.context
     val record = db_page_store_lookup(root, opened.stored, db_page_highwater_key(context.namespace, context.epoch, kind)?)?
-    if record.is_none(): return Ok(nil)
+    if record.is_none(): return Ok(None)
     match db_typed_page_record_decode(record.unwrap())?:
         HighWater(_, _, _, sequence): Ok(Some(sequence))
         _: Err("SCVDB_TYPED_ALIAS_HIGHWATER")
@@ -88,7 +88,7 @@ fn db_semantic_pages_commit_projection(root: text, opened: DbSemanticPages, reco
                     match db_typed_page_record_decode(rows[key])?:
                         CurrentRow(_, _): ()
                         _: return Err("SCVDB_TYPED_ALIAS_ROW_MISSING")
-                elif db_semantic_pages_row(root, opened, uid)? == nil: return Err("SCVDB_TYPED_ALIAS_ROW_MISSING")
+                elif (db_semantic_pages_row(root, opened, uid)?).is_none(): return Err("SCVDB_TYPED_ALIAS_ROW_MISSING")
             _: ()
     val affected = db_page_store_load_affected(root, opened.stored, updates)?
     val build = db_pages_update(opened.stored.manifest, affected, updates)?

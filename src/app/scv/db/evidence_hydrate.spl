@@ -107,7 +107,7 @@ fn db_evidence_inspect_at(root: text, digest: text, quota: DbEvidenceStoreQuota)
     if not _hydrate_digest(digest): return Err("SCVDB_EVIDENCE_DIGEST")
     if not dir_is_real_no_follow(root) or (path_final_existing(root)?).path != root: return Err("SCVDB_STORE_SCOPE")
     val input = retained_file_open("{root}/{digest}.scve", quota.max_envelope_bytes as u64)?
-    var reader = _DbEvidenceHydrationReader(input: input, output: nil)
+    var reader = _DbEvidenceHydrationReader(input: input, output: None)
     val result = reader.read(digest, quota)
     if not reader.input.close(): return Err("SCVDB_EVIDENCE_CLOSE")
     result
@@ -126,7 +126,7 @@ fn _hydrate_copy(source: text, digest: text, stage: text, quota: DbEvidenceStore
     # Transfer the output owner out before closing it; never close an unwrap copy
     # while retaining an apparently live owner in the hydration reader.
     var output = reader.output.unwrap()
-    reader.output = nil
+    reader.output = None
     # Close both on every outcome; only a verified digest permits sync/publish.
     var synced = false
     match result:

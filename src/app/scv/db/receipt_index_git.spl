@@ -55,9 +55,9 @@ fn _receipt_index_head(request: DbReceiptIndexGitRequest, root: text, reference:
     Ok(fields[0])
 
 fn _receipt_index_blob(root: text, head: text, path: text) -> Result<text?, text>:
-    if head == "": return Ok(nil)
+    if head == "": return Ok(None)
     val listing = _receipt_index_git(root, ["ls-tree", "--full-tree", head, "--", path], 1024)?
-    if listing == "": return Ok(nil)
+    if listing == "": return Ok(None)
     val parts = listing.trim().split("\t")
     if parts.len() != 2 or parts[1] != path: return Err("SCVDB_INDEX_TREE_ENTRY")
     val metadata = parts[0].split(" ")
@@ -126,7 +126,7 @@ fn _receipt_index_lookup_cached(memo: DbReceiptIndexBlobMemo, root: text, head: 
 
 fn _receipt_index_plan(root: text, head: text, request: DbReceiptIndexGitRequest) -> Result<DbReceiptIndexPlan, text>:
     var memo = db_receipt_index_blob_memo_new()
-    var cursor = DbReceiptIndexCursor(count: 0, last_receipt: nil)
+    var cursor = DbReceiptIndexCursor(count: 0, last_receipt: None)
     if head != "":
         val cursor_read = db_receipt_index_blob_cached(memo, root, head, "cursor")?
         memo = cursor_read.memo

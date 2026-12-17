@@ -156,7 +156,7 @@ fn db_bridge_store_enqueue_paged(root: text, policy: DbPagedPolicy, intent: DbBr
     db_bridge_pending(intent)?
     val query = db_paged_query_unique(db_paged_query_open(root, policy)?, "bridge_intent", [DbField(name: "intent_revision", value: DbValue.Text(intent.revision))])?
     val row = db_paged_unique_at(query, "bridge_intent", [DbField(name: "intent_revision", value: DbValue.Text(intent.revision))])?
-    if row == nil: return Err("SCVDB_BRIDGE_INTENT_NOT_COMMITTED")
+    if row.is_none(): return Err("SCVDB_BRIDGE_INTENT_NOT_COMMITTED")
     _db_bridge_store_enqueue_committed(root, intent)
 
 export db_bridge_store_enqueue_paged

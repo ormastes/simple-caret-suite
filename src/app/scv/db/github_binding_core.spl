@@ -108,7 +108,7 @@ fn db_binding_operations(context: DbGithubBindingContext, target: DbGithubBindin
     val binding_id = entity_ref_canonical(target.binding)
     val common_id = entity_ref_canonical(target.common_state)
     var operations = [DbOperation.Create(target.common_state, "provider_common_state", context.common_fields)]
-    var existing: DbRow? = nil
+    var existing: DbRow? = None
     for row in context.rows:
         if row.entity == common_id: return Err("SCVDB_BINDING_COMMON_ALREADY_EXISTS")
         if row.entity == binding_id: existing = Some(row)

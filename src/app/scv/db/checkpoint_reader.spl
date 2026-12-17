@@ -152,7 +152,7 @@ fn db_checkpoint_reader_record(initial: DbCheckpointReader, manifest: DbPageMani
         if low < page.records.len() and db_canonical_text(page.records[low].key)? == wanted:
             reader = db_checkpoint_reader_work(reader, page.records[low])?
             return Ok((reader, Some(page.records[low])))
-    Ok((reader, nil))
+    Ok((reader, None))
 
 fn db_checkpoint_reader_reference(initial: DbCheckpointReader, checkpoint: DbDatabaseCheckpoint) -> Result<(DbCheckpointReader, DbCheckpointReferenceImage), text>:
     var reader = initial

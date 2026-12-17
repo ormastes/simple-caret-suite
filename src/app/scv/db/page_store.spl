@@ -124,7 +124,7 @@ fn db_page_store_lookup(root: text, opened: DbStoredPages, key: text) -> Result<
     if val entry = db_pages_entry(opened.manifest, key)?:
         val page = _db_page_load(root, opened.manifest, entry)?
         return db_pages_lookup(opened.manifest, page.page, key)
-    Ok(nil)
+    Ok(None)
 
 fn _db_page_bucket_entry(manifest: DbPageManifest, bucket: text) -> Option<DbPageEntry>:
     var low = 0
@@ -135,7 +135,7 @@ fn _db_page_bucket_entry(manifest: DbPageManifest, bucket: text) -> Option<DbPag
         else: high = middle
     if low < manifest.entries.len() and manifest.entries[low].bucket == bucket:
         return Some(manifest.entries[low])
-    nil
+    None
 
 fn db_page_store_load_affected(root: text, opened: DbStoredPages, updates: [DbPageRecord]) -> Result<[DbRecordPage], text>:
     _db_page_scope(root)?
@@ -230,7 +230,7 @@ fn db_page_store_commit(root: text, expected_head: text, build: DbPageBuild) -> 
     val encoded_manifest = _db_page_manifest_text(build.manifest)?
     val current = db_store_read(root, "pages")
     if current.code != "ok" and current.code != "empty": return Err(current.code)
-    var previous: DbPageManifest? = nil
+    var previous: DbPageManifest? = None
     if current.code == "ok":
         val prior = _db_page_manifest_read(current.state)?
         if prior.root != current.transaction_id: return Err("SCVDB_PAGE_MANIFEST_DIGEST")
@@ -267,7 +267,7 @@ fn db_page_store_load_page(root: text, manifest: DbPageManifest, key: text) -> R
     if val entry = db_pages_entry(manifest, key)?:
         val loaded = _db_page_load(root, manifest, entry)?
         return Ok(Some(loaded.page))
-    Ok(nil)
+    Ok(None)
 
 # Stage and fsync immutable objects only. Never publishes either pages HEAD or
 # a caller-supplied semantic claim; the authenticated owner performs final CAS.
@@ -310,7 +310,7 @@ fn db_page_store_load_pages(root: text, manifest: DbPageManifest, keys: [text], 
             remaining = remaining - size
             loaded.push(DbPageRead(key: key, page: Some(value.page), byte_count: size))
         else:
-            loaded.push(DbPageRead(key: key, page: nil, byte_count: 0u64))
+            loaded.push(DbPageRead(key: key, page: None, byte_count: 0u64))
     Ok(loaded)
 
 export DbPageRead, db_page_store_load_pages
