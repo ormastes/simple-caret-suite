@@ -109,7 +109,14 @@ fn db_page_store_open(root: text) -> Result<DbStoredPages, text>:
 fn _db_page_load(root: text, manifest: DbPageManifest, entry: DbPageEntry, maximum_bytes: u64 = 16777216u64) -> Result<_DbLoadedPage, text>:
     val limit = if maximum_bytes < manifest.quota.max_page_bytes: maximum_bytes else: manifest.quota.max_page_bytes
     if limit == 0: return Err("SCVDB_PAGE_BATCH_QUOTA")
-    val bytes = _db_page_read_bytes(_db_page_path(root, entry.digest)?, limit as i64)?
+    val bytes = match _db_page_read_bytes(_db_page_path(root, entry.digest)?, limit as i64):
+        Ok(value): value
+        Err(reason):
+            if reason.contains("larger than the read bound"):
+                if maximum_bytes < manifest.quota.max_page_bytes:
+                    return Err("SCVDB_PAGE_BATCH_QUOTA")
+                return Err("SCVDB_PAGE_BYTES_QUOTA")
+            return Err(reason)
     if sha256_u8_hex(bytes) != entry.digest: return Err("SCVDB_PAGE_CORRUPT")
     val page = db_page_decode(bytes, manifest.quota)?
     if page.bucket != entry.bucket or page.digest != entry.digest or page.records.len() as u64 != entry.count:
