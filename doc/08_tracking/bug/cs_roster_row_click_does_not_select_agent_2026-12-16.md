@@ -8,5 +8,17 @@ wheel scroll for the roster rect; Press/Release have no roster branch.
 
 Expected: clicking a roster row selects that agent (like Ctrl+G n/p).
 Reproduce: launch three stub agents in `cs`, click a non-selected roster row (a1 is screen row 3, a2 row 4).
-Status: open, feature gap in frozen llm_caret; needs a spec plus the
-`Allow-Frozen-Legacy-Update: simple-caret-llm-caret` trailer when fixed.
+Status: fix-implemented-verification-pending.
+
+## Fix log
+
+- 2026-12-16 (`b7dd0b1`, `ormastes/simple#17868`): implemented roster-row Press
+  selection (`CaretUiActionV1.SelectRosterRow`) in `mouse_router.spl` / `cs_main.spl`
+  and added unit coverage under `describe "cs roster row click"` in
+  `test/01_unit/app/llm_caret/cs_main_spec.spl`.
+- 2026-12-17 Worker 2B verification receipt (Windows overlay
+  `ormastes/simple@283cdc5d3bf`, `simple-local-20261205-lazyjit-beta.exe`):
+  `test/01_unit/app/llm_caret/cs_main_spec.spl` ->
+  `outcome=OK declared>=31 executed=31 passed=31 failed=0 skipped=0 blocked=0 dropped=0`
+  (all 4 `cs roster row click` Press selection tests passing). Synced stale `open`
+  tracking status to `fix-implemented-verification-pending`.

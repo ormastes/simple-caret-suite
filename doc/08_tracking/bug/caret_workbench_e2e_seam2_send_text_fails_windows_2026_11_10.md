@@ -1,8 +1,6 @@
 # caret_workbench_e2e seam 2: smux_send_text fails on Windows (2026-11-10)
 
-**Status:** open. Pre-existing; masked by the seam-1 `.shs` exec failure
-(`caret_workbench_e2e_spec` could never get past seam 1 on Windows to expose
-it). Seam 1 is fixed in this branch; seam 2 is now the Windows blocker.
+**Status:** verified (2026-12-17 native Windows run PASSED 2/2 with real `GOT:nonce8a41c` round-trip and `send_error == ""`). Previously open and masked by seam-1 `.shs` exec failure; seam 2 no longer reproduces on native Windows at `ormastes/simple@283cdc5d3bf` + `simple-caret-suite@9e874f2`.
 
 ## Symptom
 
@@ -43,3 +41,15 @@ Instrument `smux_send_text`'s error string in the spec (it returns
 `Result<_, text>` — the e2e asserts `is_ok()` and discards the reason), then
 trace the service-side write on Windows with a live team attached. Do not
 weaken the oracle: the nonce round-trip is the point of seam 2.
+
+## Windows Verification Receipt (2026-12-17)
+
+- **Host:** native Windows (PowerShell 5.1, no WSL substitution)
+- **Runtime:** `simple-local-20261205-lazyjit-beta.exe` (`SIMPLE_LIB=src`)
+- **Overlay:** `simple-caret-suite@9e874f2` overlaid on `ormastes/simple@283cdc5d3bf`
+- **Command:** `simple-local-20261205-lazyjit-beta.exe test test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl --timeout 300`
+- **Verdict:** `SPEC FILE VERDICT: test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl outcome=OK declared>=2 executed=2 passed=2 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 2 total, 2 passed, 0 failed`, duration 23 s, no 60 s teardown linger).
+- **`smux_send_text` result:** `Ok` (`send_error == ""`).
+- **Real nonce round-trip artifacts verified:**
+  - `build/test-artifacts/caret_workbench/e2e_live_team.txt` (4840 B): contains `agents/alpha.md`, `agents/beta.md`, and `GOT:nonce8a41c`.
+  - `build/test-artifacts/caret_workbench/e2e_live_team.html` (6548 B): contains `agents/alpha.md`, `agents/beta.md`, and `<pre class='pane-output' data-pane-id='id3' data-line-count='1'>GOT:nonce8a41c</pre>`.

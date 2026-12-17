@@ -738,7 +738,7 @@ fn cs_orchestrator_remote_control_v1(session: text, action: text, args: [text]) 
 pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     if sub_words.len() == 0 or sub_words[0] == "help":
         return ("/orchestrator start [--runtime-dir <dir>] [--config <file|->]\n" +
-            "/orchestrator status | hosts | probe-self | probe-host <worker> | crashed | stop\n" +
+            "/orchestrator status | hosts | probe-self | probe-host <worker> | crashed | stop [--drain-workers]\n" +
             "/orchestrator register-worker <id> <addr> <token> [os] [arch] | drain-worker <id> | revoke-worker <id>\n" +
             "/orchestrator launch-plan <plan.sdn> | inspect-uid <uid>\n" +
             "/orchestrator attach <sid> <worker> <pane> <gen> <user> <client> [cols] [rows]\n" +
@@ -895,6 +895,8 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         return "usage: /orchestrator cleanup <id>"
     if action == "cleanup-old" and (tail.len() > 1 or (tail.len() == 1 and tail[0] != "--apply")):
         return "usage: /orchestrator cleanup-old [--apply]"
+    if action == "shutdown" and (tail.len() > 1 or (tail.len() == 1 and tail[0] != "--drain-workers")):
+        return "usage: /orchestrator stop [--drain-workers]"
     var target = ""
     var args: [text] = []
     if ["inspect", "close", "cleanup", "relaunch", "send",
