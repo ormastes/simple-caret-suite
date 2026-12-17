@@ -77,7 +77,11 @@ fn db_paged_load_proofs(root: text, request: DbPagedRequest, keys: [text]) -> Re
             remaining = remaining - size
     var representatives: [text] = []
     for bucket in buckets: representatives.push(groups[bucket][0])
-    val loaded = db_page_store_load_pages(root, request.manifest.pages, representatives, remaining)?
+    val loaded = match db_page_store_load_pages(root, request.manifest.pages, representatives, remaining):
+        Ok(value): value
+        Err(reason):
+            if reason == "SCVDB_PAGE_BATCH_QUOTA": return Err("SCVDB_PAGED_READ_QUOTA")
+            return Err(reason)
     var index = 0
     for bucket in buckets:
         val group = groups[bucket]
