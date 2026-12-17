@@ -2,7 +2,7 @@
 
 - **Id:** caret_orchestrator_stop_no_drain_opt_in_2026-12-16
 - **Severity:** P3 (feature)
-- **Status:** open
+- **Status:** fix-implemented-verification-pending
 - **Found by:** lane R1, 2026-12-16, second worker process (loopback only) live run
 
 ## Observed
@@ -19,3 +19,24 @@ does not own workers it did not start.
 
 An explicit opt-in (flag or verb) that drains registered workers and stops
 them on controller stop, with a defined shutdown order.
+
+## Fix log
+
+- 2026-12-17 Worker 2B (branch `work/orch-stop-drain-workers-and-win-triage-20261217`):
+  implemented opt-in `--drain-workers` on `/orchestrator stop` (`cs_orchestrator_v1.spl`),
+  `caret-client <runtime-dir> [--config <file|->] shutdown [--drain-workers]` (`help_v1.spl`),
+  and the `shutdown` service handler (`caret_session_service_v1.spl`):
+  - Default `shutdown` without flags preserves Ruling R-a unchanged (leaves
+    registered external workers `draining == false` and untouched).
+  - Unknown/extra arguments fail closed (`shutdown-invalid-args` /
+    `usage: /orchestrator stop [--drain-workers]`).
+  - `shutdown --drain-workers` selects non-revoked external workers, sorts
+    `worker_id` in deterministic ascending lexical order, marks all selected
+    workers `draining = true` before any RPC, dispatches framed `shutdown` RPCs
+    under a shared `ORCH_CARET_WORKER_DRAIN_CAP_MS_V1 = 6000` ms cap
+    (`min(left_ms, 3000)` per worker), records `drainedWorkerOrder` and per-worker
+    `drainedWorkers` receipts, and stops the controller last.
+  - Verification receipt (Windows overlay `ormastes/simple@283cdc5d3bf`,
+    `simple-local-20261205-lazyjit-beta.exe`):
+    `test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl`
+    -> `outcome=OK declared>=4 executed=4 passed=4 failed=0 skipped=0 blocked=0 dropped=0`.

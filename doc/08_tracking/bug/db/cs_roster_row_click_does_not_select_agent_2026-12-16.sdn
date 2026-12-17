@@ -4,4 +4,7 @@ bug_descriptions |bug_id, line_num, content|
     cs_roster_row_click_does_not_select_agent_2026-12-16, 0, "SGR left click on a cs roster row does not select that agent; only wheel scroll is routed for the roster rect. Pane click focus works."
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    cs_roster_row_click_does_not_select_agent_2026-12-16, P3, open, "cs roster row click does not select the agent (mouse router has no roster Press branch)", doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md, 1, doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md, 2026-12-16, 2026-12-16, true
+    cs_roster_row_click_does_not_select_agent_2026-12-16, P3, fix-implemented-verification-pending, "cs roster row click does not select the agent (mouse router has no roster Press branch)", doc/08_tracking/bug/cs_roster_row_click_does_not_select_agent_2026-12-16.md, 1, test/01_unit/app/llm_caret/cs_main_spec.spl, 2026-12-16, 2026-12-17, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    cs_roster_row_click_does_not_select_agent_2026-12-16, 0, "2026-12-17 Worker 2B: synced stale open status to fix-implemented-verification-pending. Fix landed in b7dd0b1 (ormastes/simple#17868); verified test/01_unit/app/llm_caret/cs_main_spec.spl 31/31 PASS (including all 4 cs roster row click Press selection examples) on Windows overlay (ormastes/simple@283cdc5d3bf, simple-local-20261205-lazyjit-beta.exe)."

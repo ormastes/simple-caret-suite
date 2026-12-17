@@ -317,6 +317,22 @@ fn _orch_caret_live_probe_worker_v1(reg: CaretControllerDispatchRegistryV1,
 # ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1, stopping at the first that becomes
 # eligible. A plan that names its worker is probed by launch-plan itself.
 const ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1: i64 = 6000
+const ORCH_CARET_WORKER_DRAIN_CAP_MS_V1: i64 = 6000
+
+fn _orch_caret_sort_text_v1(items: [text]) -> [text]:
+    var out: [text] = []
+    for item in items:
+        out.push(item)
+    var i = 1
+    while i < out.len():
+        val cur = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > cur:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = cur
+        i = i + 1
+    out
 
 fn _orch_caret_auto_place_probe_v1(reg: CaretControllerDispatchRegistryV1,
         plan: CaretLaunchPlanV1, self_addr: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
@@ -1337,11 +1353,72 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
         }))
 
     if action == "shutdown":
+        if target != "" or args.len() > 1 or (args.len() == 1 and args[0] != "--drain-workers"):
+            return (st, false, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(false),
+                "status": SdnValue.String("error"),
+                "code": SdnValue.String("shutdown-invalid-args")
+            }))
+        if args.len() == 0:
+            val reap_note = cs_reap_containers(d)
+            pane_cleanup_session(d.session)
+            return (st, true, _orch_caret_encode_reply_v1({
+                "ok": SdnValue.Bool(true),
+                "status": SdnValue.String("stopped"),
+                "note": SdnValue.String(reap_note.trim())
+            }))
+        var candidate_ids: [text] = []
+        for wid in st.dispatch.workers.keys():
+            val w = st.dispatch.workers[wid]
+            if (w.worker_id != st.worker_id and w.listen_addr != "" and
+                    w.listen_addr != info.listen_addr and not w.revoked):
+                candidate_ids.push(wid)
+        val sorted_ids = _orch_caret_sort_text_v1(candidate_ids)
+        for wid in sorted_ids:
+            var w = st.dispatch.workers[wid]
+            w.draining = true
+            st.dispatch = caret_registry_register_worker_v1(st.dispatch, w)
+        val cap_deadline_us = sosix_time_now_unix_micros() + ORCH_CARET_WORKER_DRAIN_CAP_MS_V1 * 1000
+        var order_vals: [SdnValue] = []
+        var worker_receipts: [SdnValue] = []
+        for wid in sorted_ids:
+            order_vals.push(SdnValue.String(wid))
+            val w = st.dispatch.workers[wid]
+            val left_ms = (cap_deadline_us - sosix_time_now_unix_micros()) / 1000
+            if left_ms <= 0:
+                worker_receipts.push(SdnValue.Dict({
+                    "workerId": SdnValue.String(wid),
+                    "ok": SdnValue.Bool(false),
+                    "status": SdnValue.String("drain-budget-exhausted")
+                }))
+                continue
+            val budget_ms = if left_ms < ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: left_ms else: ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1
+            match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "shutdown", "", [], budget_ms):
+                case Ok(raw):
+                    var w_ok = false
+                    match orchestrator_caret_parse_dict_v1(raw):
+                        case Ok(rd): w_ok = orchestrator_caret_bool_v1(rd, "ok")
+                        case Err(_): pass
+                    val w_status = if w_ok: "stopped" else: "shutdown-rejected"
+                    worker_receipts.push(SdnValue.Dict({
+                        "workerId": SdnValue.String(wid),
+                        "ok": SdnValue.Bool(w_ok),
+                        "status": SdnValue.String(w_status)
+                    }))
+                case Err(rpc_err):
+                    worker_receipts.push(SdnValue.Dict({
+                        "workerId": SdnValue.String(wid),
+                        "ok": SdnValue.Bool(false),
+                        "status": SdnValue.String(rpc_err)
+                    }))
         val reap_note = cs_reap_containers(d)
         pane_cleanup_session(d.session)
         return (st, true, _orch_caret_encode_reply_v1({
             "ok": SdnValue.Bool(true),
             "status": SdnValue.String("stopped"),
+            "workersDrained": SdnValue.Bool(true),
+            "drainedWorkerOrder": SdnValue.Array(order_vals),
+            "drainedWorkers": SdnValue.Array(worker_receipts),
             "note": SdnValue.String(reap_note.trim())
         }))
 
