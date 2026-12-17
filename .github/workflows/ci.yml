@@ -148,7 +148,28 @@ jobs:
           SDK_DIR="${{ steps.sdk.outputs.sdk_dir }}"
           export SIMPLE_LIB="$PWD/_simple_stdlib/src"
           CRASH_RE='SIGSEGV|SIGABRT|SIGILL|SIGBUS|Segmentation fault|panic:|stack overflow|Assertion failed|core dumped|fatal runtime error|Aborted \(core dumped\)'
-          trap 'rm -rf .ci-probe /tmp/ci_native_probe_bin' EXIT
+          CREATED_STDLIB_LINKS=""
+          cleanup_ci() {
+            rm -rf .ci-probe /tmp/ci_native_probe_bin
+            for _lnk in $CREATED_STDLIB_LINKS; do
+              rm -f "$_lnk"
+            done
+          }
+          trap cleanup_ci EXIT
+          if [ -d "$PWD/_simple_stdlib/src/lib" ]; then
+            if [ ! -e src/lib ]; then
+              ln -s "$PWD/_simple_stdlib/src/lib" src/lib
+              CREATED_STDLIB_LINKS="src/lib"
+            else
+              for _item in "$PWD/_simple_stdlib/src/lib/"*; do
+                _base=$(basename "$_item")
+                if [ ! -e "src/lib/$_base" ]; then
+                  ln -s "$_item" "src/lib/$_base"
+                  CREATED_STDLIB_LINKS="$CREATED_STDLIB_LINKS src/lib/$_base"
+                fi
+              done
+            fi
+          fi
 
           run_no_crash() {
             _label=$1
