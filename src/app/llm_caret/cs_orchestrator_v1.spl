@@ -410,7 +410,7 @@ pub fn cs_orchestrator_start_v1(session: text, words: [text]) -> text:
     val pid = process_spawn_async_env(spawn_cmd.0, spawn_cmd.1, child_env)
     if pid <= 0:
         return "orchestrator start failed: spawn returned " + pid.to_text()
-    # A previous server of ours that died or hung is replaced now: reap it
+    # A previous server of ours that died is replaced now (a live but busy one returned above): reap it
     # before its pid is overwritten (a live one is left alone, never killed).
     _cs_orch_reap_spawned_v1(session, 200)
     _cs_orch_spawned_pids[session] = pid
