@@ -219,8 +219,11 @@ pub fn orchestrator_caret_client_command_v1(args: [text]) -> OrchestratorValidat
     idx = idx + 1
     var target = ""
     var rest: [text] = []
-    # register-worker <id> <addr> <token> [os] [arch]: the server reads <id> as target.
-    if ["inspect", "close", "cleanup", "relaunch", "send"].contains(action) or (action == "register-worker" and args.len() > idx + 1):
+    # Same target rule as CS /orchestrator: these server actions read <id> as target;
+    # register-worker takes it only in the positional form (<id> <addr> <token> ...),
+    # never for the single inventory-SDN argument.
+    val positional_register = action == "register-worker" and args.len() >= idx + 3 and not args[idx].contains("caret-worker-inventory-v1")
+    if ["inspect", "close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) or positional_register:
         if idx < args.len():
             target = args[idx]
             idx = idx + 1
