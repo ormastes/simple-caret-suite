@@ -1,13 +1,16 @@
 strings |id, value|
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, P2, open, "Fixed 10 s read timeouts (client caret_session_protocol_v1.spl:179 AND controller->worker RPC caret_worker_dispatch_v1.spl:1050): worker launches agent but controller records Uncertain with no receipt and caller gets read-header-failed", src/app/orchestrator/caret_session_protocol_v1.spl, 179, https://github.com/ormastes/simple-caret-suite/issues/42, 2026-12-19, 2026-12-19, true
+    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, P2, fixed, "Fixed 10 s read timeouts (client caret_session_protocol_v1.spl:179 AND controller->worker RPC caret_worker_dispatch_v1.spl:1050): worker launches agent but controller records Uncertain with no receipt and caller gets read-header-failed", src/app/orchestrator/caret_session_protocol_v1.spl, 179, https://github.com/ormastes/simple-caret-suite/pull/45, 2026-12-19, 2026-12-19, true
 
 bug_investigation_logs |bug_id, line_num, content|
-    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, 0, "Migrated from ormastes/simple PR #18452/#18462 (src/app/orchestrator is owned by ormastes/simple-caret-suite). CS-driven Stage A dispatch confirmed controller->worker RPC timeout leaves req Uncertain while worker launched agent. Issue: https://github.com/ormastes/simple-caret-suite/issues/42"
+    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, 0, "Migrated from ormastes/simple PR #18452/#18462/#18469. Fixed in ormastes/simple-caret-suite PR #45 (merge 4ac4400bcc1e7e0ac266c7b859312dc1fecdcadd, closes #42): scoped 120s/150s/180s nested launch read timeouts; verified live CS Stage A loopback on thor linux_aarch64 (launch-plan ok, inspect-uid Running with receipt)."
 
 bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
     caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, 2, "Per-action or configurable read timeout in caret_session_protocol_v1 client & caret_worker_dispatch_v1 controller->worker RPC", 2026-12-19, split-guard
 
 bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
-    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, common, developer_tools.orchestrator, bugfix, candidate, src/app/orchestrator/caret_session_protocol_v1.spl, https://github.com/ormastes/simple-caret-suite/issues/42, 2026-12-19, split-guard
+    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, common, developer_tools.orchestrator, bugfix, reviewed, src/app/orchestrator/caret_session_protocol_v1.spl, https://github.com/ormastes/simple-caret-suite/pull/45, 2026-12-19, split-guard
+
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    caret_client_fixed_10s_read_timeout_launch_plan_2026-12-19, fixed, , https://github.com/ormastes/simple-caret-suite/pull/45, 2026-12-19, split-guard
