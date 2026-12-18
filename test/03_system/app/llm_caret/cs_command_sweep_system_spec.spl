@@ -45,6 +45,9 @@ describe "cs command sweep":
         if not file_exists(root + "/src/app/llm_caret/cs_main.spl"):
             pending("BLOCKED: spec must run from the checkout root (cwd " + root + ")")
             return
+        if not file_exists("/bin/sh"):
+            pending("BLOCKED: /bin/sh missing")
+            return
         val (tag_out, _te, _trc) = process_run("/bin/sh", ["-c", "echo $$-$(date +%s)"])
         val tag = tag_out.trim()
         val dir = "/tmp/cs_command_sweep_" + tag
