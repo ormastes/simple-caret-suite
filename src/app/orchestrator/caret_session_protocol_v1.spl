@@ -176,7 +176,8 @@ pub fn orchestrator_caret_client_call_v1(runtime_dir: text, config_arg: text,
     val stream = match TcpStream.connect_timeout(info.listen_addr, 10000):
         case Ok(s): s
         case Err(_): return Err("orchestrator-caret-connect-failed")
-    # Launch actions wait on the controller->worker RPC (120 s), so this read must outlast it.
+    # launch-plan waits on the controller->worker RPC (120 s), so this read must outlast it;
+    # launch/relaunch start a provider locally and are as slow.
     val read_ms = if action == "launch-plan" or action == "launch" or action == "relaunch": 150000 else: 10000
     val _rt = stream.set_read_timeout(Some(read_ms))
     val _wt = stream.set_write_timeout(Some(10000))
