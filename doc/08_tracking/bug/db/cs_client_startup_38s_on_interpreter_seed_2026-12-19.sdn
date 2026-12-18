@@ -1,0 +1,10 @@
+strings |id, value|
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    cs_client_startup_38s_on_interpreter_seed_2026-12-19, P3, open, "Each cs client invocation (cs --ctl) takes ~37-46 s to start under the interpreted Rust seed (control server ~36 s), forcing cs_command_sweep timeout budget to 900 s (ormastes/simple#18482); perf bug, native CS build expected to remove it", src/app/llm_caret/cs_main.spl, 2015, https://github.com/ormastes/simple-caret-suite/issues/49, 2026-12-19, 2026-12-19, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    cs_client_startup_38s_on_interpreter_seed_2026-12-19, 0, "Migrated from ormastes/simple PR #18483 (commit 643dec59dfe24622ad0d1197d11c6ed4a477ee98; src/app/llm_caret is owned by ormastes/simple-caret-suite). Reproducer: test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl. Issue: https://github.com/ormastes/simple-caret-suite/issues/49"
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    cs_client_startup_38s_on_interpreter_seed_2026-12-19, common, developer_tools.llm_caret, bugfix, candidate, src/app/llm_caret/cs_main.spl, https://github.com/ormastes/simple-caret-suite/issues/49, 2026-12-19, split-guard
