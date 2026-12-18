@@ -39,7 +39,8 @@ use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args
     cs_wants_help, cs_cli_help_text, cs_native_keys_via}
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command, cs_roster_indices,
     cs_frame_rows, cs_fit, cs_header_buttons, cs_header_status_w, cs_agent_area}
-use app.llm_caret.cs_main.{_cs_live_layout_snapshot, _cs_mouse_action_modal, _cs_modal_open}
+use app.llm_caret.cs_main.{_cs_live_layout_snapshot, _cs_mouse_action_modal, _cs_modal_open,
+    _cs_text_to_u8, _cs_split_sgr_mouse_bytes}
 use app.llm_caret.workbench.mouse_router.{CaretMouseEventV1, CaretMouseKindV1, CaretMouseButtonV1, CaretUiActionV1,
     new_mouse_router_state_v1, route_mouse_event_v1}
 use app.llm_caret.cs_launch_modal.{cs_launch_modal_new_v1, cs_launch_modal_open_launcher_v1, cs_launch_modal_open_picker_v1,
@@ -546,3 +547,17 @@ describe "cs composer rect equals the painted composer rows":
                 val on_composer = route_mouse_event_v1(new_mouse_router_state_v1(), layout, _hdr_mouse(CaretMouseKindV1.Press, 1, r), true, true)
                 expect(on_composer.forward_seq).to_equal("")
                 r = r + 1
+
+    it "converts replay text into [u8] chunks and splits SGR mouse bytes":
+        expect(_cs_text_to_u8("").len()).to_equal(0)
+        val chunk: [u8] = _cs_text_to_u8("\x1b[<0;10;5Mab")
+        expect(chunk.len()).to_equal(12)
+        val (events, rest) = _cs_split_sgr_mouse_bytes(chunk, 1000)
+        expect(events.len()).to_equal(1)
+        expect(events[0].kind == CaretMouseKindV1.Press).to_equal(true)
+        expect(events[0].button == CaretMouseButtonV1.Left).to_equal(true)
+        expect(events[0].col).to_equal(9)
+        expect(events[0].row).to_equal(4)
+        expect(rest.len()).to_equal(2)
+        expect(rest[0] as i64).to_equal(97)
+        expect(rest[1] as i64).to_equal(98)

@@ -1415,6 +1415,12 @@ fn _cs_mouse_action_modal(action: CaretUiActionV1) -> text:
         case CaretUiActionV1.OpenHostPicker: "picker"
         case _: ""
 
+fn _cs_text_to_u8(s: text) -> [u8]:
+    var out: [u8] = []
+    for b in s.bytes():
+        out.push(b as u8)
+    out
+
 fn _cs_split_sgr_mouse_bytes(raw: [u8], now_ms: i64) -> ([CaretMouseEventV1], [u8]):
     var events: [CaretMouseEventV1] = []
     var non_mouse: [u8] = []
@@ -1726,7 +1732,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             prev = frame
             dirty = false
         val before = time_now_monotonic_ms()
-        var chunk = replay.bytes()
+        var chunk: [u8] = _cs_text_to_u8(replay)
         replay = ""
         if chunk.len() == 0:
             chunk = terminal_read_stdin_timeout(4096, 50)
