@@ -42,3 +42,13 @@ affordance" (4 examples) red -> green; SGR press/release scenario added to
 - **System Spec (`cs_command_sweep_system_spec.spl`):** `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl outcome=ERROR declared>=1 executed=1 passed=0 failed=1 skipped=0 blocked=0 dropped=0` (POSIX `/bin/sh` + `/tmp/` usage and `cs_main.spl:1732` HIR lowering `[i64]` vs `[u8]` mismatch on seed).
 - **System PTY Spec (`cs_launch_dialogs_pty_spec.spl`):** `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 skipped=0 blocked=1 dropped=0` (`BLOCKED: /bin/sh missing`).
 - **Status:** Kept `fix-implemented-verification-pending` pending Linux/POSIX PTY verification and `cs_main.spl:1732` seed HIR fix.
+
+## Windows Verification Receipt — Wave 6 Lane 1 (2026-12-18)
+
+- **Host / Env:** `windows_x86_64` (PowerShell 5.1)
+- **Runtime:** `simple-local-20261205-lazyjit-beta.exe` (`SIMPLE_LIB=src`)
+- **Overlay:** `simple-caret-suite@453b39e55012242e255e64e1ed74d73514dfe4c8` (`work/cs-main-u8-chunk-fix-20261218`) overlaid on `ormastes/simple@eece8fe81ef059a69274296b0695fe4ca2ad55de` (`origin/release/1.0.0`)
+- **CLI Help (`cs_main.spl --help`):** exited `0` (`HELP_RC=0`, full help text printed, 0 HIR/runtime errors) after adding `_cs_text_to_u8` at `src/app/llm_caret/cs_main.spl:1735`.
+- **Unit Spec (`cs_main_spec.spl`):** `SPEC FILE VERDICT: test/01_unit/app/llm_caret/cs_main_spec.spl outcome=OK declared>=32 executed=32 passed=32 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 32 total, 32 passed, 0 failed`, includes `_cs_text_to_u8` -> `_cs_split_sgr_mouse_bytes` test).
+- **System Spec (`cs_command_sweep_system_spec.spl`):** `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 skipped=0 blocked=1 dropped=0` (`Results: 0 total, 0 passed, 0 failed, 1 blocked`, `BLOCKED: /bin/sh missing`, 0 HIR errors).
+- **Status:** Kept `fix-implemented-verification-pending` until Linux PTY/`/bin/sh` execution.
