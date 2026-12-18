@@ -1,0 +1,13 @@
+strings |id, value|
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, P3, open, "CS /orchestrator register-worker cannot send the inventory-SDN form (whitespace split; tail.len()==1 never matches)", src/app/llm_caret/cs_orchestrator_v1.spl, 918, https://github.com/ormastes/simple-caret-suite/issues/43, 2026-12-19, 2026-12-19, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, 0, "Migrated from ormastes/simple PR #18462 (src/app/llm_caret is owned by ormastes/simple-caret-suite). Issue: https://github.com/ormastes/simple-caret-suite/issues/43"
+
+bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, 2, "Support raw/quoted inventory-SDN argument passing in CS /orchestrator register-worker", 2026-12-19, split-guard
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, common, developer_tools.llm_caret, bugfix, candidate, src/app/llm_caret/cs_orchestrator_v1.spl, https://github.com/ormastes/simple-caret-suite/issues/43, 2026-12-19, split-guard
