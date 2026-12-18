@@ -1,0 +1,16 @@
+strings |id, value|
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    caret_client_register_worker_positional_never_sets_target_2026-12-19, P2, fixed, "caret-client register-worker <id> <addr> <token> returns register-worker-invalid-args: the client never sets target, so the server's positional branch never runs", src/app/orchestrator/caret_session_protocol_v1.spl, 222, https://github.com/ormastes/simple-caret-suite/pull/37, 2026-12-19, 2026-12-19, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    caret_client_register_worker_positional_never_sets_target_2026-12-19, 0, "Migrated from ormastes/simple PR #18452. Fixed in ormastes/simple-caret-suite PR #37 (commits 1f176ff1ec6 / f16e71ded72, merge 6354e35ec0ec940ca3f35202c1c5e3625f518ef6); live verified on thor linux_aarch64 (worker-registered w9, hosts count: 2)."
+
+bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
+    caret_client_register_worker_positional_never_sets_target_2026-12-19, 1, "Positional target routing rule parity with CS /orchestrator", 2026-12-19, split-guard
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    caret_client_register_worker_positional_never_sets_target_2026-12-19, common, developer_tools.orchestrator, bugfix, reviewed, src/app/orchestrator/caret_session_protocol_v1.spl, https://github.com/ormastes/simple-caret-suite/pull/37, 2026-12-19, split-guard
+
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    caret_client_register_worker_positional_never_sets_target_2026-12-19, fixed, , https://github.com/ormastes/simple-caret-suite/pull/37, 2026-12-19, split-guard
