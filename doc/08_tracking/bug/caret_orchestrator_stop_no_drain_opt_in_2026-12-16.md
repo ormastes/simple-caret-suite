@@ -2,7 +2,7 @@
 
 - **Id:** caret_orchestrator_stop_no_drain_opt_in_2026-12-16
 - **Severity:** P3 (feature)
-- **Status:** fix-implemented-verification-pending
+- **Status:** closed (fixed)
 - **Found by:** lane R1, 2026-12-16, second worker process (loopback only) live run
 
 ## Observed
@@ -40,3 +40,10 @@ them on controller stop, with a defined shutdown order.
     `simple-local-20261205-lazyjit-beta.exe`):
     `test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl`
     -> `outcome=OK declared>=4 executed=4 passed=4 failed=0 skipped=0 blocked=0 dropped=0`.
+- 2026-12-18 Lane D Windows verification (`simple-caret-suite@cf4b9917321f30670b45577a0c845f00dc506fce`
+  overlaid on `ormastes/simple@2eb09ba36368fb74c08f7827305791f27e9fbb76`, `simple-local-20261205-lazyjit-beta.exe`,
+  `SIMPLE_LIB=src`, `windows_x86_64`):
+  `test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl` ->
+  `SPEC FILE VERDICT: test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl outcome=OK declared>=4 executed=4 passed=4 failed=0 skipped=0 blocked=0 dropped=0`
+  (`Results: 4 total, 4 passed, 0 failed`). Closed as `fixed` under Tracking v2 §9
+  (`allowed_common_global`, `applicability=common`, `confidence=reviewed`).

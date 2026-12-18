@@ -2,7 +2,7 @@
 
 - **Id:** cs_live_layout_snapshot_rects_diverge_from_renderer_2026-12-16
 - **Severity:** P3
-- **Status:** fix-implemented-verification-pending
+- **Status:** closed (fixed)
 - **Found by:** lane T2 (cs header click affordance), 2026-12-16
 
 ## Symptom
@@ -30,3 +30,11 @@ example comparing a rect edge to the divider column in `cs_frame_rows`.
 `term_x = cols - pane_w`, `roster_w = term_x - 1`; below `CS_SPLIT_MIN_COLS`
 the roster is full width and there is no pane rect. Pinned by cs_main_spec
 "places the roster and terminal rects on the rendered split".
+
+## Windows Verification Receipt (2026-12-18)
+
+- **Host / Env:** `windows_x86_64` (PowerShell 5.1)
+- **Runtime:** `simple-local-20261205-lazyjit-beta.exe` (`SIMPLE_LIB=src`)
+- **Overlay:** `simple-caret-suite@cf4b9917321f30670b45577a0c845f00dc506fce` overlaid on `ormastes/simple@2eb09ba36368fb74c08f7827305791f27e9fbb76` (`origin/release/1.0.0`)
+- **Spec:** `test/01_unit/app/llm_caret/cs_main_spec.spl` -> `SPEC FILE VERDICT: test/01_unit/app/llm_caret/cs_main_spec.spl outcome=OK declared>=31 executed=31 passed=31 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 31 total, 31 passed, 0 failed`, includes `"places the roster and terminal rects on the rendered split"`).
+- **Closure:** Closed as `fixed` under Tracking v2 §9 (`allowed_common_global`, `applicability=common`, `confidence=reviewed`).
