@@ -219,7 +219,8 @@ pub fn orchestrator_caret_client_command_v1(args: [text]) -> OrchestratorValidat
     idx = idx + 1
     var target = ""
     var rest: [text] = []
-    if ["inspect", "close", "cleanup", "relaunch", "send"].contains(action):
+    # register-worker <id> <addr> <token> [os] [arch]: the server reads <id> as target.
+    if ["inspect", "close", "cleanup", "relaunch", "send"].contains(action) or (action == "register-worker" and args.len() > idx + 1):
         if idx < args.len():
             target = args[idx]
             idx = idx + 1
