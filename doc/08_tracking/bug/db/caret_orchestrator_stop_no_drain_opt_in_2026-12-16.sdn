@@ -1,11 +1,30 @@
 strings |id, value|
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, P3, fix-implemented-verification-pending, "feature request: /orchestrator stop has no opt-in to drain and stop registered worker processes; today stop correctly leaves workers it did not start running (Ruling R-a)", src/app/orchestrator/caret_session_service_v1.spl, 1347, test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl, 2026-12-16, 2026-12-17, true
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, P3, closed, "feature request: /orchestrator stop has no opt-in to drain and stop registered worker processes; today stop correctly leaves workers it did not start running (Ruling R-a)", src/app/orchestrator/caret_session_service_v1.spl, 1347, test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl, 2026-12-16, 2026-12-18, true
 
 bug_investigation_logs |bug_id, line_num, content|
     caret_orchestrator_stop_no_drain_opt_in_2026-12-16, 0, "2026-12-16 lane R1: live, /orchestrator stop reaped only the controller; the registered sim-a worker and its agent ran until the worker's owner sent SIGTERM (worker pane cleanup then reaped the agent). Fable Ruling R-a: correct default. Opt-in drain-on-stop is a feature, not a fix."
     caret_orchestrator_stop_no_drain_opt_in_2026-12-16, 1, "2026-12-17 Worker 2B: implemented opt-in --drain-workers on /orchestrator stop and caret-client shutdown (cs_orchestrator_v1.spl, help_v1.spl, caret_session_service_v1.spl; 6000 ms shared cap, ascending worker_id order, pre-RPC draining=true, fail-closed invalid args, Ruling R-a default preserved). Verified via test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl 4/4 PASS on Windows overlay (ormastes/simple@283cdc5d3bf, simple-local-20261205-lazyjit-beta.exe)."
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, 2, "2026-12-18 lane D Windows verification (simple-caret-suite@cf4b9917321f30670b45577a0c845f00dc506fce overlaid on release/1.0.0@2eb09ba36368fb74c08f7827305791f27e9fbb76, simple-local-20261205-lazyjit-beta.exe): test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl 4/4 PASS; closed under Tracking v2 §9 allowed_common_global."
 
 bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
     caret_orchestrator_stop_no_drain_opt_in_2026-12-16, 2, "feature: opt-in flag that drains registered workers on stop; ownership rules fixed by Ruling R-a", 2026-12-16, laner1/r1
+
+bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, common, developer_tools.orchestrator, verification, reviewed, src/app/orchestrator/caret_session_service_v1.spl, test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl, 2026-12-18, lane-d
+
+bug_effort |bug_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, est_lane_d_active, remaining, active, not_applicable, , , , high, , doc/08_tracking/bug/caret_orchestrator_stop_no_drain_opt_in_2026-12-16.md, 2026-12-18, lane-d
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, crit_orch_stop_drain_workers, test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl, , one_eligible, 
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, crit_orch_stop_drain_workers, rcpt_win_20261218_orch_stop_drain, pass, 4, windows_x86_64, interpreter, lazyjit, seed, cf4b9917321f30670b45577a0c845f00dc506fce, , doc/08_tracking/bug/caret_orchestrator_stop_no_drain_opt_in_2026-12-16.md, 2026-12-18
+
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, fixed, rcpt_win_20261218_orch_stop_drain, doc/08_tracking/bug/caret_orchestrator_stop_no_drain_opt_in_2026-12-16.md, 2026-12-18, lane-d
+
+bug_closure |bug_id, reason, raw_status, recorded_at|
+    caret_orchestrator_stop_no_drain_opt_in_2026-12-16, fixed_verified, closed, 2026-12-18

@@ -31,3 +31,12 @@ Not reproduced live (the live spec's worker answers promptly).
   CSO-05 "bounds the pre-placement live probe of a worker that accepts and
   never answers": 8/9 (probe took ~10 s) -> 9/9. Other RPC callers keep their
   10 s per-operation timeouts.
+
+## Windows Verification Receipt (2026-12-18)
+
+- **Host / Env:** `windows_x86_64` (PowerShell 5.1)
+- **Runtime:** `simple-local-20261205-lazyjit-beta.exe` (`SIMPLE_LIB=src`)
+- **Overlay:** `simple-caret-suite@cf4b9917321f30670b45577a0c845f00dc506fce` overlaid on `ormastes/simple@2eb09ba36368fb74c08f7827305791f27e9fbb76` (`origin/release/1.0.0`)
+- **Integration Spec:** `test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl` -> `SPEC FILE VERDICT: test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl outcome=OK declared>=12 executed=12 passed=12 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 12 total, 12 passed, 0 failed`).
+- **Primary Live System Spec:** `test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl` -> `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 in_development=0 blocked=1 dropped=0` (`BLOCKED: needs /proc to tell an exited (zombie) worker from a live one`).
+- **Status:** Kept `fix-implemented-verification-pending` pending Linux/POSIX host run of `cs_orchestrator_second_worker_live_spec.spl`.

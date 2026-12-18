@@ -2,7 +2,7 @@
 
 - **Id:** cs_mouse_open_new_session_variants_no_producer_2026-12-16
 - **Severity:** P3
-- **Status:** SUPERSEDED (migrated to https://github.com/ormastes/simple-caret-suite/blob/5d8008526f9295ef502b924a0acc080f8f97f1d8/doc/08_tracking/bug/db/cs_mouse_open_new_session_variants_no_producer_2026-12-16.sdn)
+- **Status:** fix-implemented-verification-pending (migrated to https://github.com/ormastes/simple-caret-suite/blob/5d8008526f9295ef502b924a0acc080f8f97f1d8/doc/08_tracking/bug/db/cs_mouse_open_new_session_variants_no_producer_2026-12-16.sdn)
 - **Found by:** lane R3 (cs command sweep), 2026-12-16
 
 ## Symptom
@@ -32,3 +32,13 @@ launcher / picker through `_cs_modal_open` (`_cs_mouse_action_modal`).
 Evidence: `test/01_unit/app/llm_caret/cs_main_spec.spl` "cs header click
 affordance" (4 examples) red -> green; SGR press/release scenario added to
 `test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl`.
+
+## Windows Verification Receipt (2026-12-18)
+
+- **Host / Env:** `windows_x86_64` (PowerShell 5.1)
+- **Runtime:** `simple-local-20261205-lazyjit-beta.exe` (`SIMPLE_LIB=src`)
+- **Overlay:** `simple-caret-suite@cf4b9917321f30670b45577a0c845f00dc506fce` overlaid on `ormastes/simple@2eb09ba36368fb74c08f7827305791f27e9fbb76` (`origin/release/1.0.0`)
+- **Unit Spec:** `test/01_unit/app/llm_caret/cs_main_spec.spl` -> `SPEC FILE VERDICT: test/01_unit/app/llm_caret/cs_main_spec.spl outcome=OK declared>=31 executed=31 passed=31 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 31 total, 31 passed, 0 failed`, includes `"cs header click affordance"` and `"cs header buttons agree with the painted dashboard"`).
+- **System Spec (`cs_command_sweep_system_spec.spl`):** `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl outcome=ERROR declared>=1 executed=1 passed=0 failed=1 skipped=0 blocked=0 dropped=0` (POSIX `/bin/sh` + `/tmp/` usage and `cs_main.spl:1732` HIR lowering `[i64]` vs `[u8]` mismatch on seed).
+- **System PTY Spec (`cs_launch_dialogs_pty_spec.spl`):** `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 skipped=0 blocked=1 dropped=0` (`BLOCKED: /bin/sh missing`).
+- **Status:** Kept `fix-implemented-verification-pending` pending Linux/POSIX PTY verification and `cs_main.spl:1732` seed HIR fix.
