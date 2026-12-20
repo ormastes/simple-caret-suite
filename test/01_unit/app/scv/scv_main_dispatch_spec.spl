@@ -16,6 +16,13 @@ fn _main_tmp(tag: text) -> text:
     root
 
 describe "SCV main.spl complete subcommand dispatch":
+    it "reports an unavailable trace registry for preview and freeze":
+        val root = _main_tmp("trace_gate")
+        val path = "doc/05_design/current.md"
+        expect(scv_dispatch_main_args(root, ["trace-gate", path])).to_equal(2)
+        expect(scv_dispatch_main_args(root, ["trace-gate", "--freeze", path])).to_equal(2)
+        dir_remove_all(root)
+
     it "dispatches host-capture, host-copy, host-move, and host-delete":
         val root = _main_tmp("host")
         expect(file_write_bytes("{root}/src.txt", "hello-host\n".bytes())).to_equal(true)
