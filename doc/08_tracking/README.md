@@ -1,7 +1,12 @@
 # Tracking — `simple-caret-suite`
 
-Canonical issue tracker for new product bugs, TODOs, and features in `simple-caret-suite` (`llm_caret`, `scv` gateway, `orchestrator`, `devhub`, `dev_server`):
-- GitHub Issues: https://github.com/ormastes/simple-caret-suite/issues
+Use this repository's SDN files as the record of product work. Run the Simple tracking commands from this checkout.
+
+- Bugs use the [per-bug SDN shards](bug/db/).
+- Todos use [the todo database](todo/todo_db.sdn).
+- Feature requests use [the feature database](feature/feature_db.sdn).
+
+Use [GitHub Issues](https://github.com/ormastes/simple-caret-suite/issues) for external reports and link them from the local records.
 
 ## Provenance & Parent Split Boundary
 
