@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/ormastes/simple/release/1.0.0/assets/brand/simple-iceman.svg" width="72" alt="Simple"></p>
+
 # Simple Caret Suite
 
 Multi-agent terminal workbench and developer tooling written in [Simple](https://github.com/ormastes/simple): Caret, SCV gateway, orchestrator, DevHub and dev server.
