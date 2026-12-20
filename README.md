@@ -40,6 +40,8 @@ simple compile tests/standalone_suite_check.spl --format=smf -o standalone_suite
 
 Dev Server loads `config/dev_server/developer_server_policy_v1.sdn` from the current directory. From an extracted native bundle that includes Dev Server, run `bin/simple-dev-server policy-check` at the bundle root. On Windows the executable is `bin/simple-dev-server.exe`.
 
+Native packaging uses the SDK-owned mail delivery and spool admission modules from `src/app/mail_server/` and the gateway's SCV field validators from `src/compiler/80.driver/scv/scv_config_fields_v1.spl`. It checks out these build inputs and `src/lib` at the release tag selected by the compiler download step.
+
 ## Layout
 
 ```
