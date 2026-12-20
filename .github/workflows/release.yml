@@ -518,19 +518,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout Simple SDK sources
-        uses: actions/checkout@v4
-        with:
-          repository: ormastes/simple
-          ref: release/1.0.0
-          path: _simple_stdlib
-          fetch-depth: 1
-          sparse-checkout: |
-            src/lib
-            src/app/mail_server
-            src/compiler/80.driver/scv
-          persist-credentials: false
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -635,6 +622,19 @@ jobs:
           "$simple_bin" --version
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
           echo "rc_tag=$RC_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sources for the selected Simple RC
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: refs/tags/${{ steps.sdk.outputs.rc_tag }}
+          path: _simple_stdlib
+          fetch-depth: 1
+          sparse-checkout: |
+            src/lib
+            src/app/mail_server
+            src/compiler/80.driver/scv
+          persist-credentials: false
 
       - name: Compile check, attempt native entrypoint builds, and package when buildable
         id: native
@@ -848,6 +848,9 @@ jobs:
                           shutil.copy2(mp, dst, follow_symlinks=True)
 
                   created_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                  sdk_source_commit = subprocess.check_output(
+                      ["git", "-C", "_simple_stdlib", "rev-parse", "HEAD"], text=True
+                  ).strip()
                   manifest_lines = [
                       "schema: simple-native-release-manifest/1",
                       "package_id: simple-caret-suite",
@@ -855,6 +858,7 @@ jobs:
                       f"tag: {rel_tag}",
                       f"platform: {platform}",
                       f"simple_rc_tag: {rc_tag}",
+                      f"simple_sdk_source_commit: {sdk_source_commit}",
                       f"created_at_utc: {created_utc}",
                       "binaries:",
                   ]
