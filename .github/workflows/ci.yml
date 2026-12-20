@@ -61,6 +61,7 @@ jobs:
             [ -s "$mpath" ] || { echo "ERROR: missing or empty member manifest $mpath" >&2; exit 1; }
           done
           [ -s "src/app/dev_server/types_v1.spl" ] || { echo "ERROR: missing check target src/app/dev_server/types_v1.spl" >&2; exit 1; }
+          [ -s "config/dev_server/developer_server_policy_v1.sdn" ] || { echo "ERROR: missing Dev Server runtime policy" >&2; exit 1; }
           [ -s "test/01_unit/app/cli/caret_command_route_spec.spl" ] || { echo "ERROR: missing representative test test/01_unit/app/cli/caret_command_route_spec.spl" >&2; exit 1; }
           echo "Manifest verified: $manifest (simple-caret-suite)"
 

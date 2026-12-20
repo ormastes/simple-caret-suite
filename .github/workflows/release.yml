@@ -468,6 +468,7 @@ jobs:
           [ -s "$ext_root/package.sdn" ]
           [ -s "$ext_root/README.md" ]
           [ -s "$ext_root/release-manifest.sdn" ]
+          cmp config/dev_server/developer_server_policy_v1.sdn "$ext_root/config/dev_server/developer_server_policy_v1.sdn"
           ls "$ext_root"/LICENSE* >/dev/null
           for member in simple-caret simple-scv simple-orchestrator simple-devhub simple-dev-server; do
             [ -s "$ext_root/packages/$member/package.sdn" ]
@@ -818,6 +819,11 @@ jobs:
                       src = pathlib.Path(fpath)
                       if src.is_file():
                           shutil.copy2(src, stage_root / fpath, follow_symlinks=True)
+                  dev_server_policy = pathlib.Path("config/dev_server/developer_server_policy_v1.sdn")
+                  if any(name == "simple-dev-server" for name, _, _, _ in built_rows):
+                      staged_policy = stage_root / dev_server_policy
+                      staged_policy.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(dev_server_policy, staged_policy)
                   if pathlib.Path("packages").is_dir():
                       for mp in sorted(pathlib.Path("packages").glob("*/package.sdn")):
                           dst = stage_root / mp
@@ -868,6 +874,9 @@ jobs:
                           raise SystemExit(f"ERROR: missing extracted binary {rel_bin}")
                   if not (ext_root / "package.sdn").is_file() or not (ext_root / "native-manifest.sdn").is_file():
                       raise SystemExit("ERROR: missing metadata in extracted native archive")
+                  if any(name == "simple-dev-server" for name, _, _, _ in built_rows):
+                      if (ext_root / dev_server_policy).read_bytes() != dev_server_policy.read_bytes():
+                          raise SystemExit("ERROR: Dev Server runtime policy differs in extracted native archive")
                   print(f"Clean-room native verification PASS: {tar_name} ({tar_sha})")
 
                   if gh_out:
