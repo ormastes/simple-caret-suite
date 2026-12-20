@@ -518,7 +518,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout Simple stdlib (sparse src/lib)
+      - name: Checkout Simple SDK sources
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
@@ -527,6 +527,8 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             src/lib
+            src/app/mail_server
+            src/compiler/80.driver/scv
           persist-credentials: false
 
       - name: Set up Python
@@ -688,7 +690,21 @@ jobs:
                                   dst.symlink_to(item.resolve())
                               created_links.append(dst)
 
-              def run_cmd(cmd, timeout_sec, env=None):
+              sdk_module_files = {
+                  "src/app/mail_server": (
+                      "delivery_state_v1.spl",
+                      "spool_admission_v1.spl",
+                  ),
+                  "src/compiler/80.driver/scv": ("scv_config_fields_v1.spl",),
+              }
+              for module_path, files in sdk_module_files.items():
+                  destination = pathlib.Path(module_path)
+                  destination.mkdir(parents=True)
+                  created_links.append(destination)
+                  for name in files:
+                      shutil.copy2(pathlib.Path("_simple_stdlib") / destination / name, destination / name)
+
+              def run_cmd(cmd, timeout_sec, env=None, cwd=None):
                   try:
                       proc = subprocess.run(
                           cmd,
@@ -698,6 +714,7 @@ jobs:
                           errors="replace",
                           timeout=timeout_sec,
                           env=env,
+                          cwd=cwd,
                       )
                       return proc.returncode, proc.stdout
                   except subprocess.TimeoutExpired as exc:
@@ -877,6 +894,13 @@ jobs:
                   if any(name == "simple-dev-server" for name, _, _, _ in built_rows):
                       if (ext_root / dev_server_policy).read_bytes() != dev_server_policy.read_bytes():
                           raise SystemExit("ERROR: Dev Server runtime policy differs in extracted native archive")
+                      server_path = (ext_root / "bin" / f"simple-dev-server{exe_ext}").resolve()
+                      rc, log = run_cmd([str(server_path), "policy-check"], 30, cwd=ext_root)
+                      if rc != 0 or "policy=PASS schema=simple.developer-server-policy/v1" not in log:
+                          raise SystemExit(f"ERROR: extracted Dev Server policy-check failed (rc={rc}): {log[-2000:]}")
+                      rc, log = run_cmd([str(server_path), "policy-check", "--path", "missing-policy.sdn"], 30, cwd=ext_root)
+                      if rc != 2 or "policy=FAIL" not in log:
+                          raise SystemExit(f"ERROR: Dev Server did not reject a missing policy (rc={rc}): {log[-2000:]}")
                   print(f"Clean-room native verification PASS: {tar_name} ({tar_sha})")
 
                   if gh_out:
