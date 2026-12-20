@@ -38,6 +38,8 @@ Compile-check the suite:
 simple compile tests/standalone_suite_check.spl --format=smf -o standalone_suite_check.smf
 ```
 
+Dev Server loads `config/dev_server/developer_server_policy_v1.sdn` from the current directory. From an extracted native bundle that includes Dev Server, run `bin/simple-dev-server policy-check` at the bundle root. On Windows the executable is `bin/simple-dev-server.exe`.
+
 ## Layout
 
 ```
