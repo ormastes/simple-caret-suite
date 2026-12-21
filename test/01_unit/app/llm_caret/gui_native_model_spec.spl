@@ -16,6 +16,9 @@ use app.llm_caret.gui_native_model.{caret_native_state, caret_native_key,
 
     caret_native_apply_response}
 
+use app.llm_caret.cs_dashboard_model.{CsAgent, cs_dashboard_new}
+use app.llm_caret.cs_gui_native_host.{cs_native_state_from_dashboard, cs_native_type}
+
 describe "LLM Caret native GUI interaction model":
     # @manual scenario evidence
     it "types lowercase prompt text from winit key codes":
@@ -47,3 +50,31 @@ describe "LLM Caret native GUI interaction model":
         expect(final_state.user).to_equal("test")
         expect(final_state.assistant).to_equal("hello")
         expect(final_state.turn).to_equal(1)
+
+    it "replaces the previous agent screen on a typed switch with no manager panes":
+        step("Switch between agents with no pane and keep prompt echo scoped to the selected agent")
+        var dash = cs_dashboard_new("caret-j10-native-switch-no-manager-panes")
+        dash.agents = [
+            CsAgent(agent_id: "agent-a", spec: "claude", status: "gone", pid: -1,
+                pane_id: "", cpu_pct: -1.0, rss_mb: -1, detail: "A has no pane"),
+            CsAgent(agent_id: "agent-b", spec: "codex", status: "pending", pid: -1,
+                pane_id: "", cpu_pct: -1.0, rss_mb: -1, detail: "B is waiting for a pane"),
+        ]
+        dash.selected = 0
+        dash.screen = ["previous output from A"]
+        val initial = cs_native_state_from_dashboard(dash, "software", false)
+        val switched = cs_native_type(initial, "/switch agent-b\n")
+        expect(switched.last_frame.selected_agent).to_equal("agent-b")
+        val b_screen = switched.dash.screen.join("\n")
+        expect(b_screen).to_contain("B is waiting for a pane")
+        expect(b_screen.contains("previous output from A")).to_equal(false)
+        expect(b_screen.contains("Sent to agent-a:")).to_equal(false)
+
+        val prompted = cs_native_type(switched, "B local prompt\n")
+        expect(prompted.dash.screen.join("\n")).to_contain("Sent to agent-b: B local prompt")
+        val returned = cs_native_type(prompted, "/switch agent-a\n")
+        expect(returned.last_frame.selected_agent).to_equal("agent-a")
+        val a_screen = returned.dash.screen.join("\n")
+        expect(a_screen).to_contain("A has no pane")
+        expect(a_screen.contains("B local prompt")).to_equal(false)
+        expect(a_screen.contains("Sent to agent-b:")).to_equal(false)
