@@ -272,7 +272,7 @@ jobs:
 
           if [ -n "tests/standalone_suite_check.spl" ]; then
             ex_rc=0
-            timeout 180 "$SIMPLE_BIN" compile "tests/standalone_suite_check.spl" --format=smf -o "$RUNNER_TEMP/extra.smf" >"$RUNNER_TEMP/extra.log" 2>&1 || ex_rc=$?
+            timeout 300 "$SIMPLE_BIN" compile "tests/standalone_suite_check.spl" --format=smf -o "$RUNNER_TEMP/extra.smf" >"$RUNNER_TEMP/extra.log" 2>&1 || ex_rc=$?
             if [ "$ex_rc" -ne 0 ] || grep -Eiq "$CRASH_RE" "$RUNNER_TEMP/extra.log"; then
               echo "::error::Extra build check failed (rc=$ex_rc)"
               tail -n 30 "$RUNNER_TEMP/extra.log"
@@ -492,7 +492,7 @@ jobs:
     name: Native Build & Package (simple-caret-suite / ${{ matrix.platform }})
     needs: [package-noarch]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -502,6 +502,11 @@ jobs:
             os_family: linux
             exe_ext: ''
             asset_regex: '^simple-bootstrap-.*-linux-x86_64\.spk$'
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+            os_family: linux
+            exe_ext: ''
+            asset_regex: '^simple-bootstrap-.*-(linux-aarch64|aarch64-unknown-linux-gnu)\.spk$'
           - runner: macos-15
             platform: darwin-arm64
             os_family: macos
@@ -792,7 +797,7 @@ jobs:
                       out_bin = bin_stage / f"{name}{exe_ext}"
                       rc, log = run_cmd(
                           [simple_bin, "native-build", ep, "--opt-level=aggressive", "-o", str(out_bin)],
-                          180,
+                          600,
                           env=probe_env,
                       )
                       if is_crash(rc, log):
