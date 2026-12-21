@@ -198,7 +198,9 @@ fn _blocked(harness: text) -> bool:
 # provider-side usage/rate limit is a visible BLOCKED row: the
 # dashboard-to-pane pipeline worked end to end; the host account is exhausted.
 fn _provider_limited(run: LiveRun, harness: text) -> bool:
-    if run.screen.contains("usage limit") or run.screen.contains("rate limit") or run.screen.lower().contains("quota exceeded"):
+    val shown = run.screen.lower()
+    val claude_weekly_limit = harness == "claude" and shown.contains("hit your weekly limit")
+    if not run.answered and (claude_weekly_limit or shown.contains("usage limit") or shown.contains("rate limit") or shown.contains("quota exceeded")):
         pending("BLOCKED: " + harness +
             " account is provider-rate-limited on this host; the pane pipeline itself delivered the question and received a reply")
         return true
