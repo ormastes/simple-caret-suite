@@ -646,7 +646,12 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             src/lib
+            src/app/io
             src/app/mail_server
+            src/app/release
+            src/app/sj
+            src/app/ui.electron
+            src/app/ui.render
             src/compiler/80.driver/scv
           persist-credentials: false
 
@@ -682,8 +687,18 @@ jobs:
           )
 
           created_links = []
+          created_dirs = []
           stdlib_dir = pathlib.Path("_simple_stdlib/src/lib")
           src_lib = pathlib.Path("src/lib")
+          def track_mkdir(path):
+              missing = []
+              cur = path
+              while not cur.exists():
+                  missing.append(cur)
+                  cur = cur.parent
+              for d in reversed(missing):
+                  d.mkdir(parents=True, exist_ok=True)
+                  created_dirs.append(d)
           try:
               if stdlib_dir.is_dir():
                   if not src_lib.exists():
@@ -706,18 +721,48 @@ jobs:
                               created_links.append(dst)
 
               sdk_module_files = {
+                  "src/app/io": (
+                      "cli_ops.spl",
+                      "editor_temp_file.spl",
+                      "env_access_host.spl",
+                      "env_ops.spl",
+                      "execution_intent.spl",
+                      "execution_intent_env.spl",
+                      "file_ops.spl",
+                      "mod.spl",
+                      "process_env_ops.spl",
+                      "process_ops.spl",
+                      "retained_file_ops.spl",
+                      "rt_hal_isolated_host.spl",
+                      "sysinfo_ops.spl",
+                      "time_ops.spl",
+                  ),
                   "src/app/mail_server": (
                       "delivery_state_v1.spl",
                       "spool_admission_v1.spl",
                   ),
+                  "src/app/release": ("policy.spl",),
+                  "src/app/sj": ("lifecycle_policy.spl",),
+                  "src/app/ui.electron": ("app_launcher.spl",),
+                  "src/app/ui.render": ("ansi.spl",),
                   "src/compiler/80.driver/scv": ("scv_config_fields_v1.spl",),
+                  "src/compiler/80.driver/scv/lifecycle": (
+                      "codec.spl",
+                      "entity_codec.spl",
+                      "identity.spl",
+                      "model.spl",
+                      "store.spl",
+                      "sync.spl",
+                  ),
               }
               for module_path, files in sdk_module_files.items():
                   destination = pathlib.Path(module_path)
-                  destination.mkdir(parents=True, exist_ok=True)
-                  created_links.append(destination)
+                  track_mkdir(destination)
                   for name in files:
-                      shutil.copy2(pathlib.Path("_simple_stdlib") / destination / name, destination / name)
+                      dst_file = destination / name
+                      if not dst_file.exists():
+                          shutil.copy2(pathlib.Path("_simple_stdlib") / destination / name, dst_file)
+                          created_links.append(dst_file)
 
               def run_cmd(cmd, timeout_sec, env=None, cwd=None):
                   try:
@@ -790,7 +835,7 @@ jobs:
                   skipped = []
                   bin_stage = tmp_work / "bin"
                   bin_stage.mkdir(parents=True, exist_ok=True)
-                  for name, ep in [('simple-caret', 'src/app/llm_caret/main.spl'), ('simple-caret-studio', 'src/app/llm_caret/cs_main.spl'), ('simple-scv', 'src/app/scv/main.spl'), ('simple-scv-gateway', 'src/app/scv/gateway_main.spl'), ('simple-orchestrator', 'src/app/orchestrator/main.spl'), ('simple-devhub', 'src/app/devhub/main.spl'), ('simple-dev-server', 'src/app/dev_server/main.spl')]:
+                  for name, ep in [('simple-dev-server', 'src/app/dev_server/main.spl'), ('simple-devhub', 'src/app/devhub/main.spl'), ('simple-scv-gateway', 'src/app/scv/gateway_main.spl'), ('simple-scv', 'src/app/scv/main.spl'), ('simple-orchestrator', 'src/app/orchestrator/main.spl'), ('simple-caret-studio', 'src/app/llm_caret/cs_main.spl'), ('simple-caret', 'src/app/llm_caret/main.spl')]:
                       if not pathlib.Path(ep).is_file():
                           skipped.append((name, ep, "missing"))
                           continue
@@ -936,6 +981,11 @@ jobs:
                       lnk.unlink(missing_ok=True)
                   elif lnk.is_dir():
                       shutil.rmtree(lnk, ignore_errors=True)
+              for d in reversed(created_dirs):
+                  try:
+                      d.rmdir()
+                  except OSError:
+                      pass
           PYEOF
 
       - name: Upload native package archive
