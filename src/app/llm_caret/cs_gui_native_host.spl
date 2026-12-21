@@ -161,6 +161,11 @@ pub fn cs_native_state_from_dashboard(dash: CsDashboard, backend: text, demo_ros
         render_count: 1
     )
 
+fn _cs_native_selected_agent_id(d: CsDashboard) -> text:
+    if d.selected < 0 or d.selected >= d.agents.len():
+        return ""
+    d.agents[d.selected].agent_id
+
 fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
     var s = state
     val trimmed = cmd_line.trim()
@@ -173,11 +178,20 @@ fn _cs_exec_gui_command(state: CsNativeState, cmd_line: text) -> CsNativeState:
     val (applied_dash, outcome) = cs_apply_action(cmd_dash, action)
     val has_live_panes = pane_list(applied_dash.session).len() > 0
     val base_dash = if has_live_panes: cs_refresh(applied_dash) else: applied_dash
-    val live_scr = if base_dash.selected >= 0 and base_dash.selected < base_dash.agents.len():
+    val selected_id = _cs_native_selected_agent_id(base_dash)
+    val agent_changed = selected_id != _cs_native_selected_agent_id(s.dash)
+    val live_scr = if selected_id != "":
         _cs_live_screen_for_agent(base_dash, base_dash.agents[base_dash.selected])
+    elif agent_changed:
+        []
     else:
         base_dash.screen
-    val next_scr = if has_live_panes: live_scr elif action.starts_with("pane:"): base_dash.screen else: ["Sent to " + s.last_frame.selected_agent + ": " + trimmed] + base_dash.screen
+    val next_scr = if agent_changed or has_live_panes:
+        live_scr
+    elif action.starts_with("pane:"):
+        base_dash.screen
+    else:
+        ["Sent to " + s.last_frame.selected_agent + ": " + trimmed] + base_dash.screen
     s.dash = CsDashboard(
         session: base_dash.session,
         manager_status: base_dash.manager_status,
