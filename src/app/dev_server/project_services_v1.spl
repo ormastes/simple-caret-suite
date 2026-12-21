@@ -136,10 +136,10 @@ fn _journal_decode_line_v1(line: text) -> JournalFrameV1:
     val parts = line.split("|")
     if parts.len() != 8:
         return _journal_torn_placeholder_v1()
-    val seq_opt = parts[0].to_int()
-    val exp_opt = parts[2].to_int()
-    val nxt_opt = parts[3].to_int()
-    if seq_opt.is_none() or exp_opt.is_none() or nxt_opt.is_none():
+    val seq = parts[0].to_int() ?? -1
+    val exp = parts[2].to_int() ?? -1
+    val nxt = parts[3].to_int() ?? -1
+    if seq < 0 or exp < 0 or nxt < 0:
         return _journal_torn_placeholder_v1()
     val rec = match _journal_unescape_field_v1(parts[1]):
         case Ok(v): v
@@ -159,10 +159,10 @@ fn _journal_decode_line_v1(line: text) -> JournalFrameV1:
     elif parts[7] != "TORN":
         return _journal_torn_placeholder_v1()
     JournalFrameV1(
-        seq: seq_opt.unwrap(),
+        seq: seq,
         record_id: rec,
-        expected_revision: exp_opt.unwrap(),
-        next_revision: nxt_opt.unwrap(),
+        expected_revision: exp,
+        next_revision: nxt,
         mutation_id: mut_id,
         payload: pay,
         frame_sha256: sha,

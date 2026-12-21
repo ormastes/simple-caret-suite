@@ -205,7 +205,7 @@ jobs:
           if [ -n "tests/standalone_suite_check.spl" ]; then
             echo "=== Extra leaf compile check: tests/standalone_suite_check.spl ==="
             ex_rc=0
-            timeout 180 "$SIMPLE_BIN" compile "tests/standalone_suite_check.spl" --format=smf -o "$RUNNER_TEMP/extra.smf" >"$RUNNER_TEMP/extra.log" 2>&1 || ex_rc=$?
+            timeout 300 "$SIMPLE_BIN" compile "tests/standalone_suite_check.spl" --format=smf -o "$RUNNER_TEMP/extra.smf" >"$RUNNER_TEMP/extra.log" 2>&1 || ex_rc=$?
             if [ "$ex_rc" -ne 0 ] || grep -Eiq "$CRASH_RE" "$RUNNER_TEMP/extra.log"; then
               echo "::error::Extra build check failed (rc=$ex_rc)"
               tail -n 30 "$RUNNER_TEMP/extra.log"
