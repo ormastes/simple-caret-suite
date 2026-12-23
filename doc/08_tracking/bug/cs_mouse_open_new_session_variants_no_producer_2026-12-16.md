@@ -52,3 +52,10 @@ affordance" (4 examples) red -> green; SGR press/release scenario added to
 - **Unit Spec (`cs_main_spec.spl`):** `SPEC FILE VERDICT: test/01_unit/app/llm_caret/cs_main_spec.spl outcome=OK declared>=32 executed=32 passed=32 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 32 total, 32 passed, 0 failed`, includes `_cs_text_to_u8` -> `_cs_split_sgr_mouse_bytes` test).
 - **System Spec (`cs_command_sweep_system_spec.spl`):** `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 skipped=0 blocked=1 dropped=0` (`Results: 0 total, 0 passed, 0 failed, 1 blocked`, `BLOCKED: /bin/sh missing`, 0 HIR errors).
 - **Status:** Kept `fix-implemented-verification-pending` until Linux PTY/`/bin/sh` execution.
+
+## Linux verification (2026-12-23)
+
+`cs_main_spec` 32/32 and the PTY dialogs spec 1/1 pass. The command sweep fails
+because `simple run cs_main.spl` does not compile: `gui_renderer.spl` in
+ormastes/simple has an E1003 error. Evidence:
+`doc/08_tracking/evidence/bugclose_s2_2026-12-23.md`.

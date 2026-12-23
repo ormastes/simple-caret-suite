@@ -1,0 +1,59 @@
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+# A `launch-plan` request that names a stale worker which accepts the probe and
+# never answers is refused as worker-stale before the cs client's own timeout
+# (10 s). Bug caret_launch_plan_live_probe_no_deadline_2026-12-16.
+use std.spec.{describe, it, expect}
+use std.common.crypto.sha256.sha256_text
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.sosix.time.{sosix_time_now_monotonic_ms}
+use app.llm_caret.cs_dashboard.{cs_dashboard_new}
+use app.orchestrator.caret_pane_mux_v1.{pane_mux_registry_new_v1}
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, CaretLaunchPlanV1, caret_dispatch_registry_new_v1,
+    caret_registry_register_worker_v1, caret_worker_rpc_encode_request_v1,
+    caret_launch_plan_finalize_v1, caret_launch_plan_encode_v1}
+use app.orchestrator.caret_session_service_v1.{
+    CaretServiceStateV1, _orch_caret_handle_request_state_v1}
+
+fn _silent_worker(addr: text) -> CaretWorkerInventoryRecordV1:
+    CaretWorkerInventoryRecordV1(
+        worker_id: "sim-silent", listen_addr: addr, token: "tok-silent", capability_rev: 1,
+        last_heartbeat_ms: 0, stale_after_ms: 60000, placement_expires_at_ms: 0,
+        arch: "x86_64", os_name: "linux", runtime_class: "native-process",
+        cpu_capacity_millis: 4000, cpu_reserved_millis: 0, mem_capacity_mib: 8192, mem_reserved_mib: 0,
+        max_concurrent_launches: 2, active_launches: 0, provider_checks: {"claude": "ready"},
+        draining: false, revoked: false)
+
+fn _plan() -> CaretLaunchPlanV1:
+    caret_launch_plan_finalize_v1(CaretLaunchPlanV1(
+        group_id: "grp-silent", row_index: 0, request_uid: "u-silent", controller_id: "ctrl-a",
+        worker_id: "sim-silent", auto_place: false, environment_kind: "container",
+        image_ref: "ghcr.io/simple/caret-agent:v1", image_digest: sha256_text("image-v1"), image_arch: "x86_64",
+        project_snapshot_digest: sha256_text("snap-v1"), revision_ref: "refs/heads/main", patch_digest: "",
+        role: "writer", provider: "claude", profile_ref: "default", cpu_millis: 500, memory_mib: 512,
+        pty_cols: 120, pty_rows: 40, plan_digest: "")).unwrap()
+
+describe "caret-serve launch-plan probe deadline":
+    it "answers worker-stale before the client gives up on a worker that accepts and never answers":
+        # A bound listener completes the handshake and takes the request; no reply ever comes.
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val info = OrchestratorCaretServerInfoV1(
+            controller_id: "ctrl-a", state_root: "/tmp/caret-deadline-unit", listen_addr: "127.0.0.1:49141",
+            token: "tok-ctrl", pid: 1, session: "caret-deadline-unit", server_name: "local-caret", context_name: "test-ctx")
+        val reg = caret_registry_register_worker_v1(caret_dispatch_registry_new_v1(true), _silent_worker(listener.local_addr().unwrap()))
+        val st = CaretServiceStateV1(
+            dash: cs_dashboard_new("caret-deadline-unit"), uid_seq: 0, dispatch: reg, mux: pane_mux_registry_new_v1(),
+            worker_id: "local", direct_local_disabled: true)
+        val req = caret_worker_rpc_encode_request_v1("tok-ctrl", "ctrl-a", "launch-plan", "", [caret_launch_plan_encode_v1(_plan())])
+        val t0 = sosix_time_now_monotonic_ms()
+        val (next, _stop, reply) = _orch_caret_handle_request_state_v1(info, st, req)
+        val elapsed_ms = sosix_time_now_monotonic_ms() - t0
+        val _c = listener.close()
+        val code = orchestrator_caret_str_v1(orchestrator_caret_parse_dict_v1(reply).unwrap(), "code")
+        expect(code).to_equal("worker-stale")
+        # The probe really waited for this worker, and stopped well inside 10 s.
+        expect(elapsed_ms >= 2500).to_equal(true)
+        expect(elapsed_ms < 8000).to_equal(true)
+        expect(next.dispatch.allocations.contains_key("u-silent")).to_equal(false)

@@ -1,12 +1,14 @@
 strings |id, value|
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    caret_launch_plan_live_probe_no_deadline_2026-12-16, P3, fix-implemented-verification-pending, "launch-plan's synchronous pre-placement live probe has no overall deadline (10 s connect + 10 s per read/write); the cs client times out at 10 s before worker-stale is returned and the controller handler is blocked meanwhile", src/app/orchestrator/caret_session_service_v1.spl, 681, test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl, 2026-12-16, 2026-12-18, true
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, P3, closed, "launch-plan's synchronous pre-placement live probe has no overall deadline (10 s connect + 10 s per read/write); the cs client times out at 10 s before worker-stale is returned and the controller handler is blocked meanwhile", src/app/orchestrator/caret_session_service_v1.spl, 681, test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl, 2026-12-16, 2026-12-23, true
 
 bug_investigation_logs |bug_id, line_num, content|
     caret_launch_plan_live_probe_no_deadline_2026-12-16, 0, "2026-12-16 lane R1 (Fable review): _orch_caret_live_probe_worker_v1 calls caret_worker_rpc_call_v1 (caret_worker_dispatch_v1.spl:985-988, 10 s connect, 10 s read timeout) inside the single-threaded accept loop; a hung second worker makes the cs client (caret_session_protocol_v1.spl:174-177, 10 s) report a client timeout instead of worker-stale, and blocks every other request."
     caret_launch_plan_live_probe_no_deadline_2026-12-16, 1, "2026-12-16 lane T4 (ormastes/simple#17878): _orch_caret_live_probe_worker_v1 uses caret_worker_rpc_call_within_v1 with 3000 ms overall deadline; CSO-05 9/9."
     caret_launch_plan_live_probe_no_deadline_2026-12-16, 2, "2026-12-18 lane D Windows verification (simple-caret-suite@cf4b9917321f30670b45577a0c845f00dc506fce overlaid on release/1.0.0@2eb09ba36368fb74c08f7827305791f27e9fbb76, simple-local-20261205-lazyjit-beta.exe): cso_05_worker_routing_receipts_quota_spec.spl 12/12 PASS; primary live system spec test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl BLOCKED (outcome=BLOCKED, blocked=1: needs /proc to tell an exited (zombie) worker from a live one). Kept fix-implemented-verification-pending."
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, 3, "2026-12-23 bugclose-s2 Linux verification (simple-caret-suite@ec13ae90fb25 overlaid on ormastes/simple@21780d79257, seed built from the same commit): CSO-05 12/12 PASS and the live second-worker spec 1/1 PASS, which is the resume condition of blk_win_posix_proc. That spec probes a healthy worker, so prevention is caret_launch_plan_probe_deadline_spec 1/1 PASS: a real launch-plan request to a worker that accepts and never answers; it fails when the probe uses the call without a deadline. The fix itself landed earlier (49896be)."
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, 4, "close_evidence reproducer=test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl prevention=test/01_unit/app/orchestrator/caret_launch_plan_probe_deadline_spec.spl"
 
 bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
     caret_launch_plan_live_probe_no_deadline_2026-12-16, 3, "needs a probe deadline shorter than the client read timeout, or an async probe", 2026-12-16, laner1/r1
@@ -15,15 +17,22 @@ bug_classification |bug_id, applicability, component_id, work_kind, confidence, 
     caret_launch_plan_live_probe_no_deadline_2026-12-16, common, developer_tools.orchestrator, verification, reviewed, src/app/orchestrator/caret_session_service_v1.spl, test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl, 2026-12-18, lane-d
 
 bug_effort |bug_id, estimate_id, phase, metric, state, low_min, likely_min, high_min, confidence, unknown_reason, basis_ref, assessed_at, assessed_by|
-    caret_launch_plan_live_probe_no_deadline_2026-12-16, est_lane_d_active, remaining, active, unknown, , , , unknown, unavailable_host, doc/08_tracking/bug/caret_launch_plan_live_probe_no_deadline_2026-12-16.md, 2026-12-18, lane-d
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, est_lane_d_active, remaining, active, not_applicable, , , , high, , doc/08_tracking/bug/caret_launch_plan_live_probe_no_deadline_2026-12-16.md, 2026-12-18, lane-d
 
 bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
     caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_cso_05_live_probe_deadline, test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl, , one_eligible, 
     caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_live_second_worker_spec, test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl, , one_eligible, 
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_launch_plan_silent_worker, test/01_unit/app/orchestrator/caret_launch_plan_probe_deadline_spec.spl, , one_eligible, 
 
 bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
     caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_cso_05_live_probe_deadline, rcpt_win_20261218_cso_05, pass, 12, windows_x86_64, interpreter, lazyjit, seed, cf4b9917321f30670b45577a0c845f00dc506fce, , doc/08_tracking/bug/caret_launch_plan_live_probe_no_deadline_2026-12-16.md, 2026-12-18
     caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_live_second_worker_spec, rcpt_win_20261218_second_worker_blocked, skip, 0, windows_x86_64, interpreter, lazyjit, seed, cf4b9917321f30670b45577a0c845f00dc506fce, , doc/08_tracking/bug/caret_launch_plan_live_probe_no_deadline_2026-12-16.md, 2026-12-18
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_cso_05_live_probe_deadline, rcpt_linux_20261223_cso_05, pass, 12, linux_aarch64, interpreter, , seed, ec13ae90fb253f7a58b2889cbe772dfcf0e5195c, , doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_live_second_worker_spec, rcpt_linux_20261223_second_worker, pass, 1, linux_aarch64, interpreter, , seed, ec13ae90fb253f7a58b2889cbe772dfcf0e5195c, , doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, crit_launch_plan_silent_worker, rcpt_linux_20261223_silent_worker, pass, 1, linux_aarch64, interpreter, , seed, ec13ae90fb253f7a58b2889cbe772dfcf0e5195c, , doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23
 
-bug_blockers |bug_id, blocker_id, kind, target_ref, resume_condition, recorded_at|
-    caret_launch_plan_live_probe_no_deadline_2026-12-16, blk_win_posix_proc, host_or_prereq, test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl, "Run cs_orchestrator_second_worker_live_spec.spl on a Linux/POSIX host with /proc and /bin/sh", 2026-12-18
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, fixed, "rcpt_linux_20261223_cso_05;rcpt_linux_20261223_second_worker;rcpt_linux_20261223_silent_worker", doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23, bugclose-s2
+
+bug_closure |bug_id, reason, raw_status, recorded_at|
+    caret_launch_plan_live_probe_no_deadline_2026-12-16, fixed_verified, closed, 2026-12-23

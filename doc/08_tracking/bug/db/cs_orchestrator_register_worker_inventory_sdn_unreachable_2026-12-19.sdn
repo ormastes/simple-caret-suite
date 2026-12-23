@@ -1,13 +1,29 @@
 strings |id, value|
 
 bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
-    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, P3, open, "CS /orchestrator register-worker cannot send the inventory-SDN form (whitespace split; tail.len()==1 never matches)", src/app/llm_caret/cs_orchestrator_v1.spl, 918, https://github.com/ormastes/simple-caret-suite/issues/43, 2026-12-19, 2026-12-19, true
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, P3, closed, "CS /orchestrator register-worker cannot send the inventory-SDN form (whitespace split; tail.len()==1 never matches)", src/app/llm_caret/cs_orchestrator_v1.spl, 918, https://github.com/ormastes/simple-caret-suite/issues/43, 2026-12-19, 2026-12-23, true
 
 bug_investigation_logs |bug_id, line_num, content|
     cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, 0, "Migrated from ormastes/simple PR #18462 (src/app/llm_caret is owned by ormastes/simple-caret-suite). Issue: https://github.com/ormastes/simple-caret-suite/issues/43"
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, 1, "2026-12-23 bugclose-s2: register-worker reads its inventory from a file when it gets one argument that is not inventory text. simple-caret-suite@ec13ae90fb25 overlaid on ormastes/simple@21780d79257, seed built from the same commit: inventory spec 6/6 PASS (3 new cases fail on 86fc8bad78e: no valid worker id, no token, a file name containing the inventory kind), live second-worker spec 1/1 PASS with a worker registered from a file."
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, 2, "close_evidence reproducer=test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl prevention=test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl"
 
 bug_difficulty |bug_id, difficulty, basis, assessed_at, assessed_by|
     cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, 2, "Support raw/quoted inventory-SDN argument passing in CS /orchestrator register-worker", 2026-12-19, split-guard
 
 bug_classification |bug_id, applicability, component_id, work_kind, confidence, root_owner_ref, review_ref, assessed_at, assessed_by|
-    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, common, developer_tools.llm_caret, bugfix, candidate, src/app/llm_caret/cs_orchestrator_v1.spl, https://github.com/ormastes/simple-caret-suite/issues/43, 2026-12-19, split-guard
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, common, developer_tools.llm_caret, bugfix, reviewed, src/app/llm_caret/cs_orchestrator_v1.spl, test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl, 2026-12-23, bugclose-s2
+
+bug_acceptance |bug_id, criterion_id, test_ref, route_ref, policy, requirement_ref|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, crit_register_inventory_file, test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl, , one_eligible, 
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, crit_register_inventory_live, test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl, , one_eligible, 
+
+bug_acceptance_receipts |bug_id, criterion_id, receipt_id, result, executed_count, environment_id, execution_mode, backend, stage, source_sha, artifact_digest, evidence_ref, recorded_at|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, crit_register_inventory_file, rcpt_linux_20261223_register, pass, 6, linux_aarch64, interpreter, , seed, ec13ae90fb253f7a58b2889cbe772dfcf0e5195c, , doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, crit_register_inventory_live, rcpt_linux_20261223_live, pass, 1, linux_aarch64, interpreter, , seed, ec13ae90fb253f7a58b2889cbe772dfcf0e5195c, , doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23
+
+bug_disposition |bug_id, disposition, accepted_receipt_set, decision_ref, decided_at, decided_by|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, fixed, "rcpt_linux_20261223_register;rcpt_linux_20261223_live", doc/08_tracking/evidence/bugclose_s2_2026-12-23.md, 2026-12-23, bugclose-s2
+
+bug_closure |bug_id, reason, raw_status, recorded_at|
+    cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19, fixed_verified, closed, 2026-12-23

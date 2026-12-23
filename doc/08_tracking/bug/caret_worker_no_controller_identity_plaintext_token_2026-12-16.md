@@ -26,3 +26,14 @@ loopback only.
 Controller identity at the worker and transport security (TLS) are owner
 decisions; enrollment is todo 457. Evidence:
 `test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl`.
+
+## Update 2026-12-23
+
+`caret-serve` refuses every caller but its configured controller id: the
+worker's own id, an empty id and any other id get the auth error. The id is
+asserted, not proven by a key, and the token is still plaintext on loopback,
+so the record stays open for the owner decision above. A worker that a
+controller registers must be started with `--controller-id <controller>`.
+
+Update both sides together: a controller from before this change sends the
+worker's own id, so a new worker refuses it.

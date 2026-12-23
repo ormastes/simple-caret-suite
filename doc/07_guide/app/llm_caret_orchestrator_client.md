@@ -104,6 +104,18 @@ Adding a remote SSH host (for example `worker-b` at `192.0.2.20:22` with roles
   over framed loopback TCP / SSH tunnel to the selected `worker_id`, recording
   the returned `CaretWorkerReceiptV1` (`allocation_id`, `container_id`,
   `workspace_digest`, `worktree_path`, `provider_pid`).
+- **Worker start**: start a worker with `--controller-id` set to the id of the
+  controller that will register it. `/orchestrator start` uses
+  `caret-controller-<cs session>` unless it is given `--controller-id`. A worker
+  refuses every other id (`orchestrator-caret-unauthorized`), and its own default
+  is `caret-orchestrator`, so a worker started without the flag does not work with
+  a controller started from `cs`:
+
+  ```sh
+  bin/simple run src/app/orchestrator/main.spl caret-serve --runtime-dir "$runtime" \
+    --worker-id sim-a --controller-id caret-controller-<cs session> \
+    --session <worker session> --disable-direct-local --listen-addr 127.0.0.1:0
+  ```
 - **Idempotency**: Re-submitting the same `request_uid` with an identical plan
   reuses the existing allocation without duplicate billing; mutating the payload
   for an existing `request_uid` fails closed (`launch-uid-content-changed`).

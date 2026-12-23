@@ -1,0 +1,110 @@
+# @cover src/app/llm_caret/cs_orchestrator_v1.spl
+# `/orchestrator register-worker <inventory.sdn>`: the slash command line is
+# split on whitespace, so an inventory with spaces must travel as a file.
+# Bug cs_orchestrator_register_worker_inventory_sdn_unreachable_2026-12-19.
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args}
+use std.sosix.time.{sosix_time_now_monotonic_ms}
+use app.io.mod.{file_write, dir_create_all, dir_remove_all}
+use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1, cs_orchestrator_default_runtime_dir_v1}
+use app.llm_caret.cs_dashboard.{cs_dashboard_new}
+use app.orchestrator.caret_pane_mux_v1.{pane_mux_registry_new_v1}
+use app.orchestrator.caret_session_protocol_v1.{
+    OrchestratorCaretServerInfoV1, orchestrator_caret_server_info_save_v1,
+    orchestrator_caret_read_frame_v1, orchestrator_caret_write_frame_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{caret_dispatch_registry_new_v1}
+use app.orchestrator.caret_session_service_v1.{
+    CaretServiceStateV1, _orch_caret_handle_request_state_v1}
+
+fn _info(addr: text) -> OrchestratorCaretServerInfoV1:
+    OrchestratorCaretServerInfoV1(
+        controller_id: "ctrl-inv", state_root: "/tmp/ctrl-inv", listen_addr: addr, token: "tok-inv",
+        pid: 1, session: "caret-inv-unit", server_name: "local-caret", context_name: "test-ctx")
+
+# Answers one cs request with the real service handler.
+fn _serve_one(listen_fd: i64, unused: i64) -> i64:
+    val listener = TcpListener(fd: listen_fd, open: true)
+    val stream = match listener.accept_timeout(10000):
+        case Ok(s): s
+        case Err(_): return -1
+    val _rt = stream.set_read_timeout(Some(5000))
+    val raw = match orchestrator_caret_read_frame_v1(stream):
+        case Ok(r): r
+        case Err(_): return -2
+    val st = CaretServiceStateV1(
+        dash: cs_dashboard_new("caret-inv-unit"), uid_seq: 0,
+        dispatch: caret_dispatch_registry_new_v1(false), mux: pane_mux_registry_new_v1(),
+        worker_id: "local", direct_local_disabled: false)
+    val (next, _stop, reply) = _orch_caret_handle_request_state_v1(_info("127.0.0.1:49131"), st, raw)
+    val _w = orchestrator_caret_write_frame_v1(stream, reply)
+    val _c = stream.close()
+    if next.dispatch.workers.contains_key("sim-inv") and next.dispatch.workers["sim-inv"].runtime_class == "native-process": 1 else: 0 - (next.dispatch.workers.len() * 10)
+
+# Types the command as cs does: one line, split on spaces.
+fn _type(session: text, line: text) -> text:
+    cs_orchestrator_dispatch_v1(session, line.split(" "))
+
+# Serves one `register-worker` line; WORKDIR in it is the directory holding `file_name`.
+fn _register_line(file_name: text, content: text, line: text) -> (i64, text):
+    val session = "inv-unit-" + sosix_time_now_monotonic_ms().to_text()
+    val runtime_dir = cs_orchestrator_default_runtime_dir_v1(session)
+    dir_create_all(runtime_dir)
+    file_write(runtime_dir + "/" + file_name, content)
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val saved = orchestrator_caret_server_info_save_v1(runtime_dir, _info(listener.local_addr().unwrap()))
+    var server = thread_spawn_with_args(listener.fd, 0, \lfd, n:
+        _serve_one(lfd, n)
+    )
+    val shown = if saved: _type(session, line.replace("WORKDIR", runtime_dir)) else: "server.sdn not saved"
+    val rc = server.join() ?? -9
+    val _c = listener.close()
+    dir_remove_all(runtime_dir)
+    (rc, shown)
+
+fn _register(content: text) -> (i64, text):
+    _register_line("worker.sdn", content, "register-worker WORKDIR/worker.sdn")
+
+val INVENTORY = "{version: 1, kind: \"caret-worker-inventory-v1\", workerId: \"sim-inv\", listenAddr: \"127.0.0.1:49132\", " +
+    "token: \"tok-sim-inv\", arch: \"aarch64\", osName: \"linux\", runtimeClass: \"native-process\", " +
+    "cpuCapacityMillis: 4000, memCapacityMib: 8192, maxConcurrentLaunches: 2}\n"
+
+describe "cs /orchestrator register-worker inventory file":
+    it "registers the worker described by a spaced inventory file":
+        val (rc, shown) = _register(INVENTORY)
+        expect(shown).to_contain("worker-registered")
+        expect(shown).to_contain("sim-inv")
+        expect(rc).to_equal(1)
+
+    it "leaves the refusal of a file that is not an inventory to the server":
+        val (rc, shown) = _register("{version: 1, kind: \"something-else\"}\n")
+        expect(shown).to_contain("register-worker-invalid-args")
+        expect(rc).to_equal(0)
+
+    it "reports an unreadable file and a short positional form without calling the server":
+        expect(_type("inv-unit-none", "register-worker /nonexistent/worker.sdn")).to_equal("register-worker inventory file unreadable: /nonexistent/worker.sdn")
+        expect(_type("inv-unit-none", "register-worker sim-a 127.0.0.1:1")).to_contain("usage: /orchestrator register-worker <inventory.sdn> |")
+
+    it "refuses an inventory without a valid worker id and registers nothing":
+        for bad in [INVENTORY.replace("workerId: \"sim-inv\", ", ""), INVENTORY.replace("\"sim-inv\"", "\"../sim inv\"")]:
+            val (rc, shown) = _register(bad)
+            expect(shown).to_contain("register-worker-id-invalid")
+            expect(shown.contains("worker-registered")).to_equal(false)
+            expect(rc).to_equal(0)
+
+    it "refuses an inventory without a token and registers nothing":
+        for bad in [INVENTORY.replace("token: \"tok-sim-inv\", ", ""), INVENTORY.replace("\"tok-sim-inv\"", "\"\"")]:
+            val (rc, shown) = _register(bad)
+            expect(shown).to_contain("register-worker-token-missing")
+            expect(shown.contains("worker-registered")).to_equal(false)
+            expect(rc).to_equal(0)
+
+    it "reads a file whose name contains the inventory kind, and still takes inline text":
+        val (rc, shown) = _register_line("caret-worker-inventory-v1.sdn", INVENTORY,
+            "register-worker WORKDIR/caret-worker-inventory-v1.sdn")
+        expect(shown).to_contain("worker-registered")
+        expect(rc).to_equal(1)
+        val (inline_rc, inline_shown) = _register_line("unused.sdn", "",
+            "register-worker " + INVENTORY.trim().replace(" ", ""))
+        expect(inline_shown).to_contain("worker-registered")
+        expect(inline_rc).to_equal(1)

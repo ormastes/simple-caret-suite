@@ -2,7 +2,7 @@
 
 - **Id:** caret_launch_plan_live_probe_no_deadline_2026-12-16
 - **Severity:** P3
-- **Status:** fix-implemented-verification-pending
+- **Status:** closed (fixed)
 - **Found by:** lane R1 Fable review, 2026-12-16
 
 ## Symptom
@@ -40,3 +40,10 @@ Not reproduced live (the live spec's worker answers promptly).
 - **Integration Spec:** `test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl` -> `SPEC FILE VERDICT: test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl outcome=OK declared>=12 executed=12 passed=12 failed=0 skipped=0 blocked=0 dropped=0` (`Results: 12 total, 12 passed, 0 failed`).
 - **Primary Live System Spec:** `test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl` -> `SPEC FILE VERDICT: test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl outcome=BLOCKED declared>=1 executed=1 passed=0 failed=0 in_development=0 blocked=1 dropped=0` (`BLOCKED: needs /proc to tell an exited (zombie) worker from a live one`).
 - **Status:** Kept `fix-implemented-verification-pending` pending Linux/POSIX host run of `cs_orchestrator_second_worker_live_spec.spl`.
+
+## Linux verification (2026-12-23)
+
+CSO-05 12/12, the live second-worker spec 1/1 and
+`caret_launch_plan_probe_deadline_spec` 1/1 pass on Linux aarch64. The last one
+fails when the probe has no deadline. The fix landed earlier, in `49896be`. See
+`doc/08_tracking/evidence/bugclose_s2_2026-12-23.md`.

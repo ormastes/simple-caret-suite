@@ -20,6 +20,7 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_registry_record_live_probe_v1, caret_worker_listen_addr_check_v1,
     caret_worker_rpc_write_frame_v1, caret_worker_rpc_read_frame_v1,
     caret_worker_rpc_encode_request_v1, caret_worker_rpc_call_v1, caret_worker_rpc_call_within_v1}
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1}
 use app.orchestrator.caret_session_service_v1.{_orch_caret_live_probe_worker_v1, _orch_caret_auto_place_probe_v1}
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
@@ -129,6 +130,11 @@ fn _probe_ok_worker(listen_fd: i64, unused: i64) -> i64:
     val wrote = caret_worker_rpc_write_frame_v1(stream, sdn_encode_canonical(SdnValue.Dict(reply)) + "\n")
     val _c = stream.close()
     if wrote.is_ok(): 1 else: -3
+
+fn _controller_info() -> OrchestratorCaretServerInfoV1:
+    OrchestratorCaretServerInfoV1(
+        controller_id: "ctrl-a", state_root: "", listen_addr: "127.0.0.1:1", token: "tok-ctrl",
+        pid: 1, session: "cso-05", server_name: "local-caret", context_name: "test-ctx")
 
 fn _stale_remote_worker(worker_id: text, addr: text) -> CaretWorkerInventoryRecordV1:
     var w = _make_worker(worker_id, "x86_64", 1000, 11000, 4000, 8192, 4, false, false)
@@ -347,7 +353,7 @@ describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/
         reg = caret_registry_register_worker_v1(reg, w)
         val (held, _) = caret_registry_prepare_launch_v1(reg, _make_plan("grp-7", 0, "u-h1", "sim-h", false, 700, 256), 2000).unwrap()
         val t0 = sosix_time_now_unix_micros()
-        val probed = _orch_caret_live_probe_worker_v1(held, "sim-h", 400000, 3000)
+        val probed = _orch_caret_live_probe_worker_v1(_controller_info(), held, "sim-h", 400000, 3000)
         val probe_ms = (sosix_time_now_unix_micros() - t0) / 1000
         val _c = listener.close()
         expect(probe_ms < 5000).to_equal(true)
@@ -387,7 +393,7 @@ describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/
         val plan = _make_plan("grp-8", 0, "u-ap1", "", true, 500, 512)
         expect(caret_registry_prepare_launch_v1(reg, plan, 400000).unwrap_err()).to_equal("worker-no-eligible-host")
         val t0 = sosix_time_now_unix_micros()
-        val probed = _orch_caret_auto_place_probe_v1(reg, plan, "127.0.0.1:1", 400000)
+        val probed = _orch_caret_auto_place_probe_v1(_controller_info(), reg, plan, 400000)
         val placed = caret_registry_prepare_launch_v1(probed, plan, 400000)
         val elapsed_ms = (sosix_time_now_unix_micros() - t0) / 1000
         expect(placed.is_ok()).to_equal(true)
@@ -407,7 +413,7 @@ describe "CSO-05 Worker routing, receipt validation, UID idempotency, and quota/
         reg = caret_registry_register_worker_v1(reg, _stale_remote_worker("wc", lc.local_addr().unwrap()))
         val plan = _make_plan("grp-8", 1, "u-ap2", "", true, 500, 512)
         val t0 = sosix_time_now_unix_micros()
-        val probed = _orch_caret_auto_place_probe_v1(reg, plan, "127.0.0.1:1", 400000)
+        val probed = _orch_caret_auto_place_probe_v1(_controller_info(), reg, plan, 400000)
         val elapsed_ms = (sosix_time_now_unix_micros() - t0) / 1000
         expect(caret_registry_prepare_launch_v1(probed, plan, 400000).unwrap_err()).to_equal("worker-no-eligible-host")
         expect(elapsed_ms < 7000).to_equal(true)
