@@ -1717,7 +1717,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             # An open modal paints over the PLAIN frame (the overlay counts
             # cells and cannot skip ANSI styling); closing it repaints styled.
             val modal_open = cs_launch_modal_is_open_v1(modal)
-            val remote_rows = cs_orchestrator_pane_surface_v1(session) ?? []
+            val remote_rows: [text] = cs_orchestrator_pane_surface_v1(session) ?? []
             painted_remote = remote_rows.len() > 0
             val shown = _cs_show_focus(cs_a2ui_status_dashboard(d), focus)
             painted_status_w = cs_header_status_w(shown)
