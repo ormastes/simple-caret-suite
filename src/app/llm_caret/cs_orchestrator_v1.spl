@@ -913,7 +913,9 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
                 args.push(tail[j])
                 j = j + 1
     elif action == "register-worker":
-        if tail.len() == 1 and tail[0].contains("caret-worker-inventory-v1"):
+        # Inline inventory text is an SDN dict, so it opens with a brace; anything else is a path
+        # (write ./{name for a file whose name opens with one).
+        if tail.len() == 1 and tail[0].starts_with("{"):
             args = [tail[0]]
         elif tail.len() == 1:
             # The command line is split on whitespace, so a spaced inventory

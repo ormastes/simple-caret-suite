@@ -618,9 +618,16 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                 revoked: false
             ))
         if rec_res.is_ok():
-            match caret_worker_listen_addr_check_v1(rec_res.unwrap().listen_addr):
-                case Err(e): rec_res = Err(e)
-                case Ok(_): pass
+            val rec = rec_res.unwrap()
+            # The registry drops a record with an invalid id, and a worker with no token refuses every call.
+            if not builder_identifier_valid_v1(rec.worker_id):
+                rec_res = Err("register-worker-id-invalid")
+            elif rec.token == "":
+                rec_res = Err("register-worker-token-missing")
+            else:
+                match caret_worker_listen_addr_check_v1(rec.listen_addr):
+                    case Err(e): rec_res = Err(e)
+                    case Ok(_): pass
         match rec_res:
             case Err(e):
                 return (st, false, _orch_caret_encode_reply_v1({
