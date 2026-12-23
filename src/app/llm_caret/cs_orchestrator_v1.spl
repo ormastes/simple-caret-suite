@@ -744,6 +744,7 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         return ("/orchestrator start [--runtime-dir <dir>] [--config <file|->]\n" +
             "/orchestrator status | hosts | probe-self | probe-host <worker> | crashed | stop [--drain-workers]\n" +
             "/orchestrator register-worker <id> <addr> <token> [os] [arch] | drain-worker <id> | revoke-worker <id>\n" +
+            "/orchestrator register-worker <inventory.sdn>  The worker must run with --controller-id set to this controller\n" +
             "/orchestrator launch-plan <plan.sdn> | inspect-uid <uid>\n" +
             "/orchestrator attach <sid> <worker> <pane> <gen> <user> <client> [cols] [rows]\n" +
             "/orchestrator take-control <sid> <gen> <user> <client> <lease> [ttl_ms] [force] | release-control [sid] | detach [sid]\n" +
@@ -914,6 +915,13 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     elif action == "register-worker":
         if tail.len() == 1 and tail[0].contains("caret-worker-inventory-v1"):
             args = [tail[0]]
+        elif tail.len() == 1:
+            # The command line is split on whitespace, so a spaced inventory
+            # arrives as a file, read as launch-plan reads its plan.
+            val inventory = file_read_regular_no_follow_bounded(tail[0], 262144)
+            if inventory.is_err():
+                return "register-worker inventory file unreadable: " + tail[0]
+            args = [inventory.unwrap()]
         elif tail.len() >= 3:
             target = tail[0]
             var j = 1
@@ -921,7 +929,7 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
                 args.push(tail[j])
                 j = j + 1
         else:
-            return "usage: /orchestrator register-worker <id> <listen_addr> <token> [os] [arch]"
+            return "usage: /orchestrator register-worker <inventory.sdn> | <id> <listen_addr> <token> [os] [arch]"
     else:
         args = tail
     if action == "launch-plan":
