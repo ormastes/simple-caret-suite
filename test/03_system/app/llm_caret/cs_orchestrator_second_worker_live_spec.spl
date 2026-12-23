@@ -8,7 +8,8 @@ evidence: no second machine, network, filesystem or arch is involved.
 Starts a second `caret-serve` (`--worker-id sim-a --disable-direct-local`, own
 runtime dir and smux session) under a pty, then drives the real `cs` process:
 `/orchestrator start` -> `register-worker sim-a <addr> <token>` ->
-`probe-host sim-a --live` -> `status` (workerCount 2) -> wait past the 60 s
+`probe-host sim-a --live` -> `status` (workerCount 2) ->
+`register-worker <inventory.sdn>` for an inert sim-b (workerCount 3) -> wait past the 60 s
 stale window -> `launch-plan` with `workerId: sim-a` -> `stop`. Asserts the
 receipt names sim-a's smux session, the stub agent is a direct child of the
 worker pid (the worker's own stub, not cs's), the controller is gone after
@@ -129,6 +130,8 @@ describe "cs /orchestrator second worker process, loopback only (not a remote ho
             val wsession = tag + "-w2"
             _write_stub(work + "/w2bin", work + "/w2_marker")
             _write_stub(work + "/ctlbin", work + "/ctl_marker")
+            file_write(work + "/sim_b.sdn", "{version: 1, kind: \"caret-worker-inventory-v1\", workerId: \"sim-b\", " +
+                "listenAddr: \"127.0.0.1:1\", token: \"unused\", runtimeClass: \"native-process\"}\n")
             file_write(work + "/plan.sdn", _plan_sdn(tag + "-req", "caret-controller-" + tag))
             val base_env = ["SIMPLE_RUST_SEED_WARNING=0", "SIMPLE_BINARY=" + simple_bin, "SIMPLE_CS_REPO_ROOT=" + cwd()]
             # Output goes to a file: nothing drains this pane while the spec sleeps, and
@@ -157,6 +160,7 @@ describe "cs /orchestrator second worker process, loopback only (not a remote ho
             var registered = false
             var probed = false
             var two_workers = false
+            var file_registered = false
             var launched = false
             var receipt_from_w2 = false
             var stub_ppid: i64 = -1
@@ -179,6 +183,11 @@ describe "cs /orchestrator second worker process, loopback only (not a remote ho
                     probed = _wait_log(s, "status:host-probed", 30000)
                     _command(s, "/orchestrator status")
                     two_workers = _wait_log(s, "workerCount:2", 30000)
+                    # The inventory-file form, typed as a user types it. Nothing
+                    # listens for sim-b; the plan below names sim-a.
+                    _command(s, "/orchestrator register-worker " + work + "/sim_b.sdn")
+                    _command(s, "/orchestrator status")
+                    file_registered = _wait_log(s, "workerCount:3", 30000)
                     # sim-a has no heartbeat push: it went worker-stale 60 s after its last probe.
                     sosix_sleep_ms(65000)
                     _command(s, "/orchestrator launch-plan " + work + "/plan.sdn")
@@ -221,6 +230,7 @@ describe "cs /orchestrator second worker process, loopback only (not a remote ho
             expect(registered).to_equal(true)
             expect(probed).to_equal(true)
             expect(two_workers).to_equal(true)
+            expect(file_registered).to_equal(true)
             expect(launched).to_equal(true)
             expect(receipt_from_w2).to_equal(true)
             expect(stub_ppid).to_equal(wpid)
