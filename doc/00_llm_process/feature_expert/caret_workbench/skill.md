@@ -262,8 +262,8 @@ the clean 3-CLI run: #17781, #17818; PTY driver for specs: `src/lib/nogc_sync_mu
 Evidence class: two processes, one host, loopback, shared bearer token,
 plaintext. No second machine, network, filesystem or arch is involved.
 `cs_orchestrator_second_worker_live_spec` (slow_it) starts a second
-`caret-serve --worker-id sim-a --disable-direct-local` (own runtime dir and
-smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
+`caret-serve --worker-id sim-a --controller-id caret-controller-<cs session>
+--disable-direct-local` (own runtime dir and smux session), drives `cs`: `/orchestrator start` -> `register-worker sim-a
 <addr> <token from its server.sdn>` -> `probe-host sim-a --live` -> `status`
 (`workerCount:2`) -> 65 s wait -> `launch-plan` with `workerId: sim-a` ->
 `stop`. It asserts the receipt carries sim-a's `smuxSession`, the stub
@@ -284,9 +284,12 @@ Ownership: `/orchestrator stop` stops only the controller. A registered worker
 and its agents keep running until whoever started the worker stops it.
 Traps: give the worker's pty a file for output (`sh -c 'exec ... > log'`) —
 nothing drains the pane while a spec sleeps and its startup warnings fill the
-pty and block it. Open gaps (not designed here): no controller identity check
-on the worker (any caller presenting the worker's own id + token is accepted),
-token in plaintext on the wire, no enrollment (todo 457). `register-worker`
+pty and block it. The worker answers only the
+controller named by its `--controller-id` (since 2026-12-23): any other id, its
+own worker id or an empty id gets `orchestrator-caret-unauthorized`, so the
+controller sees it as `worker-stale`. Open gaps (not designed here): that id is
+asserted, not proven by a key; token in plaintext on the wire; no enrollment
+(todo 457). `register-worker`
 refuses any address but `127.0.0.1:<port>` (`worker-addr-not-loopback`,
 `caret_worker_listen_addr_check_v1`, `src/app/orchestrator/caret_worker_dispatch_v1.spl:450-455`): the controller would otherwise send the
 worker token in plaintext off-host. The picker keeps `remote off`.
