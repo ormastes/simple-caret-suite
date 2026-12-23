@@ -87,7 +87,7 @@ fn _shutdown_ok_worker(listen_fd: i64, unused: i64) -> i64:
     match orchestrator_caret_parse_dict_v1(req_raw):
         case Ok(rd):
             req_ok = (orchestrator_caret_str_v1(rd, "action") == "shutdown" and
-                orchestrator_caret_str_v1(rd, "controllerId") == "sim-a" and
+                orchestrator_caret_str_v1(rd, "controllerId") == "ctrl-drain-test" and
                 orchestrator_caret_str_v1(rd, "token") == "tok-sim-a" and
                 orchestrator_caret_arr_v1(rd, "args").len() == 0)
         case Err(_): pass

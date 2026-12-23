@@ -134,7 +134,7 @@ describe "cs /orchestrator second worker process, loopback only (not a remote ho
             # Output goes to a file: nothing drains this pane while the spec sleeps, and
             # a full pty would block the worker on its startup warnings.
             val worker_spawn = tui_spawn("/bin/sh", ["-c", "exec \"$0\" \"$@\" > " + work + "/worker.log 2>&1", simple_bin, "run", cwd() + "/src/app/orchestrator/main.spl", "caret-serve",
-                "--runtime-dir", work + "/rt2", "--worker-id", "sim-a", "--controller-id", "sim-a-ctl",
+                "--runtime-dir", work + "/rt2", "--worker-id", "sim-a", "--controller-id", "caret-controller-" + tag,
                 "--session", wsession, "--disable-direct-local", "--listen-addr", "127.0.0.1:0"],
                 ["PATH=" + work + "/w2bin:" + env_get("PATH")] + base_env, 24, 160)
             var worker_up = false

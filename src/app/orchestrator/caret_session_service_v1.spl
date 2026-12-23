@@ -297,11 +297,11 @@ fn _orch_caret_probe_to_sdn_v1(p: CaretHostProbeResultV1) -> SdnValue:
 # worker that accepts and never answers is not live (reservations survive).
 const ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: i64 = 3000
 
-fn _orch_caret_live_probe_worker_v1(reg: CaretControllerDispatchRegistryV1,
+fn _orch_caret_live_probe_worker_v1(info: OrchestratorCaretServerInfoV1, reg: CaretControllerDispatchRegistryV1,
         worker_id: text, now_ms: i64, budget_ms: i64) -> CaretControllerDispatchRegistryV1:
     val w = reg.workers[worker_id]
     var alive = false
-    match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "probe-self", "", [], budget_ms):
+    match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, info.controller_id, "probe-self", "", [], budget_ms):
         case Ok(raw_probe):
             match orchestrator_caret_parse_dict_v1(raw_probe):
                 case Ok(pd): alive = orchestrator_caret_bool_v1(pd, "ok")
@@ -334,18 +334,18 @@ fn _orch_caret_sort_text_v1(items: [text]) -> [text]:
         i = i + 1
     out
 
-fn _orch_caret_auto_place_probe_v1(reg: CaretControllerDispatchRegistryV1,
-        plan: CaretLaunchPlanV1, self_addr: text, now_ms: i64) -> CaretControllerDispatchRegistryV1:
+fn _orch_caret_auto_place_probe_v1(info: OrchestratorCaretServerInfoV1, reg: CaretControllerDispatchRegistryV1,
+        plan: CaretLaunchPlanV1, now_ms: i64) -> CaretControllerDispatchRegistryV1:
     var out = reg
     val cap_deadline_us = sosix_time_now_unix_micros() + ORCH_CARET_AUTO_PLACE_PROBE_CAP_MS_V1 * 1000
     for cid in caret_registry_auto_place_probe_candidates_v1(reg, plan, now_ms):
-        if out.workers[cid].listen_addr == self_addr:
+        if out.workers[cid].listen_addr == info.listen_addr:
             continue
         val left_ms = (cap_deadline_us - sosix_time_now_unix_micros()) / 1000
         if left_ms <= 0:
             break
         val budget_ms = if left_ms < ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: left_ms else: ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1
-        out = _orch_caret_live_probe_worker_v1(out, cid, now_ms, budget_ms)
+        out = _orch_caret_live_probe_worker_v1(info, out, cid, now_ms, budget_ms)
         val after = caret_registry_probe_host_v1(out, cid, now_ms).unwrap()
         if not after.stale and not after.placement_expired:
             break
@@ -516,7 +516,10 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
             "code": SdnValue.String(parsed.unwrap_err())}))
     val req = parsed.unwrap()
     val req_ctrl = orchestrator_caret_str_v1(req, "controllerId")
-    val ctrl_ok = req_ctrl == info.controller_id or (st.worker_id != "" and req_ctrl == st.worker_id)
+    # Only the controller this server was started for (`--controller-id`) may call it. A worker's own id
+    # is not a caller identity: a holder of the token that names the worker, or names nobody, is refused.
+    # The id is asserted next to the token, not proven by a key.
+    val ctrl_ok = info.token != "" and info.controller_id != "" and req_ctrl == info.controller_id
     if orchestrator_caret_str_v1(req, "token") != info.token or not ctrl_ok:
         return (st, false, _orch_caret_encode_reply_v1({
             "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
@@ -650,7 +653,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
         if args.contains("--live") and st.dispatch.workers.contains_key(target):
             val w_addr = st.dispatch.workers[target].listen_addr
             if w_addr != "" and w_addr != info.listen_addr:
-                st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, target, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
+                st.dispatch = _orch_caret_live_probe_worker_v1(info, st.dispatch, target, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
         match caret_registry_probe_host_v1(st.dispatch, target, now_ms):
             case Err(e):
                 return (st, false, _orch_caret_encode_reply_v1({
@@ -728,8 +731,8 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
             if pw.listen_addr != "" and pw.listen_addr != info.listen_addr:
                 val pre = caret_registry_probe_host_v1(st.dispatch, plan_wid, now_ms).unwrap()
                 if pre.stale or pre.placement_expired:
-                    st.dispatch = _orch_caret_live_probe_worker_v1(st.dispatch, plan_wid, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
-        st.dispatch = _orch_caret_auto_place_probe_v1(st.dispatch, decoded_plan, info.listen_addr, now_ms)
+                    st.dispatch = _orch_caret_live_probe_worker_v1(info, st.dispatch, plan_wid, now_ms, ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1)
+        st.dispatch = _orch_caret_auto_place_probe_v1(info, st.dispatch, decoded_plan, now_ms)
         val prep_res = caret_registry_prepare_launch_v1(st.dispatch, decoded_plan, now_ms)
         if prep_res.is_err():
             return (st, false, _orch_caret_encode_reply_v1({
@@ -778,7 +781,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                         "outcome": SdnValue.String(_orch_caret_clamp_text_v1(outcome, 2048)),
                         "receiptSdn": SdnValue.String(caret_worker_receipt_encode_v1(local_rcpt))}))
         # Dispatch across framed TCP RPC to explicit target worker BEFORE any local execution.
-        match caret_worker_rpc_call_v1(target_w.listen_addr, target_w.token, target_w.worker_id,
+        match caret_worker_rpc_call_v1(target_w.listen_addr, target_w.token, info.controller_id,
                 "worker-exec-plan", final_plan.request_uid, [caret_launch_plan_encode_v1(final_plan), alloc.generation.to_text()]):
             case Err(rpc_err):
                 st.dispatch = caret_registry_mark_uncertain_v1(st.dispatch, final_plan.request_uid)
@@ -970,7 +973,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
             elif ms_cur.worker_id != st.worker_id and st.dispatch.workers.contains_key(ms_cur.worker_id):
                 val w_out = st.dispatch.workers[ms_cur.worker_id]
                 if w_out.listen_addr != "" and w_out.listen_addr != info.listen_addr:
-                    match caret_worker_rpc_call_v1(w_out.listen_addr, w_out.token, w_out.worker_id, "worker-pane-capture", ms_cur.pane_id, []):
+                    match caret_worker_rpc_call_v1(w_out.listen_addr, w_out.token, info.controller_id, "worker-pane-capture", ms_cur.pane_id, []):
                         case Ok(cap_rep):
                             match orchestrator_caret_parse_dict_v1(cap_rep):
                                 case Ok(cd):
@@ -1023,7 +1026,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                     elif ms_in.worker_id != st.worker_id and st.dispatch.workers.contains_key(ms_in.worker_id):
                         val w_in = st.dispatch.workers[ms_in.worker_id]
                         if w_in.listen_addr != "" and w_in.listen_addr != info.listen_addr:
-                            val _fwd = caret_worker_rpc_call_v1(w_in.listen_addr, w_in.token, w_in.worker_id, "worker-pane-send", ms_in.pane_id, [args[5]])
+                            val _fwd = caret_worker_rpc_call_v1(w_in.listen_addr, w_in.token, info.controller_id, "worker-pane-send", ms_in.pane_id, [args[5]])
                 return (st, false, _orch_caret_encode_reply_v1({
                     "ok": SdnValue.Bool(true), "status": SdnValue.String(outcome),
                     "sessionId": SdnValue.String(target), "inputSeq": SdnValue.Int(input_seq)}))
@@ -1050,7 +1053,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                 elif ms_rz.worker_id != st.worker_id and st.dispatch.workers.contains_key(ms_rz.worker_id):
                     val w_rz = st.dispatch.workers[ms_rz.worker_id]
                     if w_rz.listen_addr != "" and w_rz.listen_addr != info.listen_addr:
-                        val _fwd = caret_worker_rpc_call_v1(w_rz.listen_addr, w_rz.token, w_rz.worker_id, "worker-pane-resize", ms_rz.pane_id, [cols.to_text(), rows.to_text()])
+                        val _fwd = caret_worker_rpc_call_v1(w_rz.listen_addr, w_rz.token, info.controller_id, "worker-pane-resize", ms_rz.pane_id, [cols.to_text(), rows.to_text()])
                 return (st, false, _orch_caret_encode_reply_v1({
                     "ok": SdnValue.Bool(true), "status": SdnValue.String("resized"),
                     "sessionId": SdnValue.String(target), "cols": SdnValue.Int(cols), "rows": SdnValue.Int(rows)}))
@@ -1393,7 +1396,7 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
                 }))
                 continue
             val budget_ms = if left_ms < ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1: left_ms else: ORCH_CARET_LIVE_PROBE_BUDGET_MS_V1
-            match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, w.worker_id, "shutdown", "", [], budget_ms):
+            match caret_worker_rpc_call_within_v1(w.listen_addr, w.token, info.controller_id, "shutdown", "", [], budget_ms):
                 case Ok(raw):
                     var w_ok = false
                     match orchestrator_caret_parse_dict_v1(raw):

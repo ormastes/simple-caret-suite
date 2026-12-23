@@ -1,0 +1,144 @@
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+# A caret-serve worker answers only the controller it was started for
+# (`--controller-id`), and the controller names itself, never the worker, on
+# every worker RPC. Bug caret_worker_no_controller_identity_plaintext_token_2026-12-16.
+use std.spec.{describe, it, expect}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+use std.nogc_async_mut.concurrent.thread.{thread_spawn_with_args}
+use app.llm_caret.cs_dashboard.{cs_dashboard_new}
+use app.orchestrator.caret_pane_mux_v1.{pane_mux_registry_new_v1}
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1}
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretWorkerInventoryRecordV1, caret_dispatch_registry_new_v1,
+    caret_registry_register_worker_v1, caret_worker_rpc_encode_request_v1,
+    caret_worker_rpc_read_frame_v1, caret_worker_rpc_write_frame_v1}
+use app.orchestrator.caret_session_service_v1.{
+    CaretServiceStateV1, _orch_caret_handle_request_state_v1}
+
+fn _server_info(controller_id: text, token: text) -> OrchestratorCaretServerInfoV1:
+    OrchestratorCaretServerInfoV1(
+        controller_id: controller_id, state_root: "/tmp/caret-identity-unit",
+        listen_addr: "127.0.0.1:49121", token: token, pid: 1,
+        session: "caret-identity-unit", server_name: "local-caret", context_name: "test-ctx")
+
+fn _state(worker_id: text) -> CaretServiceStateV1:
+    CaretServiceStateV1(
+        dash: cs_dashboard_new("caret-identity-unit"), uid_seq: 0,
+        dispatch: caret_dispatch_registry_new_v1(false), mux: pane_mux_registry_new_v1(),
+        worker_id: worker_id, direct_local_disabled: true)
+
+# The reply code of one `probe-self` call, or "ok".
+fn _call(info: OrchestratorCaretServerInfoV1, worker_id: text, token: text, caller: text) -> text:
+    val req = caret_worker_rpc_encode_request_v1(token, caller, "probe-self", "", [])
+    val (_st, _stop, reply) = _orch_caret_handle_request_state_v1(info, _state(worker_id), req)
+    val d = orchestrator_caret_parse_dict_v1(reply).unwrap()
+    if orchestrator_caret_bool_v1(d, "ok"): "ok" else: orchestrator_caret_str_v1(d, "code")
+
+fn _remote_worker(addr: text) -> CaretWorkerInventoryRecordV1:
+    CaretWorkerInventoryRecordV1(
+        worker_id: "sim-a", listen_addr: addr, token: "tok-sim-a", capability_rev: 1,
+        last_heartbeat_ms: 0, stale_after_ms: 60000, placement_expires_at_ms: 0,
+        arch: "x86_64", os_name: "linux", runtime_class: "native-process",
+        cpu_capacity_millis: 4000, cpu_reserved_millis: 0, mem_capacity_mib: 8192, mem_reserved_mib: 0,
+        max_concurrent_launches: 2, active_launches: 0, provider_checks: {"sh": "ready"},
+        draining: false, revoked: false)
+
+fn _peer_actions() -> [text]:
+    ["probe-self", "worker-pane-capture", "worker-pane-send", "worker-pane-resize"]
+
+# Accepts one RPC: 1 when it is the expected action, sent as `ctrl-a` with the
+# worker's token; else a negative code.
+fn _identity_peer(listen_fd: i64, action_index: i64) -> i64:
+    val listener = TcpListener(fd: listen_fd, open: true)
+    val stream = match listener.accept_timeout(5000):
+        case Ok(s): s
+        case Err(_): return -1
+    val _rt = stream.set_read_timeout(Some(5000))
+    var verdict = -2
+    match caret_worker_rpc_read_frame_v1(stream):
+        case Ok(raw):
+            match orchestrator_caret_parse_dict_v1(raw):
+                case Ok(rd):
+                    if orchestrator_caret_str_v1(rd, "action") != _peer_actions()[action_index]: verdict = -3
+                    elif orchestrator_caret_str_v1(rd, "token") != "tok-sim-a": verdict = -4
+                    elif orchestrator_caret_str_v1(rd, "controllerId") != "ctrl-a": verdict = -5
+                    else: verdict = 1
+                case Err(_): pass
+        case Err(_): pass
+    val reply: Dict<text, SdnValue> = {"ok": SdnValue.Bool(verdict == 1), "screen": SdnValue.String("from-sim-a")}
+    val _w = caret_worker_rpc_write_frame_v1(stream, sdn_encode_canonical(SdnValue.Dict(reply)) + "\n")
+    val _c = stream.close()
+    verdict
+
+# Runs `steps` ([action, target, args...]) on a controller `ctrl-a` that knows
+# worker sim-a; the last step must reach sim-a with `_peer_actions()[index]`.
+fn _controller_call(steps: [[text]], index: i64) -> (i64, text):
+    val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    var peer = thread_spawn_with_args(listener.fd, index, \lfd, n:
+        _identity_peer(lfd, n)
+    )
+    val info = _server_info("ctrl-a", "tok-ctrl")
+    var st = _state("local")
+    st.dispatch = caret_registry_register_worker_v1(st.dispatch, _remote_worker(listener.local_addr().unwrap()))
+    var last = ""
+    for step in steps:
+        val req = caret_worker_rpc_encode_request_v1(info.token, info.controller_id, step[0], step[1], step[2..])
+        val (next, _stop, reply) = _orch_caret_handle_request_state_v1(info, st, req)
+        st = next
+        last = reply
+    val rc = peer.join() ?? -9
+    val _c = listener.close()
+    (rc, last)
+
+fn _attached() -> [[text]]:
+    [["pane-attach", "sess-1", "sim-a", "%1", "1", "user-1", "client-1", "80", "24"]]
+
+fn _writing(step: [text]) -> [[text]]:
+    var steps = _attached()
+    steps.push(["pane-take-control", "sess-1", "1", "user-1", "client-1", "lease-1", "30000"])
+    steps.push(step)
+    steps
+
+describe "caret-serve worker controller identity":
+    it "accepts the configured controller with the worker token":
+        expect(_call(_server_info("ctrl-a", "tok-w"), "sim-a", "tok-w", "ctrl-a")).to_equal("ok")
+
+    it "refuses a token holder that names the worker instead of the controller":
+        expect(_call(_server_info("ctrl-a", "tok-w"), "sim-a", "tok-w", "sim-a")).to_equal("orchestrator-caret-unauthorized")
+        expect(_call(_server_info("ctrl-a", "tok-w"), "local", "tok-w", "local")).to_equal("orchestrator-caret-unauthorized")
+
+    it "refuses another controller, an unnamed caller and a wrong token":
+        val info = _server_info("ctrl-a", "tok-w")
+        expect(_call(info, "sim-a", "tok-w", "ctrl-b")).to_equal("orchestrator-caret-unauthorized")
+        expect(_call(info, "sim-a", "tok-w", "")).to_equal("orchestrator-caret-unauthorized")
+        expect(_call(info, "sim-a", "tok-x", "ctrl-a")).to_equal("orchestrator-caret-unauthorized")
+        expect(_call(info, "sim-a", "", "ctrl-a")).to_equal("orchestrator-caret-unauthorized")
+
+    it "refuses everyone when the server has no token or no controller":
+        expect(_call(_server_info("ctrl-a", ""), "sim-a", "", "ctrl-a")).to_equal("orchestrator-caret-unauthorized")
+        expect(_call(_server_info("", "tok-w"), "sim-a", "tok-w", "")).to_equal("orchestrator-caret-unauthorized")
+
+describe "controller to worker RPC identity":
+    it "names the controller on the live probe":
+        val (rc, reply) = _controller_call([["probe-host", "sim-a", "--live"]], 0)
+        expect(rc).to_equal(1)
+        expect(orchestrator_caret_bool_v1(orchestrator_caret_parse_dict_v1(reply).unwrap(), "stale")).to_equal(false)
+
+    it "names the controller on pane capture":
+        var steps = _attached()
+        steps.push(["pane-output", "sess-1", "client-1"])
+        val (rc, reply) = _controller_call(steps, 1)
+        expect(rc).to_equal(1)
+        expect(reply).to_contain("from-sim-a")
+
+    it "names the controller on pane input":
+        val (rc, _reply) = _controller_call(_writing(["pane-input", "sess-1", "1", "client-1", "lease-1", "1", "1", "hello"]), 2)
+        expect(rc).to_equal(1)
+
+    it "names the controller on pane resize":
+        val (rc, _reply) = _controller_call(_writing(["pane-resize", "sess-1", "1", "client-1", "lease-1", "1", "100", "30"]), 3)
+        expect(rc).to_equal(1)
