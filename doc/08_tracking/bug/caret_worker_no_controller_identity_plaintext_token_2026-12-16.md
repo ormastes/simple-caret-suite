@@ -34,3 +34,6 @@ worker's own id, an empty id and any other id get the auth error. The id is
 asserted, not proven by a key, and the token is still plaintext on loopback,
 so the record stays open for the owner decision above. A worker that a
 controller registers must be started with `--controller-id <controller>`.
+
+Update both sides together: a controller from before this change sends the
+worker's own id, so a new worker refuses it.

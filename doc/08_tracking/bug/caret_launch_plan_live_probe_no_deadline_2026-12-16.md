@@ -43,5 +43,7 @@ Not reproduced live (the live spec's worker answers promptly).
 
 ## Linux verification (2026-12-23)
 
-CSO-05 12/12 and the live second-worker spec 1/1 pass on Linux aarch64. See
+CSO-05 12/12, the live second-worker spec 1/1 and
+`caret_launch_plan_probe_deadline_spec` 1/1 pass on Linux aarch64. The last one
+fails when the probe has no deadline. The fix landed earlier, in `49896be`. See
 `doc/08_tracking/evidence/bugclose_s2_2026-12-23.md`.
