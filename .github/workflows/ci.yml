@@ -153,19 +153,19 @@ jobs:
           cleanup_ci() {
             rm -rf .ci-probe /tmp/ci_native_probe_bin
             for _lnk in $CREATED_STDLIB_LINKS; do
-              rm -f "$_lnk"
+              rm -rf "$_lnk"
             done
           }
           trap cleanup_ci EXIT
           if [ -d "$PWD/_simple_stdlib/src/lib" ]; then
             if [ ! -e src/lib ]; then
-              ln -s "$PWD/_simple_stdlib/src/lib" src/lib
+              cp -RL "$PWD/_simple_stdlib/src/lib" src/lib
               CREATED_STDLIB_LINKS="src/lib"
             else
               for _item in "$PWD/_simple_stdlib/src/lib/"*; do
                 _base=$(basename "$_item")
                 if [ ! -e "src/lib/$_base" ]; then
-                  ln -s "$_item" "src/lib/$_base"
+                  cp -RL "$_item" "src/lib/$_base"
                   CREATED_STDLIB_LINKS="$CREATED_STDLIB_LINKS src/lib/$_base"
                 fi
               done
@@ -177,7 +177,7 @@ jobs:
             _log=$2
             shift 2
             _rc=0
-            timeout 240 "$@" >"$_log" 2>&1 || _rc=$_?
+            timeout 240 "$@" >"$_log" 2>&1 || _rc=$?
             if [ "$_rc" -eq 124 ] || [ "$_rc" -ge 128 ] || grep -Eiq "$CRASH_RE" "$_log"; then
               echo "::error::$_label crashed or timed out (rc=$_rc)"
               tail -n 30 "$_log"
