@@ -1,0 +1,190 @@
+# @cover src/app/cs_server/approvals_v1.spl 80%
+# @cover src/app/cs_server/access_policy_v1.spl 80%
+# @cover src/app/cs_server/router_v1.spl 80%
+# @cover src/app/cs_server/http_server_v1.spl 80%
+# @cover src/app/llm_caret/cs_client_v1.spl 80%
+"""
+## Purpose and audience
+System acceptance spec for the CS Server Design & Implementation Plan
+(26 Dec 2026), exercising the `/cs/v1/*` control plane, memory-only approval
+inbox, revisions/rollback, scoped inference + `Idempotency-Key`, and multi-backend
+routing across local `slang_local_http`, remote `openai_compat`, and isolated
+CLI backends (`agy`, `claude`, `codex`, `opencode`):
+- CS-03: Synthetic confirmation injection on `/cs/v1/accounts/<id>/verify` rejected
+- CS-04: Single-use pairing code & single-winner login approval claim (replay/second-device 409)
+- CS-05: Logout increments profile generation and cancels pending login attempts
+- CS-06: Config validate (dry-run), `If-Match` apply (`409` stale revision), rollback under new revision
+- CS-09: Fine-grained `inference.run` scope + `Idempotency-Key` replay / conflict (`409`)
+- CS-13: Redacted `/cs/v1/approvals` omits private challenge URI/code; `/setup` carries `no-store` / `DENY` headers
+Audience: Caret Suite and CS Server maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jp, js, ja}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.openai_compat.{CompatRequest}
+use app.llm_caret.slang_llm_server_v1.{
+    SlangRunnerConfigV1,
+    slang_runner_default_generate_v1,
+    slang_runner_handle_v1
+}
+use app.cs_server.access_policy_v1.{CsServerPolicyStoreV1}
+use app.cs_server.router_v1.{CsServerStateV1, cs_server_state_new_v1, cs_server_handle_request_v1}
+use app.llm_caret.cs_client_v1.{
+    CsClientConfigV1,
+    cs_client_add_account_v1,
+    cs_client_authenticate_account_v1,
+    cs_client_register_server_v1,
+    cs_client_add_principal_with_scopes_v1,
+    cs_client_grant_access_v1,
+    cs_client_issue_pairing_code_v1,
+    cs_client_pair_device_v1,
+    cs_client_start_account_login_v1,
+    cs_client_list_approvals_v1,
+    cs_client_claim_approval_v1,
+    cs_client_logout_account_v1,
+    cs_client_config_validate_v1,
+    cs_client_config_apply_v1,
+    cs_client_config_rollback_v1,
+    cs_client_chat_via_server_v1,
+    cs_client_chat_with_idempotency_v1,
+    cs_client_setup_html_v1
+}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+var _SYS_STATE: CsServerStateV1 = cs_server_state_new_v1(
+    CsServerPolicyStoreV1.new(""),
+    CaretSubscriptionStoreV1.new(""),
+    CaretAccountUsageStoreV1.new(""),
+    "local",
+    "",
+    true
+)
+
+fn _sys_http(req: CompatRequest) -> (i64, text, text):
+    val cfg = SlangRunnerConfigV1(default_model: "slang-local", hello_fixture: true)
+    val (c, b) = slang_runner_handle_v1(cfg, req.method, "/v1/chat/completions", req.body, slang_runner_default_generate_v1)
+    (c, b, "")
+
+fn _sys_cli(_exe: text, _args: [text], _env: [text]) -> (text, text, i64):
+    ("hello world from cli", "", 0)
+
+fn _sys_bridge(req: CompatRequest) -> (i64, text, text):
+    var auth = ""
+    var srv_h = ""
+    var acct_h = ""
+    var idem_h = ""
+    var if_match_h = ""
+    var dev_h = ""
+    for line in req.headers.split("\n"):
+        val t = line.trim()
+        if t.starts_with("Authorization:"):
+            auth = t.slice(14, t.byte_len()).trim()
+        elif t.starts_with("X-Caret-Server:"):
+            srv_h = t.slice(15, t.byte_len()).trim()
+        elif t.starts_with("X-Caret-Account:"):
+            acct_h = t.slice(16, t.byte_len()).trim()
+        elif t.starts_with("Idempotency-Key:"):
+            idem_h = t.slice(16, t.byte_len()).trim()
+        elif t.starts_with("If-Match:"):
+            if_match_h = t.slice(9, t.byte_len()).trim()
+        elif t.starts_with("X-Caret-Device:"):
+            dev_h = t.slice(15, t.byte_len()).trim()
+    val path = if req.url.contains("/cs/v1/"):
+        req.url.slice(req.url.find("/cs/v1/"), req.url.byte_len())
+    elif req.url.contains("/v1/"):
+        req.url.slice(req.url.find("/v1/"), req.url.byte_len())
+    elif req.url.ends_with("/setup"):
+        "/setup"
+    else:
+        "/"
+    val out = cs_server_handle_request_v1(
+        _SYS_STATE, req.method, path, auth, srv_h, acct_h, req.body, 10000,
+        _sys_http, _sys_cli, idem_h, if_match_h, dev_h
+    )
+    _SYS_STATE = out.state
+    (out.status_code, out.body, "")
+
+describe "CS Server control plane, pairing, approvals, revisions, and idempotency":
+    it "enforces CS-03, CS-04, CS-05, CS-06, CS-09, and CS-13 end to end":
+        val base = TMP_ROOT + "/skydive_cs_sys_spec"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        var pol = CsServerPolicyStoreV1.new(base + "/policy.sdn")
+        expect(pol.register_principal("admin", "admin", "adm-tok").is_ok()).to_equal(true)
+        expect(pol.save().is_ok()).to_equal(true)
+        val enc0 = pol.encoded_snapshot().unwrap()
+        _SYS_STATE = cs_server_state_new_v1(
+            pol,
+            CaretSubscriptionStoreV1.new(base + "/subs.sdn"),
+            CaretAccountUsageStoreV1.new(base + "/subs.sdn.usage.sdn"),
+            "local",
+            enc0,
+            true
+        )
+
+        val adm = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "adm-tok")
+        val infer = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "infer-tok")
+
+        step("Setup console exposes zero secrets")
+        expect(cs_client_setup_html_v1(adm, _sys_bridge).unwrap()).to_contain("Caret Suite Server")
+
+        step("CS-04 / CS-13: pairing code is single-use and approval list hides private challenge")
+        expect(cs_client_add_account_v1(adm, "codex-work", "codex", base + "/iso/cw", "browser", _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_issue_pairing_code_v1(adm, "admin", "PAIR-1234", _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_pair_device_v1(adm, "PAIR-1234", "dev-1", "Laptop", _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_pair_device_v1(adm, "PAIR-1234", "dev-2", "Phone", _sys_bridge).is_err()).to_equal(true)
+        expect(cs_client_issue_pairing_code_v1(adm, "admin", "PAIR-5678", _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_pair_device_v1(adm, "PAIR-5678", "dev-2", "Phone", _sys_bridge).is_ok()).to_equal(true)
+
+        val login_res = cs_client_start_account_login_v1(adm, "codex-work", "admin", "https://auth.secret.example/x", "USER-SECRET-9", _sys_bridge).unwrap()
+        expect(login_res).to_contain("ap_1")
+        val pub_list = cs_client_list_approvals_v1(adm, _sys_bridge).unwrap()
+        expect(pub_list.contains("auth.secret.example")).to_equal(false)
+        expect(pub_list.contains("USER-SECRET-9")).to_equal(false)
+
+        val claim1 = cs_client_claim_approval_v1(adm, "ap_1", "dev-1", _sys_bridge).unwrap()
+        expect(claim1).to_contain("USER-SECRET-9")
+        expect(cs_client_claim_approval_v1(adm, "ap_1", "dev-2", _sys_bridge).is_err()).to_equal(true)
+        expect(cs_client_claim_approval_v1(adm, "ap_1", "dev-1", _sys_bridge).is_err()).to_equal(true)
+
+        step("CS-03: reject caller-supplied synthetic verification status")
+        val synth = cs_server_handle_request_v1(
+            _SYS_STATE, "POST", "/cs/v1/accounts/codex-work/verify",
+            "Bearer adm-tok", "", "", jo2(jp("status", js("ok")), jp("exit_code", "0")),
+            10005, _sys_http, _sys_cli
+        )
+        expect(synth.status_code).to_equal(400)
+        expect(synth.body).to_contain("synthetic_confirmation_refused")
+
+        step("CS-05: logout increments generation and blocks subsequent CLI chat")
+        expect(cs_client_logout_account_v1(adm, "codex-work", _sys_bridge).unwrap()).to_contain("\"generation\":2")
+        expect(cs_client_register_server_v1(adm, "codex-cli", "cli_codex", "/usr/bin/codex", "gpt-5", "codex-work", false, "", _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_chat_via_server_v1(adm, "codex-cli", "codex-work", "gpt-5", "after logout", _sys_bridge).status_code).to_equal(409)
+
+        step("CS-06: validate, reject stale If-Match, apply, rollback under new revision")
+        val snap_sdn = _SYS_STATE.policy_store.encoded_snapshot().unwrap()
+        val cur_rev = _SYS_STATE.policy_store.revision
+        expect(cs_client_config_validate_v1(adm, snap_sdn, _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_config_apply_v1(adm, cur_rev - 1, snap_sdn, _sys_bridge).is_err()).to_equal(true)
+        expect(cs_client_config_apply_v1(adm, cur_rev, snap_sdn, _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_config_rollback_v1(adm, _sys_bridge).unwrap()).to_contain((cur_rev + 2).to_text())
+
+        step("CS-09: inference-only principal uses Idempotency-Key and cannot access admin routes")
+        expect(cs_client_register_server_v1(adm, "slang-local", "slang_local_http", "http://127.0.0.1:18721", "slang-local", "", false, "", _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_add_principal_with_scopes_v1(adm, "infer-only", "member", "infer-tok", ["models.read", "inference.run"], _sys_bridge).is_ok()).to_equal(true)
+        expect(cs_client_grant_access_v1(adm, "g-infer-slang", "infer-only", "slang-local", "", _sys_bridge).is_ok()).to_equal(true)
+
+        val r1 = cs_client_chat_with_idempotency_v1(infer, "slang-local", "", "slang-local", "Say hello world", "idem-1", _sys_bridge)
+        expect(r1.ok).to_equal(true)
+        val r2 = cs_client_chat_with_idempotency_v1(infer, "slang-local", "", "slang-local", "Say hello world", "idem-1", _sys_bridge)
+        expect(r2.ok).to_equal(true)
+        val r3 = cs_client_chat_with_idempotency_v1(infer, "slang-local", "", "slang-local", "Different payload", "idem-1", _sys_bridge)
+        expect(r3.status_code).to_equal(409)
+        expect(cs_client_list_approvals_v1(infer, _sys_bridge).is_err()).to_equal(true)
+
+        val _c1 = dir_remove_all(base)

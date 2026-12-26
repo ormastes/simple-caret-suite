@@ -1,0 +1,600 @@
+#![allow(primitive_api)] # Policy store exposes permission flags, revisions, and auth booleans
+# CS Server Backend Registry, Principal Auth & Fail-Closed Access Policy (SDN)
+#
+# Stores:
+#   - Policy `revision` (optimistic concurrency via `If-Match`, CS-06).
+#   - Registered backend servers (local slang HTTP, remote OpenAI-compat, CLI
+#     backends `agy`/`claude`/`codex`/`opencode`).
+#   - Principals (`admin` or `member`) with fine-grained `scopes` and SHA-256
+#     bearer-token digests ONLY (plaintext bearer tokens NEVER hit disk).
+#   - Scoped access grants `(principal_id, server_id, account_id, allow_manage)`.
+#
+# Default policy is fail-closed (deny-all): an enabled `admin` is allowed; an
+# enabled `member` requires both the required scope and an explicit grant
+# matching server and account.
+
+use std.io_runtime.{file_read_result}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use app.llm_caret.model_catalog_v1.{
+    model_endpoint_is_loopback_v1,
+    model_endpoint_is_subnet_probe_v1
+}
+
+pub enum CsBackendKindV1:
+    SlangLocalHttp
+    OpenAiCompat
+    CliAgy
+    CliClaude
+    CliCodex
+    CliOpencode
+
+pub struct CsBackendServerV1:
+    server_id: text
+    kind: CsBackendKindV1
+    endpoint_or_cmd: text
+    default_model: text = ""
+    default_account_id: text = ""
+    lan_permitted: bool = false
+    trust_ref: text = ""
+    enabled: bool = true
+
+pub struct CsPrincipalV1:
+    principal_id: text
+    role: text = "member"
+    token_sha256: text
+    enabled: bool = true
+    scopes: [text] = []
+
+pub struct CsAccessGrantV1:
+    grant_id: text
+    principal_id: text
+    server_id: text
+    account_id: text
+    allow_manage: bool = false
+
+struct _DecodedPolicyV1:
+    revision: i64
+    servers: [CsBackendServerV1]
+    principals: [CsPrincipalV1]
+    grants: [CsAccessGrantV1]
+
+pub fn cs_backend_kind_name_v1(kind: CsBackendKindV1) -> text:
+    match kind:
+        case CsBackendKindV1.SlangLocalHttp: "slang_local_http"
+        case CsBackendKindV1.OpenAiCompat: "openai_compat"
+        case CsBackendKindV1.CliAgy: "cli_agy"
+        case CsBackendKindV1.CliClaude: "cli_claude"
+        case CsBackendKindV1.CliCodex: "cli_codex"
+        case CsBackendKindV1.CliOpencode: "cli_opencode"
+
+pub fn cs_backend_kind_from_name_v1(raw: text) -> Result<CsBackendKindV1, text>:
+    match raw.trim().lower():
+        case "slang_local_http": Ok(CsBackendKindV1.SlangLocalHttp)
+        case "slang": Ok(CsBackendKindV1.SlangLocalHttp)
+        case "openai_compat": Ok(CsBackendKindV1.OpenAiCompat)
+        case "remote_compat": Ok(CsBackendKindV1.OpenAiCompat)
+        case "cli_agy": Ok(CsBackendKindV1.CliAgy)
+        case "agy": Ok(CsBackendKindV1.CliAgy)
+        case "cli_claude": Ok(CsBackendKindV1.CliClaude)
+        case "claude": Ok(CsBackendKindV1.CliClaude)
+        case "cli_codex": Ok(CsBackendKindV1.CliCodex)
+        case "codex": Ok(CsBackendKindV1.CliCodex)
+        case "cli_opencode": Ok(CsBackendKindV1.CliOpencode)
+        case "opencode": Ok(CsBackendKindV1.CliOpencode)
+        case _: Err("cs-server-unknown-backend-kind:" + raw)
+
+pub fn cs_backend_is_cli_v1(kind: CsBackendKindV1) -> bool:
+    match kind:
+        case CsBackendKindV1.CliAgy: true
+        case CsBackendKindV1.CliClaude: true
+        case CsBackendKindV1.CliCodex: true
+        case CsBackendKindV1.CliOpencode: true
+        case _: false
+
+pub fn cs_hash_bearer_token_v1(raw_token: text) -> text:
+    sha256_text(raw_token)
+
+pub fn cs_principal_default_scopes_v1(role: text) -> [text]:
+    if role == "admin":
+        return ["*"]
+    ["models.read", "inference.run", "accounts.read", "usage.read", "servers.read", "approvals.respond"]
+
+pub fn cs_principal_has_scope_v1(principal: CsPrincipalV1, scope: text) -> bool:
+    if not principal.enabled:
+        return false
+    if principal.role == "admin":
+        return true
+    for s in principal.scopes:
+        if s == "*" or s == scope:
+            return true
+    false
+
+fn _is_safe_ascii(value: text) -> bool:
+    for b in value.bytes():
+        if b < 32 or b > 126:
+            return false
+    true
+
+fn _is_safe_id(value: text) -> bool:
+    val v = value.trim()
+    if v == "" or v.byte_len() > 128 or not _is_safe_ascii(v):
+        return false
+    if v.contains(" ") or v.contains("\"") or v.contains("\\") or v.contains(","):
+        return false
+    true
+
+fn _looks_like_raw_secret(value: text) -> bool:
+    val v = value.trim().lower()
+    (v.contains("sk-") or v.contains("ghp_") or v.contains("gho_") or
+        v.contains("github_pat_") or v.contains("aiza") or v.contains("xox") or
+        v.contains("bearer ") or v.contains("-----begin ") or
+        v.contains("api_key=") or v.contains("apikey=") or v.contains("password=") or
+        v.contains("token="))
+
+fn _parent_dir_of(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    var last_slash: i64 = -1
+    var i: i64 = 0
+    while i < norm.byte_len():
+        if norm.substring(i, i + 1) == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash <= 0:
+        return ""
+    norm.slice(0, last_slash)
+
+fn _escape_cell(value: text) -> Result<text, text>:
+    if value.byte_len() > 512 or not _is_safe_ascii(value):
+        return Err("cs-policy-sdn-value-out-of-bounds")
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    Ok(out)
+
+fn _split_cells(line: text) -> Result<[text], text>:
+    if not _is_safe_ascii(line):
+        return Err("cs-policy-sdn-non-ascii")
+    var cells: [text] = []
+    var i: i64 = 0
+    val n = line.byte_len()
+    while i < n:
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i >= n:
+            break
+        if line.substring(i, i + 1) != "\"":
+            return Err("cs-policy-sdn-expected-quote")
+        i = i + 1
+        var out = ""
+        var closed = false
+        while i < n:
+            val ch = line.substring(i, i + 1)
+            if ch == "\\":
+                if i + 2 > n:
+                    return Err("cs-policy-sdn-malformed-escape")
+                val code = line.substring(i + 1, i + 2)
+                if code == "\"" or code == "\\":
+                    out = out + code
+                else:
+                    return Err("cs-policy-sdn-malformed-escape")
+                i = i + 2
+            elif ch == "\"":
+                closed = true
+                i = i + 1
+                break
+            else:
+                out = out + ch
+                i = i + 1
+        if not closed:
+            return Err("cs-policy-sdn-unclosed-quote")
+        cells.push(out)
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i < n:
+            if line.substring(i, i + 1) != ",":
+                return Err("cs-policy-sdn-expected-comma")
+            i = i + 1
+    Ok(cells)
+
+pub fn cs_validate_backend_server_v1(srv: CsBackendServerV1) -> Result<bool, text>:
+    if not _is_safe_id(srv.server_id):
+        return Err("cs-server-invalid-server-id:" + srv.server_id)
+    val ep = srv.endpoint_or_cmd.trim()
+    if ep == "" or not _is_safe_ascii(ep):
+        return Err("cs-server-invalid-endpoint:" + srv.server_id)
+    if _looks_like_raw_secret(ep) or _looks_like_raw_secret(srv.trust_ref) or _looks_like_raw_secret(srv.default_model):
+        return Err("cs-server-raw-secret-forbidden:" + srv.server_id)
+    if srv.default_account_id != "" and not _is_safe_id(srv.default_account_id):
+        return Err("cs-server-invalid-default-account:" + srv.default_account_id)
+    match srv.kind:
+        case CsBackendKindV1.SlangLocalHttp:
+            if model_endpoint_is_subnet_probe_v1(ep):
+                return Err("cs-server-subnet-probe-forbidden:" + ep)
+            if not model_endpoint_is_loopback_v1(ep):
+                return Err("cs-server-slang-must-be-loopback:" + ep)
+        case CsBackendKindV1.OpenAiCompat:
+            if model_endpoint_is_subnet_probe_v1(ep):
+                return Err("cs-server-subnet-probe-forbidden:" + ep)
+            if not model_endpoint_is_loopback_v1(ep):
+                if not srv.lan_permitted:
+                    return Err("cs-server-lan-permission-required:" + srv.server_id)
+                if srv.trust_ref.trim() == "":
+                    return Err("cs-server-trust-ref-required:" + srv.server_id)
+        case _:
+            ()
+    Ok(true)
+
+fn _encode_policy_sdn(
+    revision: i64,
+    servers: [CsBackendServerV1],
+    principals: [CsPrincipalV1],
+    grants: [CsAccessGrantV1]
+) -> Result<text, text>:
+    var out = "cs_server_policy_v1 |kind, f1, f2, f3, f4, f5, f6, f7|\n"
+    out = out + "    \"meta\", \"revision\", \"" + revision.to_text() + "\", \"\", \"\", \"\", \"\", \"\"\n"
+    for s in servers:
+        val lan = if s.lan_permitted: "true" else: "false"
+        val en = if s.enabled: "true" else: "false"
+        out = out + "    \"server\", \"" + _escape_cell(s.server_id)? +
+            "\", \"" + _escape_cell(cs_backend_kind_name_v1(s.kind))? +
+            "\", \"" + _escape_cell(s.endpoint_or_cmd)? +
+            "\", \"" + _escape_cell(s.default_model)? +
+            "\", \"" + _escape_cell(s.default_account_id)? +
+            "\", \"" + lan + "|" + en +
+            "\", \"" + _escape_cell(s.trust_ref)? + "\"\n"
+    for p in principals:
+        val en = if p.enabled: "true" else: "false"
+        val scope_txt = if p.scopes.len() == 0: cs_principal_default_scopes_v1(p.role).join("|") else: p.scopes.join("|")
+        out = out + "    \"principal\", \"" + _escape_cell(p.principal_id)? +
+            "\", \"" + _escape_cell(p.role)? +
+            "\", \"" + _escape_cell(p.token_sha256)? +
+            "\", \"" + en + "\", \"" + _escape_cell(scope_txt)? + "\", \"\", \"\"\n"
+    for g in grants:
+        val mg = if g.allow_manage: "true" else: "false"
+        out = out + "    \"grant\", \"" + _escape_cell(g.grant_id)? +
+            "\", \"" + _escape_cell(g.principal_id)? +
+            "\", \"" + _escape_cell(g.server_id)? +
+            "\", \"" + _escape_cell(g.account_id)? +
+            "\", \"" + mg + "\", \"\", \"\"\n"
+    Ok(out)
+
+fn _decode_policy_sdn(source: text) -> Result<_DecodedPolicyV1, text>:
+    if source.byte_len() > 262144:
+        return Err("cs-policy-sdn-size-bound")
+    val lines = source.split("\n")
+    if lines.len() == 0 or lines[0] != "cs_server_policy_v1 |kind, f1, f2, f3, f4, f5, f6, f7|":
+        return Err("cs-policy-sdn-header-invalid")
+    var revision: i64 = 1
+    var servers: [CsBackendServerV1] = []
+    var principals: [CsPrincipalV1] = []
+    var grants: [CsAccessGrantV1] = []
+    var i: i64 = 1
+    while i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+            continue
+        if not line.starts_with("    "):
+            return Err("cs-policy-sdn-indent-invalid")
+        val cells = _split_cells(line.trim())?
+        if cells.len() != 8:
+            return Err("cs-policy-sdn-row-invalid")
+        val kind = cells[0]
+        if kind == "meta":
+            if cells[1] == "revision":
+                val parsed_rev = cells[2].to_int() ?? -1
+                if parsed_rev <= 0:
+                    return Err("cs-policy-sdn-invalid-revision:" + cells[2])
+                revision = parsed_rev
+        elif kind == "server":
+            val bkind = cs_backend_kind_from_name_v1(cells[2])?
+            val flags = cells[6].split("|")
+            if flags.len() != 2:
+                return Err("cs-policy-sdn-server-flags-invalid")
+            val srv = CsBackendServerV1(
+                server_id: cells[1],
+                kind: bkind,
+                endpoint_or_cmd: cells[3],
+                default_model: cells[4],
+                default_account_id: cells[5],
+                lan_permitted: flags[0] == "true",
+                trust_ref: cells[7],
+                enabled: flags[1] == "true"
+            )
+            val _v = cs_validate_backend_server_v1(srv)?
+            servers.push(srv)
+        elif kind == "principal":
+            val role = cells[2]
+            if role != "admin" and role != "member":
+                return Err("cs-policy-sdn-role-invalid:" + role)
+            if _looks_like_raw_secret(cells[3]):
+                return Err("cs-policy-sdn-raw-secret-in-principal")
+            val scopes = if cells[5].trim() == "":
+                cs_principal_default_scopes_v1(role)
+            else:
+                cells[5].split("|")
+            principals.push(CsPrincipalV1(
+                principal_id: cells[1],
+                role: role,
+                token_sha256: cells[3],
+                enabled: cells[4] == "true",
+                scopes: scopes
+            ))
+        elif kind == "grant":
+            grants.push(CsAccessGrantV1(
+                grant_id: cells[1],
+                principal_id: cells[2],
+                server_id: cells[3],
+                account_id: cells[4],
+                allow_manage: cells[5] == "true"
+            ))
+        else:
+            return Err("cs-policy-sdn-unknown-kind:" + kind)
+        i = i + 1
+    Ok(_DecodedPolicyV1(revision: revision, servers: servers, principals: principals, grants: grants))
+
+pub fn cs_validate_candidate_policy_sdn_v1(source: text) -> Result<i64, text>:
+    val dec = _decode_policy_sdn(source)?
+    Ok(dec.revision)
+
+pub class CsServerPolicyStoreV1:
+    store_path: text
+    revision: i64
+    servers: [CsBackendServerV1]
+    principals: [CsPrincipalV1]
+    grants: [CsAccessGrantV1]
+
+    static fn new(store_path: text) -> CsServerPolicyStoreV1:
+        CsServerPolicyStoreV1(
+            store_path: store_path,
+            revision: 1,
+            servers: [],
+            principals: [],
+            grants: []
+        )
+
+    static fn load_or_new(store_path: text) -> Result<CsServerPolicyStoreV1, text>:
+        if store_path.trim() == "":
+            return Err("cs-policy-store-empty-path")
+        if is_dir(store_path):
+            return Err("cs-policy-store-is-dir:" + store_path)
+        if not file_exists(store_path):
+            return Ok(CsServerPolicyStoreV1.new(store_path))
+        val raw = match file_read_result(store_path):
+            case Ok(c): c
+            case Err(e): return Err("cs-policy-store-unreadable:" + store_path + ":" + e)
+        if raw.trim() == "":
+            return Err("cs-policy-store-empty-corrupt:" + store_path)
+        val dec = _decode_policy_sdn(raw)?
+        Ok(CsServerPolicyStoreV1(
+            store_path: store_path,
+            revision: dec.revision,
+            servers: dec.servers,
+            principals: dec.principals,
+            grants: dec.grants
+        ))
+
+    static fn from_sdn(store_path: text, source: text) -> Result<CsServerPolicyStoreV1, text>:
+        val dec = _decode_policy_sdn(source)?
+        Ok(CsServerPolicyStoreV1(
+            store_path: store_path,
+            revision: dec.revision,
+            servers: dec.servers,
+            principals: dec.principals,
+            grants: dec.grants
+        ))
+
+    fn encoded_snapshot(self) -> Result<text, text>:
+        _encode_policy_sdn(self.revision, self.servers, self.principals, self.grants)
+
+    fn clone_snapshot(self) -> CsServerPolicyStoreV1:
+        var sc: [CsBackendServerV1] = []
+        for s in self.servers:
+            sc.push(s)
+        var pc: [CsPrincipalV1] = []
+        for p in self.principals:
+            pc.push(p)
+        var gc: [CsAccessGrantV1] = []
+        for g in self.grants:
+            gc.push(g)
+        CsServerPolicyStoreV1(
+            store_path: self.store_path,
+            revision: self.revision,
+            servers: sc,
+            principals: pc,
+            grants: gc
+        )
+
+    fn save(self) -> Result<bool, text>:
+        if self.store_path.trim() == "":
+            return Err("cs-policy-store-empty-path")
+        if is_dir(self.store_path):
+            return Err("cs-policy-store-is-dir:" + self.store_path)
+        val encoded = _encode_policy_sdn(self.revision, self.servers, self.principals, self.grants)?
+        val parent = _parent_dir_of(self.store_path)
+        if parent != "":
+            if not dir_create_all(parent):
+                return Err("cs-policy-store-mkdir-failed:" + parent)
+        if not file_atomic_write(self.store_path, encoded):
+            return Err("cs-policy-store-write-failed:" + self.store_path)
+        val _p = set_permissions(self.store_path, 384)
+        Ok(true)
+
+    me register_server(srv: CsBackendServerV1) -> Result<bool, text>:
+        val _ok = cs_validate_backend_server_v1(srv)?
+        var next: [CsBackendServerV1] = []
+        var replaced = false
+        for s in self.servers:
+            if s.server_id == srv.server_id:
+                next.push(srv)
+                replaced = true
+            else:
+                next.push(s)
+        if not replaced:
+            next.push(srv)
+        self.servers = next
+        self.revision = self.revision + 1
+        Ok(true)
+
+    me set_server_enabled(server_id: text, enabled: bool) -> Result<bool, text>:
+        var idx: i64 = 0
+        while idx < self.servers.len():
+            if self.servers[idx].server_id == server_id:
+                var s = self.servers[idx]
+                s.enabled = enabled
+                self.servers[idx] = s
+                self.revision = self.revision + 1
+                return Ok(true)
+            idx = idx + 1
+        Err("cs-server-not-found:" + server_id)
+
+    me remove_server(server_id: text) -> Result<bool, text>:
+        var next: [CsBackendServerV1] = []
+        var removed = false
+        for s in self.servers:
+            if s.server_id == server_id:
+                removed = true
+            else:
+                next.push(s)
+        if not removed:
+            return Err("cs-server-not-found:" + server_id)
+        self.servers = next
+        self.revision = self.revision + 1
+        Ok(true)
+
+    fn find_server(self, server_id: text) -> CsBackendServerV1?:
+        for s in self.servers:
+            if s.server_id == server_id:
+                return Some(s)
+        None
+
+    fn list_servers(self) -> [CsBackendServerV1]:
+        self.servers
+
+    me register_principal_with_scopes(principal_id: text, role: text, raw_token: text, scopes: [text]) -> Result<CsPrincipalV1, text>:
+        if not _is_safe_id(principal_id):
+            return Err("cs-principal-invalid-id:" + principal_id)
+        val r = role.trim().lower()
+        if r != "admin" and r != "member":
+            return Err("cs-principal-invalid-role:" + role)
+        if raw_token.trim() == "":
+            return Err("cs-principal-empty-token")
+        val eff_scopes = if scopes.len() == 0: cs_principal_default_scopes_v1(r) else: scopes
+        val p = CsPrincipalV1(
+            principal_id: principal_id.trim(),
+            role: r,
+            token_sha256: cs_hash_bearer_token_v1(raw_token),
+            enabled: true,
+            scopes: eff_scopes
+        )
+        var next: [CsPrincipalV1] = []
+        var replaced = false
+        for existing in self.principals:
+            if existing.principal_id == p.principal_id:
+                next.push(p)
+                replaced = true
+            else:
+                next.push(existing)
+        if not replaced:
+            next.push(p)
+        self.principals = next
+        self.revision = self.revision + 1
+        Ok(p)
+
+    me register_principal(principal_id: text, role: text, raw_token: text) -> Result<CsPrincipalV1, text>:
+        self.register_principal_with_scopes(principal_id, role, raw_token, cs_principal_default_scopes_v1(role.trim().lower()))
+
+    fn find_principal(self, principal_id: text) -> CsPrincipalV1?:
+        for p in self.principals:
+            if p.principal_id == principal_id:
+                return Some(p)
+        None
+
+    fn authenticate_bearer(self, auth_header: text) -> Result<CsPrincipalV1, text>:
+        val prefix = "Bearer "
+        if not auth_header.starts_with(prefix):
+            return Err("cs-auth-missing-bearer")
+        val raw_tok = auth_header.slice(prefix.byte_len(), auth_header.byte_len()).trim()
+        if raw_tok == "":
+            return Err("cs-auth-empty-token")
+        val digest = cs_hash_bearer_token_v1(raw_tok)
+        for p in self.principals:
+            if p.enabled and p.token_sha256 == digest:
+                return Ok(p)
+        Err("cs-auth-invalid-token")
+
+    me grant_access(grant: CsAccessGrantV1) -> Result<bool, text>:
+        if not _is_safe_id(grant.grant_id):
+            return Err("cs-grant-invalid-id:" + grant.grant_id)
+        if not _is_safe_id(grant.principal_id):
+            return Err("cs-grant-invalid-principal:" + grant.principal_id)
+        if grant.server_id != "*" and not _is_safe_id(grant.server_id):
+            return Err("cs-grant-invalid-server:" + grant.server_id)
+        if grant.account_id != "" and grant.account_id != "*" and not _is_safe_id(grant.account_id):
+            return Err("cs-grant-invalid-account:" + grant.account_id)
+        var next: [CsAccessGrantV1] = []
+        var replaced = false
+        for g in self.grants:
+            if g.grant_id == grant.grant_id:
+                next.push(grant)
+                replaced = true
+            else:
+                next.push(g)
+        if not replaced:
+            next.push(grant)
+        self.grants = next
+        self.revision = self.revision + 1
+        Ok(true)
+
+    me revoke_access(grant_id: text) -> Result<bool, text>:
+        var next: [CsAccessGrantV1] = []
+        var removed = false
+        for g in self.grants:
+            if g.grant_id == grant_id:
+                removed = true
+            else:
+                next.push(g)
+        if not removed:
+            return Err("cs-grant-not-found:" + grant_id)
+        self.grants = next
+        self.revision = self.revision + 1
+        Ok(true)
+
+    fn list_grants(self) -> [CsAccessGrantV1]:
+        self.grants
+
+    fn list_grants_for_principal(self, principal_id: text) -> [CsAccessGrantV1]:
+        var out: [CsAccessGrantV1] = []
+        for g in self.grants:
+            if g.principal_id == principal_id:
+                out.push(g)
+        out
+
+    fn authorize_request(self, principal: CsPrincipalV1, server_id: text, account_id: text) -> Result<bool, text>:
+        if not principal.enabled:
+            return Err("cs-auth-principal-disabled:" + principal.principal_id)
+        if principal.role == "admin":
+            return Ok(true)
+        for g in self.grants:
+            if g.principal_id != principal.principal_id:
+                continue
+            val srv_ok = g.server_id == "*" or g.server_id == server_id
+            if not srv_ok:
+                continue
+            val acct_ok = if account_id == "":
+                g.account_id == "" or g.account_id == "*"
+            else:
+                g.account_id == "*" or g.account_id == account_id
+            if acct_ok:
+                return Ok(true)
+        Err("cs-access-denied:principal=" + principal.principal_id +
+            " server=" + server_id + " account=" + account_id)
+
+export CsBackendKindV1, CsBackendServerV1, CsPrincipalV1, CsAccessGrantV1
+export CsServerPolicyStoreV1
+export cs_backend_kind_name_v1, cs_backend_kind_from_name_v1, cs_backend_is_cli_v1
+export cs_hash_bearer_token_v1, cs_validate_backend_server_v1
+export cs_principal_default_scopes_v1, cs_principal_has_scope_v1
+export cs_validate_candidate_policy_sdn_v1
