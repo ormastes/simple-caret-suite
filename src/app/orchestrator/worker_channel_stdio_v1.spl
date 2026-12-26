@@ -1,0 +1,89 @@
+# Fixed SSH `worker-channel-v1` stdio entrypoint (kept separate from the leaf
+# `worker_auto_channel_v1` module so unit/live callers stay off `server_ssh_types_v1`
+# and its `host_identity_store_v1` closure).
+use std.common.config_core.server_policy_types_v1.ServerMachinePolicyV1
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.server_policy_load_effective_v1
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.{
+    WorkerAutoRegistryV1, worker_auto_registry_new_v1,
+    worker_auto_registry_load_v1, worker_auto_registry_save_v1}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_is_regular_no_follow, file_read_regular_no_follow_bounded}
+use std.nogc_sync_mut.io.env_ops.{env_get, home}
+use std.nogc_sync_mut.file_system.metadata.file_mode_bits
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_time_now_monotonic_ms}
+use std.nogc_sync_mut.daemon_sdk.local_gateway_protocol_v1.LocalGatewayHeaderV1
+use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.server_ssh_relay_v1.{server_gateway_stdio_read_v1, server_gateway_stdio_write_v1}
+use app.orchestrator.worker_auto_channel_v1.{
+    WorkerChannelGatewayConfigV1, worker_channel_gateway_config_decode_v1,
+    worker_channel_gateway_dispatch_v1}
+
+fn _wcs_now_unix_ms_v1() -> i64:
+    val ms = sosix_time_now_unix_micros() / 1000
+    if ms > 0: ms else: 1
+
+fn _wcs_now_mono_ms_v1() -> i64:
+    val ms = sosix_time_now_monotonic_ms()
+    if ms > 0: ms else: 1
+
+fn _wcs_config_load_v1(path: text) -> Result<WorkerChannelGatewayConfigV1, text>:
+    if not host_path_is_absolute(path) or not file_is_regular_no_follow(path):
+        return Err("worker-gateway-profile-path")
+    val mode = file_mode_bits(path)
+    if mode < 0 or (mode & 0o400) == 0 or (mode & 0o7077) != 0:
+        return Err("worker-gateway-profile-private-required")
+    val raw = file_read_regular_no_follow_bounded(path, 16384)?
+    worker_channel_gateway_config_decode_v1(raw)
+
+fn _wcs_load_or_init_registry_v1(path: text, controller_id: text) -> Result<WorkerAutoRegistryV1, text>:
+    if path == "" or not host_path_is_absolute(path):
+        return Err("worker-registry-path-invalid")
+    if file_exists(path):
+        return worker_auto_registry_load_v1(path)
+    val reg = worker_auto_registry_new_v1(controller_id, 1)?
+    worker_auto_registry_save_v1(path, reg)?
+    Ok(reg)
+
+pub fn orchestrator_worker_channel_stdio_v1() -> OrchestratorValidationReplyV1:
+    val explicit = env_get("SIMPLE_ORCHESTRATOR_WORKER_GATEWAY_CONFIG")
+    val user_home = home()
+    if explicit == "" and user_home == "":
+        return OrchestratorValidationReplyV1(exit_code: 2, output: "")
+    val cfg_path = if explicit != "": explicit else: user_home + "/.config/simple/orchestrator-worker-gateway.sdn"
+    val cfg = match _wcs_config_load_v1(cfg_path):
+        case Ok(c): c
+        case Err(_): return OrchestratorValidationReplyV1(exit_code: 2, output: "")
+    val policy = match server_policy_load_effective_v1(cfg.machine_policy_path, cfg.user_policy_path):
+        case Ok(p): p
+        case Err(_): return OrchestratorValidationReplyV1(exit_code: 2, output: "")
+    val reg_in = match _wcs_load_or_init_registry_v1(cfg.registry_path, cfg.controller_id):
+        case Ok(r): r
+        case Err(_): return OrchestratorValidationReplyV1(exit_code: 2, output: "")
+    val incoming = match server_gateway_stdio_read_v1():
+        case Ok(req): req
+        case Err(_): return OrchestratorValidationReplyV1(exit_code: 2, output: "")
+    val (next_reg, dirty, exit_code, out_payload) = worker_channel_gateway_dispatch_v1(
+        cfg, policy, reg_in, incoming.header.action, incoming.payload,
+        _wcs_now_unix_ms_v1(), _wcs_now_mono_ms_v1())
+    var final_exit = exit_code
+    var final_payload = out_payload
+    if dirty:
+        match worker_auto_registry_save_v1(cfg.registry_path, next_reg):
+            case Ok(_): pass
+            case Err(_):
+                final_exit = 2
+                final_payload = "{code: \"worker-registry-write-failed\", kind: \"worker-channel-error\", ok: false, version: 1}\n"
+    val resp_header = LocalGatewayHeaderV1(
+        response: true,
+        request_id: incoming.header.request_id,
+        action: incoming.header.action,
+        operation_id: incoming.header.operation_id,
+        exit_code: final_exit,
+        payload_bytes: final_payload.bytes().len(),
+        handoff_metadata: ""
+    )
+    val wrote = server_gateway_stdio_write_v1(resp_header, final_payload)
+    OrchestratorValidationReplyV1(exit_code: if wrote.is_ok(): 0 else: 2, output: "")
+
+export orchestrator_worker_channel_stdio_v1

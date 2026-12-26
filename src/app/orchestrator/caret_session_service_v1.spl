@@ -8,7 +8,15 @@
 
 use std.nogc_sync_mut.sosix.host.{sosix_getpid, file_remove, dir_exists, dir_create_all,
     dir_list, dir_remove, dir_remove_all}
-use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_time_now_monotonic_ms}
+use std.nogc_sync_mut.io.env_ops.env_get
+use std.nogc_sync_mut.io.file_ops.file_exists
+use std.common.config_core.server_policy_types_v1.{ServerMachinePolicyV1, default_server_machine_policy_v1}
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.server_policy_load_effective_v1
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.{
+    WorkerAutoRegistryV1, worker_auto_registry_new_v1,
+    worker_auto_registry_load_v1, worker_auto_registry_save_v1}
+use app.orchestrator.worker_auto_channel_v1.worker_auto_service_handle_v1
 use std.nogc_sync_mut.sosix.fs_v1.sosix_fs_host_arch
 use std.nogc_async_mut.sosix.host_facade.{sosix_host_os}
 use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
@@ -240,6 +248,9 @@ struct CaretServiceStateV1:
     mux: CaretPaneMuxRegistryV1
     worker_id: text
     direct_local_disabled: bool
+    policy: ServerMachinePolicyV1
+    registry_path: text
+    auto_registry: WorkerAutoRegistryV1
 
 fn _caret_now_ms_v1() -> i64:
     val now_ms = sosix_time_now_unix_micros() / 1000
@@ -496,12 +507,17 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
 
 fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDashboard,
         req_source: text, uid_seq: i64) -> (CsDashboard, i64, bool, text):
+    val empty_auto_reg = worker_auto_registry_new_v1(
+        (if info.controller_id != "": info.controller_id else: "caret-orchestrator"), 1).unwrap()
     val initial = CaretServiceStateV1(
         dash: dash, uid_seq: uid_seq,
         dispatch: caret_dispatch_registry_new_v1(false),
         mux: pane_mux_registry_new_v1(),
         worker_id: "local",
-        direct_local_disabled: false
+        direct_local_disabled: false,
+        policy: default_server_machine_policy_v1(),
+        registry_path: "",
+        auto_registry: empty_auto_reg
     )
     val (next_state, stop_now, reply_text) = _orch_caret_handle_request_state_v1(info, initial, req_source)
     (next_state.dash, next_state.uid_seq, stop_now, reply_text)
@@ -539,6 +555,19 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
     if (not st.direct_local_disabled and st.dispatch.workers.contains_key(st.worker_id) and
             st.dispatch.workers[st.worker_id].listen_addr == info.listen_addr):
         st.dispatch = caret_registry_refresh_worker_heartbeat_v1(st.dispatch, st.worker_id, now_ms, 300000)
+
+    if ["auto-grant-issue", "auto-register", "auto-heartbeat", "auto-link-loss",
+            "auto-roster", "auto-drain", "auto-revoke", "auto-advance-generation"].contains(action):
+        val local_os = orchestrator_caret_os_name_v1(sosix_host_os())
+        val local_arch = sosix_fs_host_arch()
+        val local_rt = orchestrator_caret_runtime_class_v1(local_os, [])
+        val mono_now = sosix_time_now_monotonic_ms()
+        val mono_ms = if mono_now > 0: mono_now else: 1
+        val (next_auto_reg, auto_reply) = worker_auto_service_handle_v1(
+            st.policy, st.registry_path, st.auto_registry, action, target, args,
+            local_os, local_arch, local_rt, now_ms, mono_ms)
+        st.auto_registry = next_auto_reg
+        return (st, false, auto_reply)
 
     if action == "status":
         val all_recs = cs_container_reconcile_v1(d.session, live_ids)
@@ -1444,6 +1473,8 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
     var worker_id = "local"
     var bind_addr = "127.0.0.1:0"
     var direct_local_disabled = false
+    var policy_file = ""
+    var registry_file = ""
     var i = 1
     while i < args.len():
         if args[i] == "--runtime-dir" and i + 1 < args.len():
@@ -1470,6 +1501,14 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
             bind_addr = args[i + 1]
             i = i + 2
             continue
+        if args[i] == "--policy-file" and i + 1 < args.len():
+            policy_file = args[i + 1]
+            i = i + 2
+            continue
+        if args[i] == "--registry-file" and i + 1 < args.len():
+            registry_file = args[i + 1]
+            i = i + 2
+            continue
         if args[i] == "--disable-direct-local":
             direct_local_disabled = true
             i = i + 1
@@ -1477,7 +1516,32 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
         return orchestrator_caret_error_reply_v1("caret-serve-argument-invalid:" + args[i], 2)
     if (not host_path_is_absolute(runtime_dir) or not builder_identifier_valid_v1(controller_id) or
             not builder_identifier_valid_v1(worker_id) or not bind_addr.starts_with("127.0.0.1:")):
-        return orchestrator_caret_error_reply_v1("usage: caret-serve --runtime-dir <abs-dir> [--config <file|->] [--controller-id <id>] [--session <name>] [--worker-id <id>] [--listen-addr <127.0.0.1:port>] [--disable-direct-local]", 2)
+        return orchestrator_caret_error_reply_v1("usage: caret-serve --runtime-dir <abs-dir> [--config <file|->] [--controller-id <id>] [--session <name>] [--worker-id <id>] [--listen-addr <127.0.0.1:port>] [--policy-file <abs-path>] [--registry-file <abs-path>] [--disable-direct-local]", 2)
+    val effective_policy_file = if policy_file != "": policy_file else: env_get("SIMPLE_SERVER_POLICY_FILE")
+    val machine_policy = if effective_policy_file != "":
+        match server_policy_load_effective_v1(effective_policy_file, ""):
+            case Ok(p): p
+            case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
+    else:
+        default_server_machine_policy_v1()
+    val loaded_auto_reg = if registry_file != "":
+        if not host_path_is_absolute(registry_file):
+            return orchestrator_caret_error_reply_v1("worker-registry-path-invalid", 2)
+        if file_exists(registry_file):
+            match worker_auto_registry_load_v1(registry_file):
+                case Ok(r): r
+                case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
+        else:
+            match worker_auto_registry_new_v1(controller_id, 1):
+                case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
+                case Ok(new_r):
+                    match worker_auto_registry_save_v1(registry_file, new_r):
+                        case Ok(_): new_r
+                        case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
+    else:
+        match worker_auto_registry_new_v1(controller_id, 1):
+            case Ok(r): r
+            case Err(reason): return orchestrator_caret_error_reply_v1(reason, 1)
     runtime_dir = orchestrator_caret_join_path_v1(runtime_dir, "")
     val selected = match server_selection_v1(["server-resolve", config_arg, "orchestrator", "-", "-", "host"]):
         case Ok(sel): sel
@@ -1522,7 +1586,10 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
         dispatch: caret_dispatch_registry_new_v1(direct_local_disabled),
         mux: pane_mux_registry_new_v1(),
         worker_id: worker_id,
-        direct_local_disabled: direct_local_disabled
+        direct_local_disabled: direct_local_disabled,
+        policy: machine_policy,
+        registry_path: registry_file,
+        auto_registry: loaded_auto_reg
     )
     if not direct_local_disabled:
         val self_inv = _orch_caret_self_worker_inventory_v1(info, svc_state, _caret_now_ms_v1())

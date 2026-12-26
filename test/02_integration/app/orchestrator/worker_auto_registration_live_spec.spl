@@ -1,0 +1,200 @@
+# Real multi-process live TCP server <-> outbound worker agent integration spec.
+# Proves end-to-end:
+#   1. caret-serve starts with --policy-file + --registry-file on 127.0.0.1:0
+#   2. Denied worker policy performs zero registration RPCs
+#   3. Live auto-grant-issue + outbound worker_agent_rpc_register_v1 enrolls worker-b
+#   4. Live worker_agent_rpc_heartbeat_v1 renews lease and updates slot usage
+#   5. Live auto-roster returns principal-scoped redacted entries (no listenAddr/token)
+#   6. Live auto-revoke persists across full server shutdown + fresh caret-serve restart
+#   7. Live auto-advance-generation fences stale generation 1 on worker agent
+# @cover src/app/orchestrator/worker_auto_channel_v1.spl
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+use std.spec.*
+use std.common.crypto.sha256.sha256_text
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.server_policy_codec_v1.server_policy_encode_v1
+use std.common.contracts.orchestration.worker_auto_registration_v1.*
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.*
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.env_get
+use std.nogc_sync_mut.io.process_ops.{process_spawn_environment_overlay_native_v1, process_wait, process_kill}
+use std.nogc_sync_mut.io.sysinfo_ops.getpid
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_sleep_ms}
+use std.nogc_sync_mut.io.self_exe_ops.self_exe_path
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.worker_auto_channel_v1.{
+    worker_auto_rpc_call_v1, worker_agent_rpc_register_v1, worker_agent_rpc_heartbeat_v1}
+
+fn _live_simple_bin() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured):
+        return configured
+    if val Some(exe) = self_exe_path():
+        return exe
+    ""
+
+fn _live_wait_file(path: text, max_ms: i64) -> bool:
+    var waited = 0
+    while not file_exists(path) and waited < max_ms:
+        sosix_sleep_ms(100)
+        waited = waited + 100
+    file_exists(path)
+
+fn _live_spawn_serve(simple_bin: text, repo_root: text, runtime_dir: text,
+        policy_path: text, registry_path: text, controller_id: text,
+        session_name: text) -> i64:
+    val child_env: [text] = [
+        "PATH=" + env_get("PATH"),
+        "HOME=" + env_get("HOME"),
+        "SIMPLE_LIB=" + env_get("SIMPLE_LIB"),
+        "SIMPLE_RUST_SEED_WARNING=0"
+    ]
+    process_spawn_environment_overlay_native_v1(simple_bin, [
+        "run", repo_root + "/src/app/orchestrator/worker_auto_serve_v1.spl",
+        "--runtime-dir", runtime_dir,
+        "--controller-id", controller_id,
+        "--policy-file", policy_path,
+        "--registry-file", registry_path,
+        "--listen-addr", "127.0.0.1:0"
+    ], child_env)
+
+fn _live_read_server_info(rt_dir: text) -> (text, text):
+    val raw = file_read(rt_dir + "/server.sdn")
+    val d = orchestrator_caret_parse_dict_v1(raw).unwrap()
+    (orchestrator_caret_str_v1(d, "listenAddr"), orchestrator_caret_str_v1(d, "token"))
+
+describe "live caret-serve <-> outbound worker agent auto-registration":
+    it "enrolls, heartbeats, serves redacted roster, persists revocation across restart, and fences generations":
+        val simple_bin = _live_simple_bin()
+        if simple_bin == "":
+            pending("BLOCKED: no Simple compiler binary found")
+            return
+        val tag = "skydive_live_orch_" + getpid().to_text() + "_" + sosix_time_now_unix_micros().to_text()
+        val work = "/tmp/" + tag
+        val rt1 = work + "/rt1"
+        val rt2 = work + "/rt2"
+        val pol_path = work + "/server-policy.sdn"
+        val reg_path = work + "/worker-registry.sdn"
+        val ctrl_id = "xeon-live-ctrl"
+        dir_create_all(rt1)
+        dir_create_all(rt2)
+
+        var enabled_pol = default_server_machine_policy_v1()
+        enabled_pol.allow_inbound_controller = true
+        enabled_pol.allow_worker_auto_join = true
+        val _wp = file_write(pol_path, server_policy_encode_v1(enabled_pol))
+
+        val repo_root = "."
+        val pid1 = _live_spawn_serve(simple_bin, repo_root, rt1, pol_path, reg_path, ctrl_id, tag + "-s1")
+        expect(pid1 > 0).to_equal(true)
+        expect(_live_wait_file(rt1 + "/server.sdn", 20000)).to_equal(true)
+        sosix_sleep_ms(300)
+        val (addr1, tok1) = _live_read_server_info(rt1)
+        expect(addr1.starts_with("127.0.0.1:")).to_equal(true)
+
+        # 0. Wrong token must fail closed over live TCP.
+        val bad_raw = worker_auto_rpc_call_v1(addr1, "wrong-token", ctrl_id, "status", "", []).unwrap()
+        val bad_d = orchestrator_caret_parse_dict_v1(bad_raw).unwrap()
+        expect(orchestrator_caret_bool_v1(bad_d, "ok")).to_equal(false)
+        expect(orchestrator_caret_str_v1(bad_d, "code")).to_equal("auth-failed")
+
+        # 1. Verify server status over live TCP.
+        val st_raw = worker_auto_rpc_call_v1(addr1, tok1, ctrl_id, "status", "", []).unwrap()
+        val st_d = orchestrator_caret_parse_dict_v1(st_raw).unwrap()
+        expect(orchestrator_caret_bool_v1(st_d, "ok")).to_equal(true)
+
+        # 2. Issue one-use enrollment grant via live TCP.
+        val now_unix_ms = sosix_time_now_unix_micros() / 1000
+        val fp = "SHA256:LiveTestWorkerHostKeyFingerprint01234567"
+        val grant = WorkerEnrollmentGrantV1(
+            grant_id: "grant-live-1", worker_id: "worker-b",
+            expected_host_key_fp: fp, controller_id: ctrl_id,
+            controller_generation: 1,
+            issued_at_unix_ms: now_unix_ms - 1000,
+            expires_at_unix_ms: now_unix_ms + 600000,
+            allowed_os: "linux", allowed_arch: "x86_64",
+            allowed_runtime_class: "podman-rootless",
+            authorized_principals: ["alice"]
+        )
+        val grant_sdn = worker_enrollment_grant_encode_v1(grant).unwrap()
+        val gi_raw = worker_auto_rpc_call_v1(addr1, tok1, ctrl_id, "auto-grant-issue", "", [grant_sdn]).unwrap()
+        expect(orchestrator_caret_bool_v1(orchestrator_caret_parse_dict_v1(gi_raw).unwrap(), "ok")).to_equal(true)
+
+        # 3. Denied worker policy refuses connect BEFORE touching server.
+        val caps = WorkerCapabilitiesV1(
+            os_name: "linux", arch: "x86_64", runtime_class: "podman-rootless",
+            cpu_capacity_millis: 8000, mem_capacity_mib: 32768,
+            gpu_summary: "none", max_concurrent_launches: 2,
+            package_version: "1.0.0-rc.1", package_digest: sha256_text("live-pkg")
+        )
+        var agent = worker_agent_state_new_v1("worker-b", "boot-live-1", ctrl_id, 1).unwrap()
+        expect(worker_agent_rpc_register_v1(agent, default_server_machine_policy_v1(),
+            addr1, tok1, "nonce-live-000001", fp, "grant-live-1", caps, 1000).unwrap_err()).to_equal("server-policy-denied:worker-auto-join")
+
+        # 4. Enabled policy enrolls live over TCP and receives ack.
+        val (agent2, ack1) = worker_agent_rpc_register_v1(agent, enabled_pol,
+            addr1, tok1, "nonce-live-000001", fp, "grant-live-1", caps, 1000).unwrap()
+        expect(ack1.ok).to_equal(true)
+        expect(ack1.status).to_equal("enrolled")
+        expect(ack1.stale_after_ms).to_equal(45000)
+        expect(agent2.connected).to_equal(true)
+
+        # 5. Live heartbeat renews lease and reports usage.
+        val (agent3, hb1) = worker_agent_rpc_heartbeat_v1(agent2, addr1, tok1, 1, 2000, 4096, 2, 16000).unwrap()
+        expect(hb1.seq).to_equal(1)
+        expect(agent3.heartbeat_seq).to_equal(1)
+
+        # 6. Live redacted principal-scoped roster: alice sees Local + worker-b; bob sees Local only.
+        val alice_raw = worker_auto_rpc_call_v1(addr1, tok1, ctrl_id, "auto-roster", "alice", []).unwrap()
+        val alice_d = orchestrator_caret_parse_dict_v1(alice_raw).unwrap()
+        val alice_roster_sdn = orchestrator_caret_str_v1(alice_d, "rosterSdn")
+        expect(alice_roster_sdn.contains("listenAddr")).to_equal(false)
+        expect(alice_roster_sdn.contains("token")).to_equal(false)
+        val alice_roster = worker_roster_reply_decode_v1(alice_roster_sdn).unwrap()
+        expect(alice_roster.entries.len()).to_equal(2)
+        expect(alice_roster.entries[0].state).to_equal("Local")
+        expect(alice_roster.entries[1].worker_id).to_equal("worker-b")
+        expect(alice_roster.entries[1].state).to_equal("Ready")
+        expect(alice_roster.entries[1].lease_verified).to_equal(true)
+
+        val bob_raw = worker_auto_rpc_call_v1(addr1, tok1, ctrl_id, "auto-roster", "bob", []).unwrap()
+        val bob_roster = worker_roster_reply_decode_v1(
+            orchestrator_caret_str_v1(orchestrator_caret_parse_dict_v1(bob_raw).unwrap(), "rosterSdn")).unwrap()
+        expect(bob_roster.entries.len()).to_equal(1)
+        expect(bob_roster.entries[0].state).to_equal("Local")
+
+        # 7. Revoke worker-b, shut down server 1 cleanly, start fresh server 2 on SAME registry file.
+        val rev_raw = worker_auto_rpc_call_v1(addr1, tok1, ctrl_id, "auto-revoke", "worker-b", ["security-test"]).unwrap()
+        expect(orchestrator_caret_bool_v1(orchestrator_caret_parse_dict_v1(rev_raw).unwrap(), "ok")).to_equal(true)
+        val _sd1 = worker_auto_rpc_call_v1(addr1, tok1, ctrl_id, "shutdown", "", [])
+        val _w1 = process_wait(pid1, 10000)
+
+        val pid2 = _live_spawn_serve(simple_bin, repo_root, rt2, pol_path, reg_path, ctrl_id, tag + "-s2")
+        expect(pid2 > 0).to_equal(true)
+        expect(_live_wait_file(rt2 + "/server.sdn", 20000)).to_equal(true)
+        sosix_sleep_ms(300)
+        val (addr2, tok2) = _live_read_server_info(rt2)
+
+        # Revocation persisted across full restart!
+        val after_raw = worker_auto_rpc_call_v1(addr2, tok2, ctrl_id, "auto-roster", "alice", []).unwrap()
+        val after_roster = worker_roster_reply_decode_v1(
+            orchestrator_caret_str_v1(orchestrator_caret_parse_dict_v1(after_raw).unwrap(), "rosterSdn")).unwrap()
+        expect(after_roster.entries.len()).to_equal(2)
+        expect(after_roster.entries[1].state).to_equal("Revoked")
+
+        # Revoked worker cannot resurrect via live TCP auto-register.
+        expect(worker_agent_rpc_register_v1(agent, enabled_pol,
+            addr2, tok2, "nonce-live-000002", fp, "", caps, 20000).unwrap_err()).to_equal("worker-revoked")
+
+        # 8. Advance controller generation (§9) on live server 2.
+        val adv_raw = worker_auto_rpc_call_v1(addr2, tok2, ctrl_id, "auto-advance-generation", "", []).unwrap()
+        expect(orchestrator_caret_int_v1(orchestrator_caret_parse_dict_v1(adv_raw).unwrap(), "controllerGeneration", 0)).to_equal(2)
+
+        val _sd2 = worker_auto_rpc_call_v1(addr2, tok2, ctrl_id, "shutdown", "", [])
+        val _w2 = process_wait(pid2, 10000)
+        val _kill1 = process_kill(pid1)
+        val _kill2 = process_kill(pid2)
+        val _rm = dir_remove_all(work)

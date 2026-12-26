@@ -1,0 +1,791 @@
+# Orchestrator wiring for protected machine server policy (P0), durable
+# automatic worker registration, fixed SSH `worker-channel-v1` gateway,
+# redacted principal-scoped roster, and outbound worker agent RPC helpers.
+#
+# Reuses ormastes/simple stdlib owners (PR #21078):
+#   - std.common.config_core.server_policy_types_v1
+#   - std.common.contracts.orchestration.server_policy_codec_v1
+#   - std.common.contracts.orchestration.worker_auto_registration_v1
+#   - std.nogc_sync_mut.orchestration.server_policy_load_v1
+#   - std.nogc_sync_mut.orchestration.worker_auto_registry_v1
+use std.common.config_core.server_policy_types_v1.*
+use std.common.contracts.orchestration.server_policy_codec_v1.*
+use std.common.contracts.orchestration.worker_auto_registration_v1.*
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.*
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.*
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.crypto.sha256.sha256_text
+use std.common.build_manager.contracts.builder_identifier_valid_v1
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_time_now_monotonic_ms}
+use app.orchestrator.validation.OrchestratorValidationReplyV1
+use std.nogc_sync_mut.io.tcp.TcpStream
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+
+pub struct WorkerChannelGatewayConfigV1:
+    controller_id: text
+    registry_path: text
+    machine_policy_path: text
+    user_policy_path: text = ""
+    authorized_roster_principals: [text] = []
+
+fn _wac_now_unix_ms_v1() -> i64:
+    val ms = sosix_time_now_unix_micros() / 1000
+    if ms > 0: ms else: 1
+
+fn _wac_now_mono_ms_v1() -> i64:
+    val ms = sosix_time_now_monotonic_ms()
+    if ms > 0: ms else: 1
+
+# reason: exit_code maps directly to OrchestratorValidationReplyV1.exit_code (i64).
+@allow(primitive_api)
+fn _wac_error_v1(kind: text, code: text, exit_code: i64) -> OrchestratorValidationReplyV1:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String(kind),
+        "ok": SdnValue.Bool(false),
+        "code": SdnValue.String(code)
+    }
+    OrchestratorValidationReplyV1(exit_code: exit_code,
+        output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+fn _wac_load_or_init_registry_v1(path: text, controller_id: text,
+        generation: i64) -> Result<WorkerAutoRegistryV1, text>:
+    if path == "" or not host_path_is_absolute(path):
+        return Err("worker-registry-path-invalid")
+    if file_exists(path):
+        return worker_auto_registry_load_v1(path)
+    val reg = worker_auto_registry_new_v1(controller_id, generation)?
+    worker_auto_registry_save_v1(path, reg)?
+    Ok(reg)
+
+fn _wac_parse_principals_csv_v1(csv: text) -> [text]:
+    var out: [text] = []
+    for part in csv.split(","):
+        val p = part.trim()
+        if p != "" and not out.contains(p):
+            out.push(p)
+    out
+
+fn _wac_reply_sdn_v1(fields: Dict<text, SdnValue>) -> text:
+    var out = fields
+    out["version"] = SdnValue.Int(1)
+    out["kind"] = SdnValue.String("orchestrator-caret-reply")
+    sdn_encode_canonical(SdnValue.Dict(out)) + "\n"
+
+# --- 1. Direct CLI commands ---
+
+pub fn orchestrator_worker_auto_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+    if args.len() == 0:
+        return _wac_error_v1("worker-auto-error", "worker-auto-command-required", 2)
+    val cmd = args[0]
+
+    if cmd == "policy-check":
+        if args.len() < 2 or args.len() > 4:
+            return _wac_error_v1("server-policy-check", "usage: policy-check <machine-policy.sdn> [user-policy.sdn|-] [feature]", 2)
+        val machine_path = args[1]
+        val user_path = if args.len() >= 3 and args[2] != "-": args[2] else: ""
+        val policy = match server_policy_load_effective_v1(machine_path, user_path):
+            case Ok(p): p
+            case Err(e): return _wac_error_v1("server-policy-check", e, 1)
+        var allowed = true
+        var code = ""
+        var exit_code = 0
+        val feature = if args.len() >= 4: args[3] else: ""
+        if feature != "":
+            match server_policy_check_feature_v1(policy, feature):
+                case Ok(_):
+                    allowed = true
+                    code = ""
+                case Err(e):
+                    allowed = false
+                    code = e
+                    exit_code = 1
+        val fields: Dict<text, SdnValue> = {
+            "version": SdnValue.Int(1),
+            "kind": SdnValue.String("server-policy-check"),
+            "ok": SdnValue.Bool(allowed),
+            "feature": SdnValue.String(feature),
+            "code": SdnValue.String(code),
+            "allowOutboundScv": SdnValue.Bool(policy.allow_outbound_scv),
+            "allowOutboundOrchestrator": SdnValue.Bool(policy.allow_outbound_orchestrator),
+            "allowOutboundLanInference": SdnValue.Bool(policy.allow_outbound_lan_inference),
+            "allowOutboundUsageSync": SdnValue.Bool(policy.allow_outbound_usage_sync),
+            "allowInboundScv": SdnValue.Bool(policy.allow_inbound_scv),
+            "allowInboundController": SdnValue.Bool(policy.allow_inbound_controller),
+            "allowInboundInference": SdnValue.Bool(policy.allow_inbound_inference),
+            "allowWorkerAutoJoin": SdnValue.Bool(policy.allow_worker_auto_join),
+            "allowGithubPublish": SdnValue.Bool(policy.allow_github_publish)
+        }
+        return OrchestratorValidationReplyV1(exit_code: exit_code,
+            output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+    if cmd == "worker-registry-init":
+        if args.len() < 3 or args.len() > 4:
+            return _wac_error_v1("worker-registry-init", "usage: worker-registry-init <registry.sdn> <controller-id> [generation]", 2)
+        val gen_num = if args.len() == 4: (args[3].to_int() ?? 0) else: 1
+        val reg = match worker_auto_registry_new_v1(args[2], gen_num):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-registry-init", e, 1)
+        match worker_auto_registry_save_v1(args[1], reg):
+            case Ok(_):
+                return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict({
+                    "version": SdnValue.Int(1),
+                    "kind": SdnValue.String("worker-registry-init"),
+                    "ok": SdnValue.Bool(true),
+                    "controllerId": SdnValue.String(reg.controller_id),
+                    "controllerGeneration": SdnValue.Int(reg.controller_generation),
+                    "registryPath": SdnValue.String(args[1])
+                })) + "\n")
+            case Err(e): return _wac_error_v1("worker-registry-init", e, 1)
+
+    if cmd == "worker-grant-issue":
+        if args.len() != 10:
+            return _wac_error_v1("worker-grant-issue", "usage: worker-grant-issue <registry.sdn> <grant-id> <worker-id> <host-key-fp> <ttl-ms> <os> <arch> <runtime-class> <principal-csv>", 2)
+        val reg = match worker_auto_registry_load_v1(args[1]):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-grant-issue", e, 1)
+        val ttl_ms = args[5].to_int() ?? 0
+        if ttl_ms <= 0:
+            return _wac_error_v1("worker-grant-issue", "worker-grant-ttl-invalid", 2)
+        val now_ms = _wac_now_unix_ms_v1()
+        val raw_grant = WorkerEnrollmentGrantV1(
+            grant_id: args[2],
+            worker_id: args[3],
+            expected_host_key_fp: args[4],
+            controller_id: reg.controller_id,
+            controller_generation: reg.controller_generation,
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + ttl_ms,
+            allowed_os: args[6],
+            allowed_arch: args[7],
+            allowed_runtime_class: args[8],
+            authorized_principals: _wac_parse_principals_csv_v1(args[9])
+        )
+        val next_reg = match worker_auto_registry_issue_grant_v1(reg, raw_grant):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-grant-issue", e, 1)
+        match worker_auto_registry_save_v1(args[1], next_reg):
+            case Ok(_): pass
+            case Err(e): return _wac_error_v1("worker-grant-issue", e, 1)
+        val grant_sdn = match worker_enrollment_grant_encode_v1(next_reg.grants[args[2]].grant):
+            case Ok(s): s
+            case Err(e): return _wac_error_v1("worker-grant-issue", e, 1)
+        return OrchestratorValidationReplyV1(exit_code: 0, output: grant_sdn)
+
+    if cmd == "worker-roster":
+        if args.len() != 3 and args.len() != 9:
+            return _wac_error_v1("worker-roster", "usage: worker-roster <registry.sdn> <principal> [--include-local <os> <arch> <cpu-millis> <mem-mib> <runtime>]", 2)
+        val reg = match worker_auto_registry_load_v1(args[1]):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-roster", e, 1)
+        val include_local = args.len() == 9 and args[3] == "--include-local"
+        val l_os = if include_local: args[4] else: ""
+        val l_arch = if include_local: args[5] else: ""
+        val l_cpu = if include_local: (args[6].to_int() ?? 0) else: 0
+        val l_mem = if include_local: (args[7].to_int() ?? 0) else: 0
+        val l_rt = if include_local: args[8] else: ""
+        val reply = worker_auto_registry_list_roster_v1(reg, args[2], include_local,
+            l_os, l_arch, l_cpu, l_mem, l_rt, _wac_now_mono_ms_v1())
+        return OrchestratorValidationReplyV1(exit_code: 0, output: worker_roster_reply_encode_v1(reply))
+
+    if cmd == "worker-drain":
+        if args.len() < 3 or args.len() > 4:
+            return _wac_error_v1("worker-drain", "usage: worker-drain <registry.sdn> <worker-id> [--resume]", 2)
+        val reg = match worker_auto_registry_load_v1(args[1]):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-drain", e, 1)
+        val draining = not (args.len() == 4 and args[3] == "--resume")
+        val next_reg = match worker_auto_registry_drain_v1(reg, args[2], draining):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-drain", e, 1)
+        match worker_auto_registry_save_v1(args[1], next_reg):
+            case Ok(_): pass
+            case Err(e): return _wac_error_v1("worker-drain", e, 1)
+        return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict({
+            "version": SdnValue.Int(1),
+            "kind": SdnValue.String("worker-drain"),
+            "ok": SdnValue.Bool(true),
+            "workerId": SdnValue.String(args[2]),
+            "draining": SdnValue.Bool(draining)
+        })) + "\n")
+
+    if cmd == "worker-revoke":
+        if args.len() < 3 or args.len() > 4:
+            return _wac_error_v1("worker-revoke", "usage: worker-revoke <registry.sdn> <worker-id> [reason]", 2)
+        val reg = match worker_auto_registry_load_v1(args[1]):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-revoke", e, 1)
+        val reason = if args.len() == 4: args[3] else: "revoked-by-operator"
+        val next_reg = match worker_auto_registry_revoke_v1(reg, args[2], reason):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-revoke", e, 1)
+        match worker_auto_registry_save_v1(args[1], next_reg):
+            case Ok(_): pass
+            case Err(e): return _wac_error_v1("worker-revoke", e, 1)
+        return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict({
+            "version": SdnValue.Int(1),
+            "kind": SdnValue.String("worker-revoke"),
+            "ok": SdnValue.Bool(true),
+            "workerId": SdnValue.String(args[2]),
+            "revoked": SdnValue.Bool(true),
+            "reason": SdnValue.String(reason)
+        })) + "\n")
+
+    if cmd == "worker-advance-generation":
+        if args.len() != 2:
+            return _wac_error_v1("worker-advance-generation", "usage: worker-advance-generation <registry.sdn>", 2)
+        val reg = match worker_auto_registry_load_v1(args[1]):
+            case Ok(r): r
+            case Err(e): return _wac_error_v1("worker-advance-generation", e, 1)
+        val next_reg = worker_auto_registry_advance_generation_v1(reg)
+        match worker_auto_registry_save_v1(args[1], next_reg):
+            case Ok(_): pass
+            case Err(e): return _wac_error_v1("worker-advance-generation", e, 1)
+        return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict({
+            "version": SdnValue.Int(1),
+            "kind": SdnValue.String("worker-advance-generation"),
+            "ok": SdnValue.Bool(true),
+            "controllerGeneration": SdnValue.Int(next_reg.controller_generation)
+        })) + "\n")
+
+    if cmd == "worker-ssh-argv":
+        if args.len() != 8:
+            return _wac_error_v1("worker-ssh-argv", "usage: worker-ssh-argv <host> <port> <user> <identity-path> <known-hosts-path> <host-key-alias> <remote-executable>", 2)
+        val port = args[2].to_int() ?? 0
+        val argv = match worker_outbound_ssh_argv_v1(args[1], port, args[3], args[4], args[5], args[6], args[7]):
+            case Ok(a): a
+            case Err(e): return _wac_error_v1("worker-ssh-argv", e, 1)
+        var argv_sdn: [SdnValue] = []
+        for a in argv:
+            argv_sdn.push(SdnValue.String(a))
+        return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict({
+            "version": SdnValue.Int(1),
+            "kind": SdnValue.String("worker-ssh-argv"),
+            "ok": SdnValue.Bool(true),
+            "argv": SdnValue.Array(argv_sdn)
+        })) + "\n")
+
+    _wac_error_v1("worker-auto-error", "worker-auto-command-unsupported:" + cmd, 2)
+
+# --- 2. Fixed SSH `worker-channel-v1` gateway ---
+
+pub fn worker_channel_gateway_config_decode_v1(source: text) -> Result<WorkerChannelGatewayConfigV1, text>:
+    if source.byte_len() == 0 or source.byte_len() > 16384:
+        return Err("worker-gateway-config-size")
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 3,
+        max_nodes: 64, max_rows: 0, max_cells: 0, max_columns: 16)
+    val parsed = match sdn_parse_strict_v1(source, limits):
+        case Err(issue): return Err("worker-gateway-config-sdn:" + issue.code)
+        case Ok(doc): doc
+    val fields = match parsed.value:
+        case SdnValue.Dict(d): d
+        case _: return Err("worker-gateway-config-object-required")
+    val required = ["version", "kind", "controllerId", "registryPath", "machinePolicyPath"]
+    val allowed = required + ["userPolicyPath", "authorizedRosterPrincipals"]
+    for k in fields.keys():
+        if not allowed.contains(k):
+            return Err("worker-gateway-config-unknown-field:" + k)
+    for k in required:
+        if not fields.contains_key(k):
+            return Err("worker-gateway-config-missing-field:" + k)
+    match fields["version"]:
+        case SdnValue.Int(v):
+            if v != 1: return Err("worker-gateway-config-version-invalid")
+        case _: return Err("worker-gateway-config-version-invalid")
+    val kind = match fields["kind"]:
+        case SdnValue.String(s): s
+        case _: return Err("worker-gateway-config-kind-invalid")
+    if kind != "worker-channel-gateway-config":
+        return Err("worker-gateway-config-kind-invalid")
+    val ctrl_id = match fields["controllerId"]:
+        case SdnValue.String(s): s
+        case _: return Err("worker-gateway-config-controller-invalid")
+    if not builder_identifier_valid_v1(ctrl_id):
+        return Err("worker-gateway-config-controller-invalid")
+    val reg_path = match fields["registryPath"]:
+        case SdnValue.String(s): s
+        case _: return Err("worker-gateway-config-registry-invalid")
+    if not host_path_is_absolute(reg_path):
+        return Err("worker-gateway-config-registry-invalid")
+    val pol_path = match fields["machinePolicyPath"]:
+        case SdnValue.String(s): s
+        case _: return Err("worker-gateway-config-policy-invalid")
+    if not host_path_is_absolute(pol_path):
+        return Err("worker-gateway-config-policy-invalid")
+    var user_pol_path = ""
+    if fields.contains_key("userPolicyPath"):
+        user_pol_path = match fields["userPolicyPath"]:
+            case SdnValue.String(s): s
+            case _: return Err("worker-gateway-config-user-policy-invalid")
+        if user_pol_path != "" and not host_path_is_absolute(user_pol_path):
+            return Err("worker-gateway-config-user-policy-invalid")
+    var principals: [text] = []
+    if fields.contains_key("authorizedRosterPrincipals"):
+        match fields["authorizedRosterPrincipals"]:
+            case SdnValue.Array(items):
+                for item in items:
+                    match item:
+                        case SdnValue.String(s): principals.push(s)
+                        case _: return Err("worker-gateway-config-principal-invalid")
+            case _: return Err("worker-gateway-config-principal-invalid")
+    Ok(WorkerChannelGatewayConfigV1(
+        controller_id: ctrl_id,
+        registry_path: reg_path,
+        machine_policy_path: pol_path,
+        user_policy_path: user_pol_path,
+        authorized_roster_principals: principals
+    ))
+
+# Pure/testable gateway dispatcher for `worker-channel-v1`.
+# reason: Takes explicit Unix/monotonic clocks for deterministic verification.
+@allow(primitive_api)
+pub fn worker_channel_gateway_dispatch_v1(cfg: WorkerChannelGatewayConfigV1,
+        policy: ServerMachinePolicyV1, reg_in: WorkerAutoRegistryV1,
+        action: text, payload: text, now_unix_ms: i64,
+        now_mono_ms: i64) -> (WorkerAutoRegistryV1, bool, i64, text):
+    match server_policy_check_feature_v1(policy, "inbound-controller"):
+        case Err(e):
+            val rej = WorkerChannelAckV1(
+                ok: false, status: "denied", code: e,
+                worker_id: "", controller_id: reg_in.controller_id,
+                controller_generation: reg_in.controller_generation,
+                session_nonce: "", heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+            return (reg_in, false, 1, worker_channel_ack_encode_v1(rej))
+        case Ok(_): pass
+
+    if action == "worker-hello":
+        val hello = match worker_channel_hello_decode_v1(payload):
+            case Ok(h): h
+            case Err(e):
+                val bad = WorkerChannelAckV1(
+                    ok: false, status: "error", code: e,
+                    worker_id: "", controller_id: reg_in.controller_id,
+                    controller_generation: reg_in.controller_generation,
+                    session_nonce: "", heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (reg_in, false, 1, worker_channel_ack_encode_v1(bad))
+        match worker_auto_registry_register_channel_v1(reg_in, policy, hello, now_unix_ms, now_mono_ms):
+            case Ok((next_reg, ack)):
+                return (next_reg, true, 0, worker_channel_ack_encode_v1(ack))
+            case Err(e):
+                val bad = WorkerChannelAckV1(
+                    ok: false, status: "rejected", code: e,
+                    worker_id: hello.worker_id, controller_id: reg_in.controller_id,
+                    controller_generation: reg_in.controller_generation,
+                    session_nonce: hello.session_nonce,
+                    heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (reg_in, false, 1, worker_channel_ack_encode_v1(bad))
+
+    if action == "worker-heartbeat":
+        val hb = match worker_heartbeat_decode_v1(payload):
+            case Ok(h): h
+            case Err(e):
+                val bad = WorkerChannelAckV1(
+                    ok: false, status: "error", code: e,
+                    worker_id: "", controller_id: reg_in.controller_id,
+                    controller_generation: reg_in.controller_generation,
+                    session_nonce: "", heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (reg_in, false, 1, worker_channel_ack_encode_v1(bad))
+        match worker_auto_registry_record_heartbeat_v1(reg_in, hb, now_unix_ms, now_mono_ms):
+            case Ok(next_reg):
+                val ok_ack = WorkerChannelAckV1(
+                    ok: true, status: "heartbeat-ok", code: "",
+                    worker_id: hb.worker_id, controller_id: next_reg.controller_id,
+                    controller_generation: next_reg.controller_generation,
+                    session_nonce: hb.session_nonce,
+                    heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (next_reg, true, 0, worker_channel_ack_encode_v1(ok_ack))
+            case Err(e):
+                val bad = WorkerChannelAckV1(
+                    ok: false, status: "rejected", code: e,
+                    worker_id: hb.worker_id, controller_id: reg_in.controller_id,
+                    controller_generation: reg_in.controller_generation,
+                    session_nonce: hb.session_nonce,
+                    heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (reg_in, false, 1, worker_channel_ack_encode_v1(bad))
+
+    if action == "worker-disconnect":
+        val d = match orchestrator_caret_parse_dict_v1(payload):
+            case Ok(m): m
+            case Err(e): return (reg_in, false, 1, _wac_error_v1("worker-disconnect", e, 1).output)
+        val wid = orchestrator_caret_str_v1(d, "workerId")
+        val nonce = orchestrator_caret_str_v1(d, "sessionNonce")
+        val next_reg = worker_auto_registry_on_link_loss_v1(reg_in, wid, nonce)
+        val ack = WorkerChannelAckV1(
+            ok: true, status: "disconnected", code: "",
+            worker_id: wid, controller_id: next_reg.controller_id,
+            controller_generation: next_reg.controller_generation,
+            session_nonce: nonce,
+            heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+            stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+            placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+        return (next_reg, true, 0, worker_channel_ack_encode_v1(ack))
+
+    if action == "worker-roster":
+        val d = match orchestrator_caret_parse_dict_v1(payload):
+            case Ok(m): m
+            case Err(e): return (reg_in, false, 1, _wac_error_v1("worker-roster", e, 1).output)
+        val principal = orchestrator_caret_str_v1(d, "principal")
+        if principal == "" or not cfg.authorized_roster_principals.contains(principal):
+            return (reg_in, false, 1, _wac_error_v1("worker-roster", "worker-roster-principal-denied", 1).output)
+        val include_local = orchestrator_caret_bool_v1(d, "includeLocal")
+        val roster = worker_auto_registry_list_roster_v1(reg_in, principal, include_local,
+            orchestrator_caret_str_v1(d, "localOs"), orchestrator_caret_str_v1(d, "localArch"),
+            orchestrator_caret_int_v1(d, "localCpuMillis", 0),
+            orchestrator_caret_int_v1(d, "localMemMib", 0),
+            orchestrator_caret_str_v1(d, "localRuntime"), now_mono_ms)
+        return (reg_in, false, 0, worker_roster_reply_encode_v1(roster))
+
+    (reg_in, false, 1, _wac_error_v1("worker-channel-error", "worker-channel-action-unsupported:" + action, 1).output)
+
+# --- 3. `caret-serve` live TCP action handler ---
+
+fn _wac_persist_if_configured_v1(registry_path: text, reg: WorkerAutoRegistryV1) -> Result<bool, text>:
+    if registry_path == "":
+        return Ok(true)
+    worker_auto_registry_save_v1(registry_path, reg)
+
+# Handles auto-* live TCP requests inside `caret-serve`.
+# reason: Takes explicit Unix/monotonic clocks and local host capacity integers.
+@allow(primitive_api)
+pub fn worker_auto_service_handle_v1(policy: ServerMachinePolicyV1,
+        registry_path: text, reg_in: WorkerAutoRegistryV1,
+        action: text, target: text, args: [text],
+        local_os: text, local_arch: text, local_runtime: text,
+        now_unix_ms: i64, now_mono_ms: i64) -> (WorkerAutoRegistryV1, text):
+    if action == "auto-grant-issue":
+        if args.len() != 1:
+            return (reg_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-grant-issue-args-invalid")}))
+        val raw_grant = match worker_enrollment_grant_decode_v1(args[0]):
+            case Ok(g): g
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        val next_reg = match worker_auto_registry_issue_grant_v1(reg_in, raw_grant):
+            case Ok(r): r
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        match _wac_persist_if_configured_v1(registry_path, next_reg):
+            case Ok(_): pass
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        val grant_sdn = worker_enrollment_grant_encode_v1(next_reg.grants[raw_grant.grant_id].grant).unwrap()
+        return (next_reg, _wac_reply_sdn_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("grant-issued"),
+            "grantId": SdnValue.String(raw_grant.grant_id),
+            "controllerGeneration": SdnValue.Int(next_reg.controller_generation),
+            "grantSdn": SdnValue.String(grant_sdn)}))
+
+    if action == "auto-register":
+        if args.len() != 1:
+            return (reg_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-register-args-invalid")}))
+        val hello = match worker_channel_hello_decode_v1(args[0]):
+            case Ok(h): h
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        match worker_auto_registry_register_channel_v1(reg_in, policy, hello, now_unix_ms, now_mono_ms):
+            case Err(e):
+                val rej_ack = WorkerChannelAckV1(
+                    ok: false, status: "rejected", code: e,
+                    worker_id: hello.worker_id, controller_id: reg_in.controller_id,
+                    controller_generation: reg_in.controller_generation,
+                    session_nonce: hello.session_nonce,
+                    heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("rejected"),
+                    "code": SdnValue.String(e),
+                    "controllerGeneration": SdnValue.Int(reg_in.controller_generation),
+                    "ackSdn": SdnValue.String(worker_channel_ack_encode_v1(rej_ack))}))
+            case Ok((next_reg, ack)):
+                match _wac_persist_if_configured_v1(registry_path, next_reg):
+                    case Ok(_): pass
+                    case Err(e):
+                        return (reg_in, _wac_reply_sdn_v1({
+                            "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                            "code": SdnValue.String(e)}))
+                return (next_reg, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String(ack.status),
+                    "workerId": SdnValue.String(ack.worker_id),
+                    "controllerGeneration": SdnValue.Int(ack.controller_generation),
+                    "ackSdn": SdnValue.String(worker_channel_ack_encode_v1(ack))}))
+
+    if action == "auto-heartbeat":
+        if args.len() != 1:
+            return (reg_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-heartbeat-args-invalid")}))
+        val hb = match worker_heartbeat_decode_v1(args[0]):
+            case Ok(h): h
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        match worker_auto_registry_record_heartbeat_v1(reg_in, hb, now_unix_ms, now_mono_ms):
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("rejected"),
+                    "code": SdnValue.String(e),
+                    "controllerGeneration": SdnValue.Int(reg_in.controller_generation)}))
+            case Ok(next_reg):
+                match _wac_persist_if_configured_v1(registry_path, next_reg):
+                    case Ok(_): pass
+                    case Err(e):
+                        return (reg_in, _wac_reply_sdn_v1({
+                            "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                            "code": SdnValue.String(e)}))
+                val ok_ack = WorkerChannelAckV1(
+                    ok: true, status: "heartbeat-ok", code: "",
+                    worker_id: hb.worker_id, controller_id: next_reg.controller_id,
+                    controller_generation: next_reg.controller_generation,
+                    session_nonce: hb.session_nonce,
+                    heartbeat_interval_ms: WORKER_HEARTBEAT_INTERVAL_MS_V1,
+                    stale_after_ms: WORKER_STALE_AFTER_MS_V1,
+                    placement_lease_ms: WORKER_PLACEMENT_LEASE_MS_V1)
+                return (next_reg, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("heartbeat-ok"),
+                    "workerId": SdnValue.String(hb.worker_id),
+                    "controllerGeneration": SdnValue.Int(next_reg.controller_generation),
+                    "ackSdn": SdnValue.String(worker_channel_ack_encode_v1(ok_ack))}))
+
+    if action == "auto-link-loss":
+        val wid = if target != "": target elif args.len() >= 1: args[0] else: ""
+        val nonce = if target != "" and args.len() >= 1: args[0] elif args.len() >= 2: args[1] else: ""
+        val next_reg = worker_auto_registry_on_link_loss_v1(reg_in, wid, nonce)
+        val _p = _wac_persist_if_configured_v1(registry_path, next_reg)
+        return (next_reg, _wac_reply_sdn_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("link-loss-recorded"),
+            "workerId": SdnValue.String(wid)}))
+
+    if action == "auto-roster":
+        val principal = if target != "": target else: "default"
+        val include_local = not args.contains("--no-local")
+        val roster = worker_auto_registry_list_roster_v1(reg_in, principal, include_local,
+            local_os, local_arch, 4000, 8192, local_runtime, now_mono_ms)
+        return (reg_in, _wac_reply_sdn_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("auto-roster"),
+            "principal": SdnValue.String(principal),
+            "controllerGeneration": SdnValue.Int(roster.controller_generation),
+            "count": SdnValue.Int(roster.entries.len()),
+            "rosterSdn": SdnValue.String(worker_roster_reply_encode_v1(roster))}))
+
+    if action == "auto-drain":
+        val wid = target
+        val draining = not args.contains("--resume")
+        match worker_auto_registry_drain_v1(reg_in, wid, draining):
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_reg):
+                val _p = _wac_persist_if_configured_v1(registry_path, next_reg)
+                return (next_reg, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true),
+                    "status": SdnValue.String(if draining: "worker-draining" else: "worker-resumed"),
+                    "workerId": SdnValue.String(wid)}))
+
+    if action == "auto-revoke":
+        val wid = target
+        val reason = if args.len() >= 1: args[0] else: "revoked-by-controller"
+        match worker_auto_registry_revoke_v1(reg_in, wid, reason):
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_reg):
+                val _p = _wac_persist_if_configured_v1(registry_path, next_reg)
+                return (next_reg, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("worker-revoked"),
+                    "workerId": SdnValue.String(wid)}))
+
+    if action == "auto-advance-generation":
+        val next_reg = worker_auto_registry_advance_generation_v1(reg_in)
+        match _wac_persist_if_configured_v1(registry_path, next_reg):
+            case Ok(_): pass
+            case Err(e):
+                return (reg_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+        return (next_reg, _wac_reply_sdn_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("generation-advanced"),
+            "controllerGeneration": SdnValue.Int(next_reg.controller_generation)}))
+
+    (reg_in, _wac_reply_sdn_v1({
+        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+        "code": SdnValue.String("action-unsupported:" + action)}))
+
+# --- 4. Outbound worker agent live RPC client helpers ---
+
+# Bounded framed TCP RPC helper (avoids caret_worker_dispatch_v1's 770-module
+# transitive import through caret_session_protocol_v1 -> server_command_v1).
+pub fn worker_auto_write_frame_v1(stream: TcpStream, payload: text) -> Result<bool, text>:
+    val normalized = if payload.ends_with("\n"): payload else: payload + "\n"
+    var line_count = 0
+    var line_bytes = 0
+    for idx in 0..normalized.byte_len():
+        if normalized.byte_at(idx) == 10u8:
+            if line_bytes + 1 > 65536:
+                return Err("worker-rpc-frame-line-too-long")
+            line_count = line_count + 1
+            line_bytes = 0
+        else:
+            line_bytes = line_bytes + 1
+    if line_count <= 0 or line_count > 4096:
+        return Err("worker-rpc-frame-lines-invalid")
+    val frame = line_count.to_text() + "\n" + normalized
+    val total = frame.byte_len()
+    var offset: i64 = 0
+    while offset < total:
+        match stream.write_text_partial(frame.substring(offset, total)):
+            case Ok(written):
+                if written <= 0: return Err("worker-rpc-write-failed")
+                offset = offset + written
+            case Err(_): return Err("worker-rpc-write-failed")
+    Ok(true)
+
+pub fn worker_auto_read_frame_v1(stream: TcpStream) -> Result<text, text>:
+    val header = match stream.read_line_bounded(64):
+        case Ok(line): line.trim()
+        case Err(_): return Err("worker-rpc-read-header-failed")
+    val count = header.to_int() ?? 0
+    if count <= 0 or count > 4096 or header != count.to_text():
+        return Err("worker-rpc-frame-count-invalid")
+    var out = ""
+    var total_bytes: i64 = 0
+    var i = 0
+    while i < count:
+        match stream.read_line_bounded(65536):
+            case Ok(line):
+                total_bytes = total_bytes + line.byte_len()
+                if total_bytes > 262144: return Err("worker-rpc-frame-too-large")
+                out = out + line
+            case Err(_): return Err("worker-rpc-read-body-failed")
+        i = i + 1
+    Ok(out)
+
+pub fn worker_auto_rpc_call_v1(listen_addr: text, token: text, controller_id: text,
+        action: text, target: text, args: [text]) -> Result<text, text>:
+    if listen_addr == "" or token == "" or controller_id == "" or action == "":
+        return Err("worker-rpc-invalid-request")
+    val stream = match TcpStream.connect_timeout(listen_addr, 10000):
+        case Ok(s): s
+        case Err(_): return Err("worker-rpc-connect-failed")
+    val _rt = stream.set_read_timeout(Some(10000))
+    val _wt = stream.set_write_timeout(Some(10000))
+    var arg_vals: [SdnValue] = []
+    for a in args:
+        arg_vals.push(SdnValue.String(a))
+    val req_fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-request"),
+        "token": SdnValue.String(token),
+        "controllerId": SdnValue.String(controller_id),
+        "action": SdnValue.String(action),
+        "target": SdnValue.String(target),
+        "args": SdnValue.Array(arg_vals)
+    }
+    val payload = sdn_encode_canonical(SdnValue.Dict(req_fields)) + "\n"
+    val wrote = worker_auto_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = worker_auto_read_frame_v1(stream)
+    val _c = stream.close()
+    reply
+
+# Connects outbound worker agent to controller. Checks `worker-auto-join` machine
+# policy FIRST so denied hosts perform zero network calls.
+# reason: Takes explicit monotonic millisecond clock for deterministic backoff/heartbeat checks.
+@allow(primitive_api)
+pub fn worker_agent_rpc_register_v1(agent_in: WorkerOutboundAgentStateV1,
+        policy: ServerMachinePolicyV1, listen_addr: text, token: text,
+        session_nonce: text, host_key_fp: text, grant_id: text,
+        caps: WorkerCapabilitiesV1, now_mono_ms: i64) -> Result<(WorkerOutboundAgentStateV1, WorkerChannelAckV1), text>:
+    val pending = worker_agent_begin_connect_v1(agent_in, policy, session_nonce, now_mono_ms)?
+    val hello = WorkerChannelHelloV1(
+        protocol_version: WORKER_CHANNEL_PROTOCOL_VERSION_V1,
+        worker_id: pending.worker_id,
+        boot_id: pending.boot_id,
+        controller_id: pending.expected_controller_id,
+        controller_generation: pending.min_controller_generation,
+        session_nonce: pending.active_session_nonce,
+        host_key_fp: host_key_fp,
+        grant_id: grant_id,
+        capabilities: caps
+    )
+    val hello_sdn = worker_channel_hello_encode_v1(hello)?
+    val raw_reply = worker_auto_rpc_call_v1(listen_addr, token,
+        pending.expected_controller_id, "auto-register", pending.worker_id, [hello_sdn])?
+    val rd = orchestrator_caret_parse_dict_v1(raw_reply)?
+    val ack_sdn = orchestrator_caret_str_v1(rd, "ackSdn")
+    if ack_sdn == "":
+        val code = orchestrator_caret_str_v1(rd, "code")
+        return Err(if code != "": code else: "worker-register-ack-missing")
+    val ack = worker_channel_ack_decode_v1(ack_sdn)?
+    val connected = worker_agent_accept_ack_v1(pending, ack, now_mono_ms)?
+    Ok((connected, ack))
+
+# reason: Takes integer usage scalars and monotonic millisecond clock for live heartbeat RPC.
+@allow(primitive_api)
+pub fn worker_agent_rpc_heartbeat_v1(agent_in: WorkerOutboundAgentStateV1,
+        listen_addr: text, token: text, active_launches: i64,
+        cpu_reserved_millis: i64, mem_reserved_mib: i64,
+        max_slots: i64, now_mono_ms: i64) -> Result<(WorkerOutboundAgentStateV1, WorkerHeartbeatV1), text>:
+    val (next_agent, hb) = worker_agent_next_heartbeat_v1(agent_in,
+        active_launches, cpu_reserved_millis, mem_reserved_mib, max_slots, now_mono_ms)?
+    val hb_sdn = worker_heartbeat_encode_v1(hb)?
+    val raw_reply = worker_auto_rpc_call_v1(listen_addr, token,
+        next_agent.expected_controller_id, "auto-heartbeat", next_agent.worker_id, [hb_sdn])?
+    val rd = orchestrator_caret_parse_dict_v1(raw_reply)?
+    if not orchestrator_caret_bool_v1(rd, "ok"):
+        val code = orchestrator_caret_str_v1(rd, "code")
+        return Err(if code != "": code else: "worker-heartbeat-rejected")
+    Ok((next_agent, hb))
+
+# reason: Takes monotonic millisecond clock and deterministic jitter seed for reconnect scheduling.
+@allow(primitive_api)
+pub fn worker_agent_rpc_disconnect_v1(agent_in: WorkerOutboundAgentStateV1,
+        listen_addr: text, token: text, now_mono_ms: i64,
+        jitter_seed: i64) -> WorkerOutboundAgentStateV1:
+    if agent_in.active_session_nonce != "":
+        val _ignored = worker_auto_rpc_call_v1(listen_addr, token,
+            agent_in.expected_controller_id, "auto-link-loss",
+            agent_in.worker_id, [agent_in.active_session_nonce])
+    worker_agent_on_disconnect_v1(agent_in, now_mono_ms, jitter_seed)
+
+export WorkerChannelGatewayConfigV1
+export orchestrator_worker_auto_command_v1
+export worker_channel_gateway_config_decode_v1, worker_channel_gateway_dispatch_v1
+export worker_auto_service_handle_v1
+export worker_auto_rpc_call_v1, worker_auto_write_frame_v1, worker_auto_read_frame_v1
+export worker_agent_rpc_register_v1, worker_agent_rpc_heartbeat_v1, worker_agent_rpc_disconnect_v1
