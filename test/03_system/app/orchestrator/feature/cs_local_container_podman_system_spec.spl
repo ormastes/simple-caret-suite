@@ -1,0 +1,87 @@
+# Pure-Simple local container system spec (L03) reusing existing
+# `app.llm_caret.cs_container` and `std.nogc_sync_mut.container_session.podman_session_v1`.
+# @cover src/app/llm_caret/cs_container.spl
+# @cover src/lib/nogc_sync_mut/container_session/podman_session_v1.spl
+# @req L03
+
+use std.spec.{describe, it, expect, step, pending}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.sysinfo_ops.getpid
+use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
+use std.nogc_sync_mut.container_session.podman_session_v1.{
+    PodmanMountV1, PodmanSessionSpecV1, podman_session_run_v1,
+    podman_session_host_runner_v1, podman_session_reap_owner_v1,
+    podman_session_owned_v1}
+use app.llm_caret.cs_container.{cs_container_request, cs_container_rw_refusal}
+
+describe "CS local rootless Podman container (pure-Simple podman_session_v1 + cs_container)":
+    it "parses request, refuses unsafe RW mounts, runs offline alpine with RO repo + RW workspace, and reaps cleanly":
+        val probe = podman_session_host_runner_v1(["podman", "image", "inspect", "docker.io/library/alpine:3.20"], 10000)
+        if probe.2 != 0:
+            pending("BLOCKED: local docker.io/library/alpine:3.20 image unavailable for offline Podman L03 check")
+            return
+
+        step("Verify cs_container_request and unsafe RW mount refusals")
+        val req = cs_container_request([
+            "--container", "docker.io/library/alpine:3.20",
+            "--container-network", "none",
+            "--workspace", "/tmp/example-ws",
+            "sh"
+        ])
+        expect(req.error).to_equal("")
+        expect(req.image).to_equal("docker.io/library/alpine:3.20")
+        expect(req.network).to_equal("none")
+        expect(req.workspace).to_equal("/tmp/example-ws")
+        expect(cs_container_rw_refusal("/", "/home/yoon")).to_contain("refusing read-write mount")
+        expect(cs_container_rw_refusal("/etc", "/home/yoon")).to_contain("refusing read-write mount")
+        expect(cs_container_rw_refusal("/home/yoon", "/home/yoon")).to_contain("refusing read-write mount")
+
+        step("Run offline rootless container via podman_session_run_v1 with RO repo and RW workspace")
+        val tag = "cs-l03-" + getpid().to_text() + "-" + sosix_time_now_unix_micros().to_text()
+        val root = "/tmp/" + tag
+        val repo_dir = root + "/repo"
+        val ws_dir = root + "/ws"
+        dir_create_all(repo_dir)
+        dir_create_all(ws_dir)
+        val _wf = file_write(repo_dir + "/fixture.txt", "pure-simple-l03-ok\n")
+
+        val owner = "cs-l03-owner-" + getpid().to_text()
+        val spec = PodmanSessionSpecV1(
+            name: "cs-l03-run-" + getpid().to_text(),
+            owner: owner,
+            image: req.image,
+            command: ["sh", "-c", "cat /mnt/repo/fixture.txt && (! touch /mnt/repo/nope 2>/dev/null) && echo ws-ok > /mnt/ws/out.txt && echo l03-ro-rw-enforced"],
+            workdir: "/mnt/ws",
+            mounts: [
+                PodmanMountV1(source: repo_dir, target: "/mnt/repo", read_only: true),
+                PodmanMountV1(source: ws_dir, target: "/mnt/ws", read_only: false)
+            ],
+            network: "none",
+            tty: false,
+            keep_id: true,
+            env: [],
+            timeout_seconds: 30,
+            instance: "inst-" + getpid().to_text()
+        )
+        val run = podman_session_run_v1(spec, 30000, podman_session_host_runner_v1)
+        expect(run.error).to_equal("")
+        expect(run.exit_code).to_equal(0)
+        expect(run.reaped).to_equal(true)
+        expect(run.stdout).to_contain("pure-simple-l03-ok")
+        expect(run.stdout).to_contain("l03-ro-rw-enforced")
+        expect(file_exists(ws_dir + "/out.txt")).to_equal(true)
+        expect(file_read(ws_dir + "/out.txt")).to_contain("ws-ok")
+        expect(file_exists(repo_dir + "/nope")).to_equal(false)
+
+        step("Verify owner reap leaves zero containers and missing image fails without pull")
+        val _reap = podman_session_reap_owner_v1(owner, podman_session_host_runner_v1)
+        val remaining = podman_session_owned_v1(owner, podman_session_host_runner_v1).unwrap()
+        expect(remaining.len()).to_equal(0)
+
+        val missing = podman_session_host_runner_v1(
+            ["podman", "run", "--rm", "--pull=never", "--network=none", "localhost/does-not-exist:missing", "true"],
+            15000)
+        expect(missing.2 != 0).to_equal(true)
+
+        val _rm = dir_remove_all(root)

@@ -17,6 +17,8 @@ use app.orchestrator.server_command_v1.server_selection_v1
 pub use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1,
     orchestrator_caret_str_v1, orchestrator_caret_int_v1, orchestrator_caret_bool_v1,
     orchestrator_caret_arr_v1}
+pub use app.orchestrator.caret_session_frame_v1.{orchestrator_caret_write_frame_v1,
+    orchestrator_caret_read_frame_v1}
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.sdn_encode_canonical
 
@@ -59,54 +61,6 @@ pub fn orchestrator_caret_join_path_for_v1(base: text, leaf: text, platform: tex
 
 pub fn orchestrator_caret_join_path_v1(base: text, leaf: text) -> text:
     orchestrator_caret_join_path_for_v1(base, leaf, sosix_platform_name())
-
-pub fn orchestrator_caret_write_frame_v1(stream: TcpStream, payload: text) -> Result<bool, text>:
-    val normalized = if payload.ends_with("\n"): payload else: payload + "\n"
-    var line_count = 0
-    var line_bytes = 0
-    for idx in 0..normalized.byte_len():
-        if normalized.byte_at(idx) == 10u8:
-            if line_bytes + 1 > 65536:
-                return Err("orchestrator-caret-frame-line-too-long")
-            line_count = line_count + 1
-            line_bytes = 0
-        else:
-            line_bytes = line_bytes + 1
-    if line_count <= 0 or line_count > 4096:
-        return Err("orchestrator-caret-frame-lines-invalid")
-    val frame = line_count.to_text() + "\n" + normalized
-    val total = frame.byte_len()
-    var offset: i64 = 0
-    while offset < total:
-        match stream.write_text_partial(frame.substring(offset, total)):
-            case Ok(written):
-                if written <= 0:
-                    return Err("orchestrator-caret-write-failed")
-                offset = offset + written
-            case Err(_):
-                return Err("orchestrator-caret-write-failed")
-    Ok(true)
-
-pub fn orchestrator_caret_read_frame_v1(stream: TcpStream) -> Result<text, text>:
-    val header = match stream.read_line_bounded(64):
-        case Ok(line): line.trim()
-        case Err(_): return Err("orchestrator-caret-read-header-failed")
-    val count = header.to_int() ?? 0
-    if count <= 0 or count > 4096 or header != count.to_text():
-        return Err("orchestrator-caret-frame-count-invalid")
-    var out = ""
-    var total_bytes: i64 = 0
-    var i = 0
-    while i < count:
-        match stream.read_line_bounded(65536):
-            case Ok(line):
-                total_bytes = total_bytes + line.byte_len()
-                if total_bytes > 262144:
-                    return Err("orchestrator-caret-frame-too-large")
-                out = out + line
-            case Err(_): return Err("orchestrator-caret-read-body-failed")
-        i = i + 1
-    Ok(out)
 
 pub fn orchestrator_caret_server_info_save_v1(runtime_dir: text,
         info: OrchestratorCaretServerInfoV1) -> bool:
@@ -227,7 +181,8 @@ pub fn orchestrator_caret_client_command_v1(args: [text]) -> OrchestratorValidat
     # never for the single inventory-SDN argument.
     val positional_register = action == "register-worker" and args.len() >= idx + 3 and not args[idx].contains("caret-worker-inventory-v1")
     if ["inspect", "close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid",
-            "auto-roster", "auto-drain", "auto-revoke", "auto-link-loss"].contains(action) or positional_register:
+            "auto-roster", "auto-drain", "auto-revoke", "auto-link-loss",
+            "auto-launch-prepare", "auto-launch-receipt", "auto-launch-inspect"].contains(action) or positional_register:
         if idx < args.len():
             target = args[idx]
             idx = idx + 1
