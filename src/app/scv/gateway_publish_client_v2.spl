@@ -20,7 +20,7 @@ use std.common.sdn.encode.{sdn_encode_canonical}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.crypto.sha1.{sha1_bytes, sha1_u8_hex}
-use std.common.base_encoding.utilities.{bytes_to_hex}
+use std.common.binary_inspect.{bytes_to_hex}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.io_runtime.{time_now_unix_micros}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{

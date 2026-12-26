@@ -152,7 +152,7 @@ pub fn scv_ci_branch_valid_v1(value: text) -> bool:
                 return false
     true
 
-fn _ci_text_allow_empty_v1(value: SdnValue, path: text) -> Result<text, text>:
+pub fn scv_ci_text_allow_empty_v1(value: SdnValue, path: text) -> Result<text, text>:
     match value:
         case String(item): Ok(item)
         case _: Err("wrong_type: " + path + " requires text")
@@ -512,7 +512,7 @@ pub fn scv_ci_submission_decode_v1(bytes: [u8]) -> Result<ScvCiSubmissionV1, tex
                 val entry = scv_config_dict_v1(item, "files[]", ["path", "content"])?
                 files.push(DbGitCandidateFile(
                     path: scv_config_text_v1(entry["path"], "path")?,
-                    content: _ci_text_allow_empty_v1(entry["content"], "content")?
+                    content: scv_ci_text_allow_empty_v1(entry["content"], "content")?
                 ))
         case _: return Err("SCV_CI_ENCODING")
     val sub = ScvCiSubmissionV1(
@@ -699,14 +699,14 @@ pub fn scv_ci_run_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiRunReceiptV1, te
         pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
         tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
         candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
-        toolchain: _ci_text_allow_empty_v1(fields["toolchain"], "toolchain")?,
-        image_digest: _ci_text_allow_empty_v1(fields["image_digest"], "image_digest")?,
+        toolchain: scv_ci_text_allow_empty_v1(fields["toolchain"], "toolchain")?,
+        image_digest: scv_ci_text_allow_empty_v1(fields["image_digest"], "image_digest")?,
         policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
         result: result,
         unit_passed: scv_config_bool_v1(fields["unit_passed"], "unit_passed")?,
         integration_passed: scv_config_bool_v1(fields["integration_passed"], "integration_passed")?,
         build_passed: scv_config_bool_v1(fields["build_passed"], "build_passed")?,
-        test_evidence_sha256: _ci_text_allow_empty_v1(fields["test_evidence_sha256"], "test_evidence_sha256")?,
+        test_evidence_sha256: scv_ci_text_allow_empty_v1(fields["test_evidence_sha256"], "test_evidence_sha256")?,
         checked_at: scv_config_int_v1(fields["checked_at"], "checked_at", 0, 9007199254740991)?,
         publication: scv_config_text_v1(fields["publication"], "publication")?
     )
@@ -825,7 +825,7 @@ pub fn scv_ci_pipeline_status_decode_v1(bytes: [u8]) -> Result<ScvCiPipelineStat
 export ScvCiSubmissionV1, ScvCiLocalPendingV1, ScvCiIntakeReceiptV1
 export ScvCiRunLimitsV1, ScvCiRunReceiptV1, ScvCiApprovalReceiptV1, ScvCiPipelineStatusV1
 export SCV_CI_MAX_FILES_V1, SCV_CI_MAX_FILE_BYTES_V1, SCV_CI_MAX_TOTAL_BYTES_V1, SCV_CI_MAX_ENVELOPE_BYTES_V1
-export scv_ci_id_valid_v1, scv_ci_hex_valid_v1, scv_ci_branch_valid_v1
+export scv_ci_id_valid_v1, scv_ci_hex_valid_v1, scv_ci_branch_valid_v1, scv_ci_text_allow_empty_v1
 export scv_ci_tree_digest_v1, scv_ci_intake_id_v1, scv_ci_run_id_v1, scv_ci_approval_id_v1
 export scv_ci_submission_content_digest_v1, scv_ci_submission_envelope_bytes_v1
 export scv_ci_submission_build_v1, scv_ci_submission_validate_v1

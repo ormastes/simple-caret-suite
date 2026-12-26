@@ -1,11 +1,43 @@
-# CLI owner for SCV CI boundary inspection and isolated offline restore.
-# No network access and no inline credentials.
+# CLI owner for SCV CI boundary inspection, offline restore, attestation
+# verification (for GitHub Actions skip gate), combined loopback server, and
+# HTTP client. No inline credentials; secrets come only from env var references.
+use app.io.mod.{env_get, file_read_regular_no_follow_bounded,
+    file_read_regular_no_follow_bounded_bytes}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_config_v1.{scv_gateway_env_name_valid_v1,
+    scv_gateway_bearer_valid_v1, scv_gateway_bearer_load_v1}
+use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_load_v2}
+use app.scv.gateway_github_v1.{scv_gateway_github_read_live_v1}
+use app.scv.gateway_github_landing_v1.{scv_gateway_github_landing_live_port_v1}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
-use app.scv.gateway_ci_boundary_v1.{scv_ci_id_valid_v1, scv_ci_pipeline_status_encode_v1}
+use app.scv.gateway_ci_boundary_v1.{ScvCiRunLimitsV1, scv_ci_id_valid_v1,
+    scv_ci_pipeline_status_encode_v1}
+use app.scv.gateway_ci_attestation_v1.{
+    ScvCiSignedAttestationV1,
+    scv_ci_attestation_seed_valid_v1,
+    scv_ci_attestation_decode_v1,
+    scv_ci_trusted_keys_decode_v1,
+    scv_ci_github_skip_decision_v1,
+    scv_ci_skip_decision_encode_v1
+}
 use app.scv.gateway_ci_store_v1.{scv_ci_status_load_v1, scv_ci_store_restore_isolated_v1}
+use app.scv.gateway_ci_runner_v1.{scv_ci_process_executor_v1}
+use app.scv.gateway_ci_service_v1.{
+    ScvGatewayCiSignerConfigV1,
+    scv_gateway_ci_signer_empty_v1,
+    scv_gateway_ci_intake_request_encode_v1,
+    scv_gateway_ci_run_request_encode_v1,
+    scv_gateway_ci_approve_request_encode_v1,
+    scv_gateway_ci_status_request_encode_v1,
+    scv_gateway_ci_sign_request_encode_v1,
+    scv_gateway_ci_verify_request_encode_v1,
+    scv_gateway_ci_client_normalize_url_v1,
+    scv_gateway_ci_client_call_v1,
+    scv_gateway_ci_serve_combined_v1
+}
 
 @allow(primitive_api)  # CLI process exit status ABI
 pub struct ScvGatewayCiCommandResultV1:
@@ -27,13 +59,308 @@ fn _ci_cmd_clock_seconds_v1() -> i64:
     if micros < 0: return -1
     micros / 1000000
 
+fn _ci_cmd_default_limits_v1() -> ScvCiRunLimitsV1:
+    ScvCiRunLimitsV1(
+        timeout_ms: 60000,
+        max_output_bytes: 262144,
+        max_files: 256,
+        max_total_bytes: 8388608,
+        deny_network_egress: true,
+        allow_untrusted_pr: false
+    )
+
+fn _ci_cmd_parse_file_spec_v1(spec: text) -> Result<(text, text), text>:
+    val eq = spec.index_of("=")
+    if eq <= 0 or eq + 1 >= spec.len():
+        return Err("Invalid --file spec; expected <repo-relative-path>=<host-path>")
+    Ok((spec[0:eq], spec[eq + 1:]))
+
+fn _ci_cmd_parse_i64_v1(raw: text) -> i64:
+    val n = raw.to_int() ?? -1
+    if n < 0 or n.to_text() != raw: return -1
+    n
+
+fn _ci_cmd_field_bool_v1(fields: Dict<text, SdnValue>, key: text) -> bool:
+    if fields.contains_key(key):
+        match fields[key]:
+            case Bool(v): return v
+            case _: ()
+    false
+
+fn _ci_cmd_field_text_v1(fields: Dict<text, SdnValue>, key: text) -> text:
+    if fields.contains_key(key):
+        match fields[key]:
+            case String(v): return v
+            case _: ()
+    ""
+
 pub fn scv_gateway_ci_command_help_v1() -> text:
-    "scv gateway ci status --repository <id> --principal <id> --operation-id <id> [--local-store <dir>] [--store-root <dir>] [--queue-root <dir>] [--upstream-reachable]; scv gateway ci restore-verify --repository <id> --principal <id> --operation-id <id> --src-store <dir> --dst-store <dir> [--src-queue <dir>] [--dst-queue <dir>]"
+    "scv gateway ci status --repository <id> --principal <id> --operation-id <id> [--local-store <dir>] [--store-root <dir>] [--queue-root <dir>] [--upstream-reachable]; scv gateway ci restore-verify --repository <id> --principal <id> --operation-id <id> --src-store <dir> --dst-store <dir> [--src-queue <dir>] [--dst-queue <dir>]; scv gateway ci verify-attestation --attestation <path> --trusted-keys <path> --repository <id> --branch <ref> --base <40hex> --tree <64hex> --candidate <40hex> --policy-version <id> [--now <epoch>]; scv gateway ci serve --config <native.sdn> --ci-scratch <dir> --development-loopback --reason <audit reason> [--signer-key-id <id> --signer-seed-env <ENV>]; scv gateway ci client <intake|run|sign-attestation|verify-attestation|approve|status> --url <http://127.0.0.1:port/scv/v2/ci> --repository <id> --token-env <ENV> --operation-id <id> [--development-loopback] ..."
+
+fn _ci_cmd_verify_attestation_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
+    var values: Dict<text, text> = {}
+    var index = 1
+    val valued = [
+        "--attestation", "--trusted-keys", "--repository", "--branch",
+        "--base", "--tree", "--candidate", "--policy-version", "--now"
+    ]
+    while index < args.len():
+        val flag = args[index]
+        if valued.contains(flag) and not values.contains_key(flag) and index + 1 < args.len():
+            if args[index + 1] == "":
+                return _ci_cmd_result_v1(1, "invalid_request", "Empty argument for " + flag)
+            values[flag] = args[index + 1]
+            index = index + 2
+        else:
+            return _ci_cmd_result_v1(1, "invalid_request", "Unknown, missing, or duplicate verify-attestation argument: " + flag)
+    for req in ["--attestation", "--trusted-keys", "--repository", "--branch",
+                "--base", "--tree", "--candidate", "--policy-version"]:
+        if not values.contains_key(req):
+            return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    val now = if values.contains_key("--now"):
+        val parsed = _ci_cmd_parse_i64_v1(values["--now"])
+        if parsed < 0:
+            return _ci_cmd_result_v1(1, "invalid_request", "Invalid --now timestamp")
+        parsed
+    else:
+        val sampled = _ci_cmd_clock_seconds_v1()
+        if sampled < 0:
+            return _ci_cmd_result_v1(1, "clock_unavailable", "Host clock sample unavailable")
+        sampled
+    val keys_bytes = match file_read_regular_no_follow_bounded_bytes(values["--trusted-keys"], 16384):
+        case Ok(v): v
+        case Err(_): return _ci_cmd_result_v1(1, "trusted_keys_unreadable", "Cannot read --trusted-keys")
+    val trusted_keys = match scv_ci_trusted_keys_decode_v1(keys_bytes):
+        case Ok(v): v
+        case Err(reason): return _ci_cmd_result_v1(1, "trusted_keys_invalid", reason)
+    var att_opt: ScvCiSignedAttestationV1? = None
+    match file_read_regular_no_follow_bounded_bytes(values["--attestation"], 16384):
+        case Ok(att_bytes):
+            match scv_ci_attestation_decode_v1(att_bytes):
+                case Ok(v): att_opt = Some(v)
+                case Err(_): att_opt = None
+        case Err(_): att_opt = None
+    val decision = scv_ci_github_skip_decision_v1(
+        att_opt, values["--repository"], values["--branch"], values["--base"],
+        values["--tree"], values["--candidate"], values["--policy-version"],
+        trusted_keys, now
+    )
+    ScvGatewayCiCommandResultV1(
+        exit_code: if decision.skip_ci: 0 else: 1,
+        output: scv_ci_skip_decision_encode_v1(decision)
+    )
+
+fn _ci_cmd_serve_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
+    var values: Dict<text, text> = {}
+    var development = false
+    var index = 1
+    val valued = ["--config", "--ci-scratch", "--reason", "--signer-key-id", "--signer-seed-env"]
+    while index < args.len():
+        val flag = args[index]
+        if flag == "--development-loopback" and not development:
+            development = true
+            index = index + 1
+        elif valued.contains(flag) and not values.contains_key(flag) and index + 1 < args.len():
+            if args[index + 1] == "":
+                return _ci_cmd_result_v1(1, "invalid_request", "Empty argument for " + flag)
+            values[flag] = args[index + 1]
+            index = index + 2
+        else:
+            return _ci_cmd_result_v1(1, "invalid_request", "Unknown, missing, or duplicate ci serve argument: " + flag)
+    if not development:
+        return _ci_cmd_result_v1(1, "tls_unavailable", "Production service refused: native TLS owner unavailable; use --development-loopback with --reason")
+    for req in ["--config", "--ci-scratch", "--reason"]:
+        if not values.contains_key(req):
+            return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    val loaded = match scv_gateway_publish_config_load_v2(values["--config"]):
+        case Ok(v): v
+        case Err(_): return _ci_cmd_result_v1(1, "configuration_rejected", "CI serve requires strict native SDN gateway publish config")
+    val token = match scv_gateway_bearer_load_v1(loaded.gateway):
+        case Ok(v): v
+        case Err(_): return _ci_cmd_result_v1(1, "credential_unavailable", "Configured bearer credential is unavailable")
+    if not scv_gateway_bearer_valid_v1(token):
+        return _ci_cmd_result_v1(1, "credential_unavailable", "Configured bearer credential is invalid")
+    val has_key_id = values.contains_key("--signer-key-id")
+    val has_seed_env = values.contains_key("--signer-seed-env")
+    if has_key_id != has_seed_env:
+        return _ci_cmd_result_v1(1, "invalid_request", "Specify both --signer-key-id and --signer-seed-env together")
+    var signer = scv_gateway_ci_signer_empty_v1()
+    if has_key_id:
+        val seed_env = values["--signer-seed-env"]
+        if not scv_gateway_env_name_valid_v1(seed_env):
+            return _ci_cmd_result_v1(1, "invalid_request", "Invalid --signer-seed-env reference")
+        val seed_hex = env_get(seed_env)
+        if not scv_ci_attestation_seed_valid_v1(seed_hex):
+            return _ci_cmd_result_v1(1, "credential_unavailable", "Configured CI signer seed is unavailable or invalid")
+        signer = ScvGatewayCiSignerConfigV1(key_id: values["--signer-key-id"], seed_hex: seed_hex)
+    match scv_gateway_ci_serve_combined_v1(
+            loaded.gateway, loaded.policy, token, values["--ci-scratch"], signer,
+            scv_ci_process_executor_v1(), _ci_cmd_default_limits_v1(),
+            scv_gateway_github_read_live_v1, scv_gateway_github_landing_live_port_v1(),
+            true, false, values["--reason"]):
+        case Ok(_): _ci_cmd_result_v1(0, "stopped", "Combined CI+publish loopback service stopped")
+        case Err(reason): _ci_cmd_result_v1(1, "service_refused", reason)
+
+fn _ci_cmd_client_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
+    if args.len() < 2:
+        return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    val op = args[1]
+    if not ["intake", "run", "sign-attestation", "verify-attestation", "approve", "status"].contains(op):
+        return _ci_cmd_result_v1(1, "invalid_request", "Unknown ci client operation: " + op)
+    var values: Dict<text, text> = {}
+    var file_specs: [text] = []
+    var inline_specs: [text] = []
+    var development = false
+    var upstream_reachable = false
+    var index = 2
+    val valued = [
+        "--url", "--repository", "--token-env", "--operation-id",
+        "--branch", "--base", "--tree", "--candidate", "--policy-version",
+        "--toolchain", "--image-digest", "--unit-cmd", "--integration-cmd", "--build-cmd",
+        "--approver-id", "--grant-source", "--expires-at", "--ttl-seconds",
+        "--trusted-keys", "--attestation"
+    ]
+    while index < args.len():
+        val flag = args[index]
+        if flag == "--development-loopback" and not development:
+            development = true
+            index = index + 1
+        elif op == "status" and flag == "--upstream-reachable" and not upstream_reachable:
+            upstream_reachable = true
+            index = index + 1
+        elif flag == "--file" and index + 1 < args.len():
+            file_specs.push(args[index + 1])
+            index = index + 2
+        elif flag == "--inline-file" and index + 1 < args.len():
+            inline_specs.push(args[index + 1])
+            index = index + 2
+        elif valued.contains(flag) and not values.contains_key(flag) and index + 1 < args.len():
+            if args[index + 1] == "":
+                return _ci_cmd_result_v1(1, "invalid_request", "Empty argument for " + flag)
+            values[flag] = args[index + 1]
+            index = index + 2
+        else:
+            return _ci_cmd_result_v1(1, "invalid_request", "Unknown, missing, or duplicate ci client argument: " + flag)
+    for req in ["--url", "--repository", "--token-env", "--operation-id"]:
+        if not values.contains_key(req):
+            return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    val token_env = values["--token-env"]
+    if not scv_gateway_env_name_valid_v1(token_env):
+        return _ci_cmd_result_v1(1, "invalid_request", "Invalid --token-env reference")
+    val op_id = values["--operation-id"]
+    val repo = values["--repository"]
+    var wire_res: Result<text, text> = Err("invalid_request")
+    if op == "intake":
+        for req in ["--branch", "--base", "--candidate", "--policy-version"]:
+            if not values.contains_key(req):
+                return _ci_cmd_result_v1(1, "invalid_request", "intake requires " + req)
+        var files: [DbGitCandidateFile] = []
+        for spec in file_specs:
+            val (rel, host_path) = match _ci_cmd_parse_file_spec_v1(spec):
+                case Ok(p): p
+                case Err(m): return _ci_cmd_result_v1(1, "invalid_request", m)
+            val content = match file_read_regular_no_follow_bounded(host_path, 262144):
+                case Ok(t): t
+                case Err(_): return _ci_cmd_result_v1(1, "input_rejected", "Cannot read candidate file: " + host_path)
+            files.push(DbGitCandidateFile(path: rel, content: content))
+        for spec in inline_specs:
+            val (rel, content) = match _ci_cmd_parse_file_spec_v1(spec):
+                case Ok(p): p
+                case Err(m): return _ci_cmd_result_v1(1, "invalid_request", m)
+            files.push(DbGitCandidateFile(path: rel, content: content))
+        if files.len() == 0:
+            return _ci_cmd_result_v1(1, "invalid_request", "intake requires at least one --file or --inline-file")
+        wire_res = scv_gateway_ci_intake_request_encode_v1(op_id, repo,
+            values["--branch"], values["--base"], values["--candidate"],
+            values["--policy-version"], files)
+    elif op == "run":
+        for req in ["--toolchain", "--image-digest", "--unit-cmd", "--integration-cmd", "--build-cmd"]:
+            if not values.contains_key(req):
+                return _ci_cmd_result_v1(1, "invalid_request", "run requires " + req)
+        wire_res = scv_gateway_ci_run_request_encode_v1(op_id, repo,
+            values["--toolchain"], values["--image-digest"],
+            ["sh", "-c", values["--unit-cmd"]],
+            ["sh", "-c", values["--integration-cmd"]],
+            ["sh", "-c", values["--build-cmd"]])
+    elif op == "sign-attestation":
+        var expires_at: i64 = 0
+        if values.contains_key("--expires-at"):
+            expires_at = _ci_cmd_parse_i64_v1(values["--expires-at"])
+            if expires_at <= 0:
+                return _ci_cmd_result_v1(1, "invalid_request", "Invalid --expires-at")
+        else:
+            val ttl = if values.contains_key("--ttl-seconds"):
+                _ci_cmd_parse_i64_v1(values["--ttl-seconds"])
+            else:
+                3600
+            if ttl <= 0:
+                return _ci_cmd_result_v1(1, "invalid_request", "Invalid --ttl-seconds")
+            val now = _ci_cmd_clock_seconds_v1()
+            if now < 0:
+                return _ci_cmd_result_v1(1, "clock_unavailable", "Host clock sample unavailable")
+            expires_at = now + ttl
+        wire_res = scv_gateway_ci_sign_request_encode_v1(op_id, repo, expires_at)
+    elif op == "verify-attestation":
+        for req in ["--branch", "--base", "--tree", "--candidate", "--policy-version", "--trusted-keys"]:
+            if not values.contains_key(req):
+                return _ci_cmd_result_v1(1, "invalid_request", "verify-attestation requires " + req)
+        val keys_bytes = match file_read_regular_no_follow_bounded_bytes(values["--trusted-keys"], 16384):
+            case Ok(v): v
+            case Err(_): return _ci_cmd_result_v1(1, "trusted_keys_unreadable", "Cannot read --trusted-keys")
+        val trusted_keys = match scv_ci_trusted_keys_decode_v1(keys_bytes):
+            case Ok(v): v
+            case Err(reason): return _ci_cmd_result_v1(1, "trusted_keys_invalid", reason)
+        val att_sdn = if values.contains_key("--attestation"):
+            match file_read_regular_no_follow_bounded(values["--attestation"], 16384):
+                case Ok(t): t
+                case Err(_): return _ci_cmd_result_v1(1, "input_rejected", "Cannot read --attestation")
+        else:
+            ""
+        wire_res = scv_gateway_ci_verify_request_encode_v1(op_id, repo,
+            values["--branch"], values["--base"], values["--tree"],
+            values["--candidate"], values["--policy-version"], trusted_keys, att_sdn)
+    elif op == "approve":
+        for req in ["--approver-id", "--grant-source", "--expires-at"]:
+            if not values.contains_key(req):
+                return _ci_cmd_result_v1(1, "invalid_request", "approve requires " + req)
+        val expires_at = _ci_cmd_parse_i64_v1(values["--expires-at"])
+        if expires_at < 0:
+            return _ci_cmd_result_v1(1, "invalid_request", "Invalid --expires-at")
+        wire_res = scv_gateway_ci_approve_request_encode_v1(op_id, repo,
+            values["--approver-id"], values["--grant-source"], expires_at)
+    else:
+        wire_res = scv_gateway_ci_status_request_encode_v1(op_id, repo, upstream_reachable)
+    val wire = match wire_res:
+        case Ok(v): v
+        case Err(reason): return _ci_cmd_result_v1(1, "invalid_request", reason)
+    val endpoint = scv_gateway_ci_client_normalize_url_v1(values["--url"])
+    val allow_loopback = development or endpoint.starts_with("http://127.0.0.1:")
+    val credentials: fn() -> Result<text, text> = \:
+        val token = env_get(token_env)
+        if not scv_gateway_bearer_valid_v1(token):
+            return Err("ci_client_credentials_unavailable")
+        Ok(token)
+    match scv_gateway_ci_client_call_v1(endpoint, 60000, allow_loopback, wire, credentials):
+        case Err(reason): _ci_cmd_result_v1(1, "transfer_failed", reason)
+        case Ok(fields):
+            val encoded = sdn_encode_canonical(SdnValue.Dict(fields))
+            if _ci_cmd_field_text_v1(fields, "status") == "error":
+                return ScvGatewayCiCommandResultV1(exit_code: 1, output: encoded)
+            if op == "verify-attestation":
+                val ok = _ci_cmd_field_bool_v1(fields, "skip_ci")
+                return ScvGatewayCiCommandResultV1(exit_code: if ok: 0 else: 1, output: encoded)
+            ScvGatewayCiCommandResultV1(exit_code: 0, output: encoded)
 
 pub fn scv_gateway_ci_command_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
     if args.len() == 0 or (args.len() == 1 and (args[0] == "--help" or args[0] == "help")):
         return _ci_cmd_result_v1(0, "usage", scv_gateway_ci_command_help_v1())
     val op = args[0]
+    if op == "verify-attestation":
+        return _ci_cmd_verify_attestation_v1(args)
+    if op == "serve":
+        return _ci_cmd_serve_v1(args)
+    if op == "client":
+        return _ci_cmd_client_v1(args)
     if op != "status" and op != "restore-verify":
         return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
     var values: Dict<text, text> = {}

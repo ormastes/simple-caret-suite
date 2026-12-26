@@ -1,0 +1,339 @@
+# @req REQ-SCV-CI-ATTEST-001 G09 G10 G11
+# @cover src/app/scv/gateway_ci_attestation_v1.spl 80%
+# @cover src/app/scv/gateway_ci_service_v1.spl 80%
+# @cover src/app/scv/gateway_ci_commands_v1.spl 80%
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{dir_create, dir_remove_all, directory_fsync, file_write_bytes, process_run_bounded}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, HttpMethod}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitPreparedCandidate, DbGitCandidateTopicAttempt,
+    db_git_candidate_publish_topic_create}
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
+use app.scv.gateway_github_v1.{
+    ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
+    ScvGithubReadKindV1, ScvGithubVerificationV1,
+    ScvGithubReadRequestV1, ScvGithubReadResultV1
+}
+use app.scv.gateway_github_publish_v2.{
+    ScvGatewayGithubPublishPolicyV2, ScvGatewayGithubPublishRequestV2,
+    scv_gateway_github_topic_ref_v2
+}
+use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicPortV1, ScvGithubTopicRefObservationV1}
+use app.scv.gateway_github_landing_v1.{scv_gateway_github_landing_live_port_v1}
+use app.scv.gateway_publish_service_v2.{
+    scv_gateway_publish_request_encode_v2,
+    scv_gateway_publish_handle_with_queue_clock_v2
+}
+use app.scv.gateway_publish_client_v2.{scv_gateway_publish_build_candidate_v2}
+use app.scv.gateway_publish_queue_store_v1.{scv_gateway_queue_store_open_v1}
+use app.scv.gateway_publish_queue_worker_v1.{ScvGatewayQueueWorkerBindingV1,
+    scv_gateway_queue_worker_tick_v1}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_ci_boundary_v1.{
+    ScvCiRunLimitsV1, scv_ci_pipeline_status_decode_v1
+}
+use app.scv.gateway_ci_attestation_v1.{
+    scv_ci_attestation_keygen_from_seed_hex_v1,
+    scv_ci_attestation_decode_v1,
+    scv_ci_trusted_keys_encode_v1
+}
+use app.scv.gateway_ci_runner_v1.{ScvCiCheckExecutorV1, ScvCiStageOutcomeV1, scv_ci_process_executor_v1}
+use app.scv.gateway_ci_service_v1.{
+    ScvGatewayCiSignerConfigV1,
+    scv_gateway_ci_signer_empty_v1,
+    scv_gateway_ci_handle_with_signer_v1,
+    scv_gateway_ci_intake_request_encode_v1,
+    scv_gateway_ci_run_request_encode_v1,
+    scv_gateway_ci_sign_request_encode_v1,
+    scv_gateway_ci_verify_request_encode_v1,
+    scv_gateway_ci_approve_request_encode_v1,
+    scv_gateway_ci_status_request_encode_v1,
+    scv_gateway_ci_combined_router_v1
+}
+use app.scv.gateway_ci_commands_v1.{scv_gateway_ci_command_v1}
+
+val E2E_SEED = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+val E2E_TOKEN = "abcdef0123456789abcdef0123456789"
+val E2E_BASE_OID = "1111111111111111111111111111111111111111"
+
+fn _e2e_post(path: text, body: text) -> HttpRequest:
+    HttpRequest(
+        method: HttpMethod.Post,
+        path: path,
+        query: "",
+        version: "HTTP/1.1",
+        headers: [
+            ("Authorization", "Bearer " + E2E_TOKEN),
+            ("Content-Type", "application/sdn")
+        ],
+        body: body,
+        body_bytes: text_to_utf8_bytes(body),
+        remote_addr: "127.0.0.1"
+    )
+
+fn _e2e_git(args: [text]) -> text:
+    val (stdout, stderr, code) = process_run_bounded("git", args, 15000, 65536)
+    expect(code).to_equal(0)
+    stdout.trim()
+
+fn _e2e_dict_str(wire: text, key: text) -> text:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 65536, max_depth: 6,
+        max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 28)
+    val doc = sdn_parse_strict_bytes_v1(text_to_utf8_bytes(wire), limits).unwrap()
+    match doc.value:
+        case Dict(fields):
+            if not fields.contains_key(key):
+                return ""
+            match fields[key]:
+                case String(s): s
+                case _: ""
+        case _: ""
+
+describe "SCV signed CI E2E combined router and bare-git publish (G09 G10 G11)":
+    it "runs intake, real isolated CI, Ed25519 sign, verify CLI, approve, enqueue, worker push, and status":
+        val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+        val root = secure_temp_dir_raw(base_tmp, "scv-signed-ci-e2e-")
+        val outbox = root + "/outbox"
+        val source = root + "/source"
+        val ci_scratch = root + "/ci-scratch"
+        val scratch = root + "/scratch"
+        val authority = root + "/authority.git"
+        val seed_work = root + "/seed-work"
+        for d in [outbox, source, ci_scratch, scratch, authority, seed_work]:
+            expect(dir_create(d, true)).to_equal(true)
+            expect(directory_fsync(d)).to_equal(true)
+
+        # Initialize real bare authority repo with one commit on refs/heads/main
+        _e2e_git(["init", "--bare", "--initial-branch=main", authority])
+        _e2e_git(["init", "--initial-branch=main", seed_work])
+        _e2e_git(["-C", seed_work, "config", "user.name", "SCV E2E"])
+        _e2e_git(["-C", seed_work, "config", "user.email", "scv-e2e@invalid"])
+        expect(file_write_bytes(seed_work + "/README.md", text_to_utf8_bytes("seed\n"))).to_equal(true)
+        _e2e_git(["-C", seed_work, "add", "README.md"])
+        _e2e_git(["-C", seed_work, "commit", "-m", "seed"])
+        val base_oid = _e2e_git(["-C", seed_work, "rev-parse", "HEAD"])
+        _e2e_git(["-C", seed_work, "push", authority, "HEAD:refs/heads/main"])
+
+        val files = [DbGitCandidateFile(path: "README.md", content: "signed-ci-ok\n")]
+        val (candidate_oid, commit_bytes) = scv_gateway_publish_build_candidate_v2(
+            base_oid, files, "signed ci e2e candidate", "SCV E2E", "scv-e2e@invalid", 1700000100).unwrap()
+
+        val repo = ScvGithubRepositoryV1(repository_id: "repo-ci", host: "github.com",
+            owner: "simple-org", repository: "simple-repo", github_repository_id: "9001")
+        val github = ScvGithubReadPolicyV1(allowlist: [repo], timeout_ms: 5000,
+            maximum_response_bytes: 2097152, maximum_blob_bytes: 1048576, maximum_requests: 3u64)
+        val config = ScvGatewayConfigV1(repository: "repo-ci", listen_host: "127.0.0.1",
+            listen_port: 24398, bearer_token_env: "SCV_GATEWAY_TOKEN", github: github)
+        val policy = ScvGatewayGithubPublishPolicyV2(repository: repo, github: github,
+            remote: authority, source_root: seed_work, scratch_parent: scratch,
+            outbox_root: outbox, principal_id: "alice-dev", base_ref: "refs/heads/main",
+            allow_prepare: true, allow_reconcile: true, allow_topic_publish: true,
+            allow_landing_reconcile: false, allow_landing_observation_write: false,
+            landing_request_budget: 12u64, allow_overlay_base_tree: false,
+            allow_topic_enqueue: true, require_ci_approval: true,
+            ci_policy_version: "pol-v1", release_principal_id: "alice-dev",
+            trusted_approvers: ["trusted-lead"])
+        val signer = ScvGatewayCiSignerConfigV1(key_id: "scv-ci-key-a", seed_hex: E2E_SEED)
+        val pub_key = scv_ci_attestation_keygen_from_seed_hex_v1("scv-ci-key-a", E2E_SEED).unwrap()
+        val limits = ScvCiRunLimitsV1(timeout_ms: 15000, max_output_bytes: 65536,
+            max_files: 64, max_total_bytes: 1048576, deny_network_egress: true,
+            allow_untrusted_pr: false)
+        val read_local: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text> = \pol, req:
+            match req.kind:
+                case Ref:
+                    val ref_oid = _e2e_git(["--git-dir", authority, "rev-parse", "--verify", req.selector])
+                    Ok(ScvGithubReadResultV1(
+                        repository_id: pol.allowlist[0].repository_id,
+                        github_repository_id: pol.allowlist[0].github_repository_id,
+                        kind: ScvGithubReadKindV1.Ref,
+                        selector: req.selector,
+                        oid: ref_oid,
+                        tree_oid: "",
+                        parents: [],
+                        blob: [],
+                        requests: 3u64,
+                        verification: ScvGithubVerificationV1.RefOidFieldMatched
+                    ))
+                case Commit:
+                    Err("missing")
+                case Blob:
+                    Err("missing")
+        val test_now = time_sample_unix_micros_or_failure() / 1000000
+        val test_now_us = test_now * 1000000
+        val exp_ts = test_now + 3600
+        val router = scv_gateway_ci_combined_router_v1(config, policy, E2E_TOKEN,
+            ci_scratch, signer, scv_ci_process_executor_v1(), limits,
+            read_local, scv_gateway_github_landing_live_port_v1(),
+            \: false, \: test_now_us)
+
+        # Reject unknown path
+        val bad_path = router.dispatch(_e2e_post("/scv/v2/unknown", ""))
+        expect(bad_path.status).to_equal(HttpStatus.BadRequest)
+
+        # 1. Intake
+        val intake_wire = scv_gateway_ci_intake_request_encode_v1(
+            "op-e2e-1", "repo-ci", "refs/heads/main", base_oid, candidate_oid, "pol-v1", files).unwrap()
+        val intake_resp = router.dispatch(_e2e_post("/scv/v2/ci", intake_wire))
+        expect(intake_resp.status).to_equal(HttpStatus.Ok)
+        val tree_sha = _e2e_dict_str(intake_resp.body, "tree_sha256")
+        expect(tree_sha.len()).to_equal(64)
+
+        # 2. Sign refused before CI run completes (404)
+        val early_sign_wire = scv_gateway_ci_sign_request_encode_v1("op-e2e-1", "repo-ci", exp_ts).unwrap()
+        val early_sign = router.dispatch(_e2e_post("/scv/v2/ci", early_sign_wire))
+        expect(early_sign.status).to_equal(HttpStatus.NotFound)
+
+        # 3. Run real isolated CI checks
+        val run_wire = scv_gateway_ci_run_request_encode_v1(
+            "op-e2e-1", "repo-ci", "simple-0.9", "sha256:e2e",
+            ["sh", "-c", "grep -q signed-ci-ok README.md"],
+            ["sh", "-c", "test \"$SCV_CI_ISOLATED\" = 1 && test -z \"$GH_TOKEN\""],
+            ["sh", "-c", "test -f README.md"]).unwrap()
+        val run_resp = router.dispatch(_e2e_post("/scv/v2/ci", run_wire))
+        expect(run_resp.status).to_equal(HttpStatus.Ok)
+        expect(_e2e_dict_str(run_resp.body, "result")).to_equal("passed")
+
+        # 4. Sign refused when signer is empty (503)
+        val no_signer_resp = scv_gateway_ci_handle_with_signer_v1(
+            config, policy, E2E_TOKEN, _e2e_post("/scv/v2/ci", early_sign_wire),
+            ci_scratch, scv_gateway_ci_signer_empty_v1(), scv_ci_process_executor_v1(),
+            limits, \: test_now_us)
+        expect(no_signer_resp.status).to_equal(HttpStatus.ServiceUnavailable)
+
+        # 5. Sign attestation
+        val sign_resp = router.dispatch(_e2e_post("/scv/v2/ci", early_sign_wire))
+        expect(sign_resp.status).to_equal(HttpStatus.Ok)
+        val att = scv_ci_attestation_decode_v1(text_to_utf8_bytes(sign_resp.body)).unwrap()
+        expect(att.skip_ci_claim).to_equal("scv_signed_ci_passed_v1")
+
+        # 6. Verify attestation via HTTP (valid + tampered)
+        val verify_ok_wire = scv_gateway_ci_verify_request_encode_v1(
+            "op-e2e-1", "repo-ci", "refs/heads/main", base_oid, tree_sha,
+            candidate_oid, "pol-v1", [pub_key], "").unwrap()
+        val verify_ok = router.dispatch(_e2e_post("/scv/v2/ci", verify_ok_wire))
+        expect(verify_ok.status).to_equal(HttpStatus.Ok)
+        expect(verify_ok.body).to_contain("skip_ci: true")
+
+        val verify_bad_wire = scv_gateway_ci_verify_request_encode_v1(
+            "op-e2e-1", "repo-ci", "refs/heads/main", base_oid, tree_sha,
+            candidate_oid, "pol-v1", [pub_key],
+            sign_resp.body.replace("scv-ci-key-a", "scv-ci-key-x")).unwrap()
+        val verify_bad = router.dispatch(_e2e_post("/scv/v2/ci", verify_bad_wire))
+        expect(verify_bad.status).to_equal(HttpStatus.Ok)
+        expect(verify_bad.body).to_contain("skip_ci: false")
+
+        # 7. Verify attestation CLI (exit 0 valid, exit 1 tampered/expired)
+        val att_path = root + "/ci_attestation.sdn"
+        val bad_att_path = root + "/ci_attestation_tampered.sdn"
+        val keys_path = root + "/trusted_ci_keys.sdn"
+        val keys_sdn = scv_ci_trusted_keys_encode_v1([pub_key]).unwrap()
+        expect(file_write_bytes(att_path, text_to_utf8_bytes(sign_resp.body))).to_equal(true)
+        expect(file_write_bytes(bad_att_path, text_to_utf8_bytes(sign_resp.body.replace("scv_signed_ci_passed_v1", "scv_forged_claim_v1")))).to_equal(true)
+        expect(file_write_bytes(keys_path, text_to_utf8_bytes(keys_sdn))).to_equal(true)
+
+        val cli_ok = scv_gateway_ci_command_v1([
+            "verify-attestation", "--attestation", att_path, "--trusted-keys", keys_path,
+            "--repository", "repo-ci", "--branch", "refs/heads/main", "--base", base_oid,
+            "--tree", tree_sha, "--candidate", candidate_oid, "--policy-version", "pol-v1",
+            "--now", (test_now + 60).to_text()
+        ])
+        expect(cli_ok.exit_code).to_equal(0)
+        expect(cli_ok.output).to_contain("skip_ci: true")
+
+        val cli_bad = scv_gateway_ci_command_v1([
+            "verify-attestation", "--attestation", bad_att_path, "--trusted-keys", keys_path,
+            "--repository", "repo-ci", "--branch", "refs/heads/main", "--base", base_oid,
+            "--tree", tree_sha, "--candidate", candidate_oid, "--policy-version", "pol-v1",
+            "--now", (test_now + 60).to_text()
+        ])
+        expect(cli_bad.exit_code).to_equal(1)
+        expect(cli_bad.output).to_contain("skip_ci: false")
+
+        val cli_exp = scv_gateway_ci_command_v1([
+            "verify-attestation", "--attestation", att_path, "--trusted-keys", keys_path,
+            "--repository", "repo-ci", "--branch", "refs/heads/main", "--base", base_oid,
+            "--tree", tree_sha, "--candidate", candidate_oid, "--policy-version", "pol-v1",
+            "--now", (test_now + 9000).to_text()
+        ])
+        expect(cli_exp.exit_code).to_equal(1)
+        expect(cli_exp.output).to_contain("SCV_CI_ATTEST_STALE")
+
+        # 8. Approve
+        val approve_wire = scv_gateway_ci_approve_request_encode_v1(
+            "op-e2e-1", "repo-ci", "trusted-lead", "trusted_approver", exp_ts).unwrap()
+        val approve_resp = router.dispatch(_e2e_post("/scv/v2/ci", approve_wire))
+        expect(approve_resp.status).to_equal(HttpStatus.Ok)
+
+        # 9. Publish prepare + enqueue via /scv/v2/publish
+        val pub_req = ScvGatewayGithubPublishRequestV2(
+            repository_id: "repo-ci", request_id: "op-e2e-1",
+            base_ref: "refs/heads/main", expected_base_head: base_oid,
+            candidate_oid: candidate_oid, candidate_commit_bytes: commit_bytes,
+            files: files, rebuild_message_hint: "signed ci e2e candidate",
+            tree_mode: "complete"
+        )
+        val prep_wire = scv_gateway_publish_request_encode_v2("prepare", pub_req, "").unwrap()
+        val prep_resp = router.dispatch(_e2e_post("/scv/v2/publish", prep_wire))
+        expect(prep_resp.status).to_equal(HttpStatus.Ok)
+        val content_sha = _e2e_dict_str(prep_resp.body, "content_sha256")
+        expect(content_sha.len()).to_equal(64)
+
+        val enq_wire = scv_gateway_publish_request_encode_v2("topic-enqueue", pub_req, content_sha).unwrap()
+        val enq_resp = router.dispatch(_e2e_post("/scv/v2/publish", enq_wire))
+        expect(enq_resp.status).to_equal(HttpStatus.Ok)
+        expect(enq_resp.body).to_contain("queued")
+
+        # 10. Worker tick pushes to real bare Git authority repo
+        val topic_ref = scv_gateway_github_topic_ref_v2("repo-ci", "alice-dev", "op-e2e-1")
+        val local_port = ScvGatewayGithubTopicPortV1(
+            read_candidate: read_local,
+            read_ref: \pol, selector, lease_held:
+                val (out, _, rc) = process_run_bounded("git", ["--git-dir", authority, "rev-parse", "--verify", selector], 10000, 4096)
+                if rc == 0:
+                    return Ok(ScvGithubTopicRefObservationV1(repository_id: pol.allowlist[0].repository_id,
+                        github_repository_id: pol.allowlist[0].github_repository_id,
+                        selector: selector, exists: true, oid: out.trim()))
+                Ok(ScvGithubTopicRefObservationV1(repository_id: pol.allowlist[0].repository_id,
+                    github_repository_id: pol.allowlist[0].github_repository_id,
+                    selector: selector, exists: false, oid: "")),
+            create_ref: \prepared, remote_ref, lease_held:
+                db_git_candidate_publish_topic_create(prepared, remote_ref, lease_held)
+        )
+        val q_view = scv_gateway_queue_store_open_v1(seed_work).unwrap()
+        val now_sec = time_sample_unix_micros_or_failure() / 1000000
+        val tick = scv_gateway_queue_worker_tick_v1(
+            seed_work, q_view.head, "worker-e2e", 60, 1, 10,
+            \repo_id, princ_id: Ok(ScvGatewayQueueWorkerBindingV1(
+                policy: policy,
+                scope: ScvDraftBlobAdmittedScopeV1(repository_id: repo_id, principal_id: princ_id, can_read: true, can_write: true)
+            )),
+            \: now_sec,
+            \: false,
+            local_port
+        )
+        expect(tick.is_ok()).to_equal(true)
+        expect(tick.unwrap().state).to_equal("published")
+
+        # 11. Independent git rev-parse confirms bare repo received exact candidate commit
+        val remote_oid = _e2e_git(["--git-dir", authority, "rev-parse", topic_ref])
+        expect(remote_oid).to_equal(candidate_oid)
+
+        # 12. CI status confirms all stages complete
+        val status_wire = scv_gateway_ci_status_request_encode_v1("op-e2e-1", "repo-ci", true).unwrap()
+        val status_resp = router.dispatch(_e2e_post("/scv/v2/ci", status_wire))
+        expect(status_resp.status).to_equal(HttpStatus.Ok)
+        val status = scv_ci_pipeline_status_decode_v1(text_to_utf8_bytes(status_resp.body)).unwrap()
+        expect(status.received_by_a).to_equal("received")
+        expect(status.ci).to_equal("passed")
+        expect(status.approved).to_equal("approved")
+        expect(status.github).to_equal("published")
+        expect(status.publication).to_equal("verified_published")
+
+        val _cleaned = dir_remove_all(root)

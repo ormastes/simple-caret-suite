@@ -3,8 +3,8 @@
 # objects and atomic no-follow directory/file durability barriers.
 # No network or GitHub I/O occurs here.
 use app.io.mod.{dir_create, dir_remove_all, file_read_regular_no_follow_bounded_bytes,
-    file_write_bytes, file_is_regular_no_follow, file_fsync, directory_fsync}
-use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace}
+    file_write_bytes, file_is_regular_no_follow, file_fsync, directory_fsync, secure_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{file_publish_noreplace}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_contains, path_entry_present}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
@@ -28,6 +28,9 @@ use app.scv.gateway_ci_boundary_v1.{
     scv_ci_run_receipt_encode_v1, scv_ci_run_receipt_decode_v1,
     scv_ci_approval_receipt_encode_v1, scv_ci_approval_receipt_decode_v1,
     scv_ci_pipeline_status_project_v1
+}
+use app.scv.gateway_ci_attestation_v1.{
+    ScvCiSignedAttestationV1, scv_ci_attestation_encode_v1, scv_ci_attestation_decode_v1
 }
 
 const SCV_CI_RECORD_MAX_BYTES_V1: i64 = 16384
@@ -586,9 +589,44 @@ pub fn scv_ci_verify_release_gate_from_store_v1(store_root: text,
         expected_branch, expected_base, tree_sha256, expected_candidate,
         expected_policy_version, trusted_approvers, now)
 
+pub fn scv_ci_attestation_save_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        att: ScvCiSignedAttestationV1) -> Result<ScvCiSignedAttestationV1, text>:
+    _ci_scope_write_ok_v1(scope, att.repository_id, scope.principal_id)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val expected_intake = scv_ci_intake_id_v1(scope.repository_id, scope.principal_id, att.operation_id)
+    if expected_intake == "" or att.intake_id != expected_intake:
+        return Err("SCV_CI_ATTEST_INVALID")
+    val att_dir = _ci_store_ensure_dir_v1(root, _ci_scoped_rel_v1(scope, "attestations"))?
+    val att_path = "{att_dir}/{att.intake_id}.sdn"
+    val encoded = text_to_utf8_bytes(scv_ci_attestation_encode_v1(att)?)
+    val present = match path_entry_present(att_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if present:
+        val existing_bytes = _ci_store_read_bytes_v1(att_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+        val existing = scv_ci_attestation_decode_v1(existing_bytes)?
+        if existing.attestation_id != att.attestation_id or existing.signature_hex != att.signature_hex:
+            return Err("SCV_CI_ATTEST_CONFLICT")
+        return Ok(existing)
+    _ci_store_write_noreplace_v1(att_dir, att_path, encoded)?
+    val readback = _ci_store_read_bytes_v1(att_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_attestation_decode_v1(readback)
+
+pub fn scv_ci_attestation_load_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        operation_id: text) -> Result<ScvCiSignedAttestationV1, text>:
+    _ci_scope_read_ok_v1(scope)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val intake_id = scv_ci_intake_id_v1(scope.repository_id, scope.principal_id, operation_id)
+    if intake_id == "":
+        return Err("SCV_CI_SUBMISSION_ID")
+    val path = "{root}/{_ci_scoped_rel_v1(scope, "attestations")}/{intake_id}.sdn"
+    val bytes = _ci_store_read_bytes_v1(path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_attestation_decode_v1(bytes)
+
 export scv_ci_local_pending_save_v1, scv_ci_local_pending_load_v1, scv_ci_local_submission_load_v1
 export scv_ci_intake_admit_v1, scv_ci_intake_load_v1, scv_ci_intake_load_verified_submission_v1
 export scv_ci_run_receipt_save_v1, scv_ci_run_receipt_load_v1
 export scv_ci_approval_grant_v1, scv_ci_approval_load_v1
+export scv_ci_attestation_save_v1, scv_ci_attestation_load_v1
 export scv_ci_status_load_v1, scv_ci_store_restore_isolated_v1
 export scv_ci_verify_release_gate_from_store_v1

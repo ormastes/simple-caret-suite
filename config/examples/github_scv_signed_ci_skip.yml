@@ -1,0 +1,81 @@
+# Example GitHub Actions workflow enforcing SCV signed CI attestation skip (G10).
+# A branch or PR skips `full-ci` ONLY when the dedicated SCV attestation verifier
+# returns exit 0 AND emits `skip_ci: true` for the exact repository/branch/base/
+# tree/candidate/policy tuple signed by a trusted Ed25519 key.
+name: SCV Signed CI Gate
+
+on:
+  push:
+    branches: ["main", "scv/**"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-scv-attestation:
+    runs-on: ubuntu-latest
+    outputs:
+      skip_ci: ${{ steps.verify.outputs.skip_ci }}
+      reason: ${{ steps.verify.outputs.reason }}
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Verify SCV signed CI attestation
+        id: verify
+        shell: bash
+        env:
+          SCV_BIN: ${{ vars.SCV_GATEWAY_BIN || 'scv-gateway' }}
+          SCV_REPO_ID: ${{ vars.SCV_REPOSITORY_ID }}
+          SCV_POLICY_VERSION: ${{ vars.SCV_CI_POLICY_VERSION }}
+          SCV_ATTESTATION_PATH: .scv/ci_attestation.sdn
+          SCV_TRUSTED_KEYS_PATH: .scv/trusted_ci_keys.sdn
+        run: |
+          set -euo pipefail
+          if [ ! -f "$SCV_ATTESTATION_PATH" ] || [ ! -f "$SCV_TRUSTED_KEYS_PATH" ]; then
+            echo "skip_ci=false" >> "$GITHUB_OUTPUT"
+            echo "reason=SCV_CI_ATTEST_MISSING" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TARGET_BRANCH="refs/heads/${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          CANDIDATE_OID="${GITHUB_SHA}"
+          BASE_OID="$(git rev-parse HEAD^1 2>/dev/null || echo '')"
+          TREE_SHA="$(cat .scv/tree_sha256 2>/dev/null || echo '')"
+          if [ -z "$BASE_OID" ] || [ -z "$TREE_SHA" ] || [ -z "$SCV_REPO_ID" ] || [ -z "$SCV_POLICY_VERSION" ]; then
+            echo "skip_ci=false" >> "$GITHUB_OUTPUT"
+            echo "reason=SCV_CI_ATTEST_INPUTS_MISSING" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if OUT="$("$SCV_BIN" ci verify-attestation \
+              --attestation "$SCV_ATTESTATION_PATH" \
+              --trusted-keys "$SCV_TRUSTED_KEYS_PATH" \
+              --repository "$SCV_REPO_ID" \
+              --branch "$TARGET_BRANCH" \
+              --base "$BASE_OID" \
+              --tree "$TREE_SHA" \
+              --candidate "$CANDIDATE_OID" \
+              --policy-version "$SCV_POLICY_VERSION")"; then
+            if printf '%s\n' "$OUT" | grep -q 'skip_ci: true'; then
+              echo "skip_ci=true" >> "$GITHUB_OUTPUT"
+              echo "reason=verified_signed_ci_passed" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip_ci=false" >> "$GITHUB_OUTPUT"
+          echo "reason=SCV_CI_ATTEST_VERIFICATION_FAILED" >> "$GITHUB_OUTPUT"
+
+  full-ci:
+    needs: verify-scv-attestation
+    if: needs.verify-scv-attestation.outputs.skip_ci != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+      - name: Run full GitHub CI checks
+        run: |
+          echo "Running full CI because SCV signed attestation was absent or invalid: ${{ needs.verify-scv-attestation.outputs.reason }}"
+          # Replace with repository build/unit/integration commands.
