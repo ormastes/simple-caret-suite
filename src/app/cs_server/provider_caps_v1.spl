@@ -7,7 +7,15 @@
 #   - Interactive CLI authorization is strictly separate from `inference_api`:
 #     all CLI providers report `inference_api = unavailable`; only `direct_api` reports `supported`.
 
-use app.llm_caret.json_helpers.{jo2, jo3, jo5, jp, js, ja}
+use app.llm_caret.json_helpers.{jo2, jo3, jo5, jo6, jp, js, ja}
+
+pub struct ProviderVersionQualificationV1:
+    provider: text
+    binary_path: text
+    expected_version: text
+    observed_version: text
+    status: text
+    detail: text = ""
 
 pub enum ProviderCapabilityStateV1:
     Supported
@@ -205,7 +213,99 @@ pub fn cs_provider_capabilities_json_v1(records: [ProviderCapabilityRecordV1]) -
         jp("providers", ja(items))
     )
 
+pub fn _first_non_empty_line(raw: text) -> text:
+    for line in raw.split("\n"):
+        val clean = line.trim()
+        if clean != "":
+            return clean
+    ""
+
+pub fn cs_qualify_provider_cli_version_v1(
+    provider: text,
+    binary_path: text,
+    cli_runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> ProviderVersionQualificationV1:
+    val prov = provider.trim().lower()
+    val expected = match cs_provider_capabilities_for_v1(prov):
+        case Some(rec): rec.expected_version
+        case None: ""
+    val res = cli_runner(binary_path, ["--version"], ["NO_COLOR=1"])
+    val stdout_line = _first_non_empty_line(res.0)
+    val stderr_line = _first_non_empty_line(res.1)
+    val observed = if stdout_line != "": stdout_line else: stderr_line
+    if res.2 == 0 and observed != "":
+        if expected != "" and observed.contains(expected):
+            return ProviderVersionQualificationV1(
+                provider: prov,
+                binary_path: binary_path,
+                expected_version: expected,
+                observed_version: observed,
+                status: "matched",
+                detail: ""
+            )
+        return ProviderVersionQualificationV1(
+            provider: prov,
+            binary_path: binary_path,
+            expected_version: expected,
+            observed_version: observed,
+            status: "drifted",
+            detail: "expected=" + expected + " observed=" + observed
+        )
+    if res.2 != 0 and observed == "":
+        return ProviderVersionQualificationV1(
+            provider: prov,
+            binary_path: binary_path,
+            expected_version: expected,
+            observed_version: "",
+            status: "missing",
+            detail: "exit_code=" + res.2.to_text()
+        )
+    ProviderVersionQualificationV1(
+        provider: prov,
+        binary_path: binary_path,
+        expected_version: expected,
+        observed_version: observed,
+        status: "probe_error",
+        detail: "exit_code=" + res.2.to_text()
+    )
+
+pub fn cs_qualify_installed_providers_v1(
+    bin_dir: text,
+    cli_runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> [ProviderVersionQualificationV1]:
+    val names = ["codex", "claude", "kimi", "agy"]
+    val base = bin_dir.trim()
+    var out: [ProviderVersionQualificationV1] = []
+    for name in names:
+        val bin_path = if base == "":
+            name
+        elif base.ends_with("/"):
+            base + name
+        else:
+            base + "/" + name
+        out.push(cs_qualify_provider_cli_version_v1(name, bin_path, cli_runner))
+    out
+
+pub fn cs_provider_qualifications_json_v1(items: [ProviderVersionQualificationV1]) -> text:
+    var encoded: [text] = []
+    for q in items:
+        encoded.push(jo6(
+            jp("provider", js(q.provider)),
+            jp("binary_path", js(q.binary_path)),
+            jp("expected_version", js(q.expected_version)),
+            jp("observed_version", js(q.observed_version)),
+            jp("status", js(q.status)),
+            jp("detail", js(q.detail))
+        ))
+    jo2(
+        jp("schema_version", "1"),
+        jp("qualifications", ja(encoded))
+    )
+
 export ProviderCapabilityStateV1, ProviderActionCapV1, ProviderCapabilityRecordV1
+export ProviderVersionQualificationV1
 export provider_cap_state_name_v1
 export cs_provider_capabilities_all_v1, cs_provider_capabilities_for_v1
 export cs_provider_action_state_v1, cs_provider_capabilities_json_v1
+export cs_qualify_provider_cli_version_v1, cs_qualify_installed_providers_v1
+export cs_provider_qualifications_json_v1

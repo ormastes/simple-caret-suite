@@ -226,7 +226,12 @@ pub fn caret_auth_register_app_interface() -> Result<AppInterfaceRegistry, text>
         owner_provider: "caret_owner",
         key_field: "key",
         fields: [
-            AppFieldSchema(name: "header_status", type_name: "text", required: true, max_bytes: 512)
+            AppFieldSchema(name: "header_status", type_name: "text", required: true, max_bytes: 512),
+            AppFieldSchema(name: "selected_sub_id", type_name: "text", required: true, max_bytes: 128),
+            AppFieldSchema(name: "challenge_url", type_name: "text", required: true, max_bytes: 512),
+            AppFieldSchema(name: "device_code", type_name: "text", required: true, max_bytes: 256),
+            AppFieldSchema(name: "tunnel_summary", type_name: "text", required: true, max_bytes: 256),
+            AppFieldSchema(name: "state_summary", type_name: "text", required: true, max_bytes: 512)
         ],
         permitted_ops: [AppOpKind.Read, AppOpKind.Subscribe]
     ))?

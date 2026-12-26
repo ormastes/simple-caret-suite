@@ -805,6 +805,91 @@ pub fn cs_client_slang_capabilities_v1(
         return Err("slang-http-" + res.0.to_text() + ":" + res.1)
     Ok(res.1)
 
+pub fn cs_client_chat_multiturn_v1(
+    cfg: CsClientConfigV1,
+    server_id: text,
+    account_id: text,
+    model: text,
+    messages_json: text,
+    max_tokens: i64,
+    stream: bool,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> (i64, text, text):
+    val use_model = if model.trim() == "": server_id.trim() else: model.trim()
+    val stream_txt = if stream: "true" else: "false"
+    var req_body = jo5(
+        jp("model", js(use_model)),
+        jp("server", js(server_id.trim())),
+        jp("account", js(account_id.trim())),
+        jp("messages", messages_json),
+        jp("stream", stream_txt)
+    )
+    if max_tokens > 0:
+        req_body = req_body.substring(0, req_body.byte_len() - 1) +
+            "," + jp("max_tokens", max_tokens.to_text()) + "}"
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/v1/chat/completions",
+        headers: _cs_json_headers(cfg, server_id, account_id),
+        body: req_body
+    )
+    transport(req)
+
+pub fn cs_client_get_operation_v1(
+    cfg: CsClientConfigV1,
+    op_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "GET", "/cs/v1/operations/" + op_id.trim(), "", transport)
+
+pub fn cs_client_get_events_v1(
+    cfg: CsClientConfigV1,
+    since_id: i64,
+    format: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val fmt = format.trim().lower()
+    var path = "/cs/v1/events?since_id=" + since_id.to_text()
+    if fmt != "":
+        path = path + "&format=" + fmt
+    _cs_http_json(cfg, "GET", path, "", transport)
+
+pub fn cs_client_create_session_v1(
+    cfg: CsClientConfigV1,
+    account_id: text,
+    model: text,
+    workspace_id: text,
+    permission_profile: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo4(
+        jp("account_id", js(account_id.trim())),
+        jp("model", js(model.trim())),
+        jp("workspace_id", js(workspace_id.trim())),
+        jp("permission_profile", js(permission_profile.trim()))
+    )
+    _cs_http_json(cfg, "POST", "/cs/v1/sessions", body, transport)
+
+pub fn cs_client_resume_session_v1(
+    cfg: CsClientConfigV1,
+    session_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "POST", "/cs/v1/sessions/" + session_id.trim() + "/resume", "{}", transport)
+
+pub fn cs_client_cancel_session_v1(
+    cfg: CsClientConfigV1,
+    session_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "POST", "/cs/v1/sessions/" + session_id.trim() + "/cancel", "{}", transport)
+
+pub fn cs_client_qualify_providers_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "GET", "/cs/v1/providers/qualify", "", transport)
+
 export CsClientConfigV1, CsHelloResultV1, cs_client_http_transport_v1
 export cs_server_local_llm_handle_v1, cs_server_local_llm_start_v1
 export cs_client_health_v1, cs_client_models_v1
@@ -822,3 +907,6 @@ export cs_client_list_approvals_v1, cs_client_claim_approval_v1
 export cs_client_config_validate_v1, cs_client_config_apply_v1, cs_client_config_rollback_v1
 export cs_client_setup_page_v1, cs_client_provider_capabilities_v1
 export cs_client_usage_ingest_v1, cs_client_server_action_v1, cs_client_slang_capabilities_v1
+export cs_client_chat_multiturn_v1, cs_client_get_operation_v1, cs_client_get_events_v1
+export cs_client_create_session_v1, cs_client_resume_session_v1, cs_client_cancel_session_v1
+export cs_client_qualify_providers_v1

@@ -50,7 +50,8 @@ fn _cs_http_dispatch(req: LoopbackHttpReqV1) -> LoopbackHttpRespV1:
         agy_cli_host_runner,
         req.header("Idempotency-Key"),
         req.header("If-Match"),
-        req.header("X-Caret-Device")
+        req.header("X-Caret-Device"),
+        req.header("Last-Event-ID")
     )
     _CS_HOST_STATE = out.state
     val ct = if out.content_type.trim() == "": "application/json; charset=utf-8" else: out.content_type
@@ -64,7 +65,8 @@ fn _cs_http_dispatch(req: LoopbackHttpReqV1) -> LoopbackHttpRespV1:
 pub fn cs_server_load_state_v1(
     state_dir: text,
     initial_admin_token: text,
-    allow_fixture_auth: bool = false
+    allow_fixture_auth: bool = false,
+    cli_bin_dir: text = ""
 ) -> Result<CsServerStateV1, text>:
     if state_dir.trim() == "":
         return Err("cs-server-empty-state-dir")
@@ -80,25 +82,28 @@ pub fn cs_server_load_state_v1(
         val _adm = policy.register_principal("admin", "admin", initial_admin_token)?
         val _sv = policy.save()?
     val initial_enc = policy.encoded_snapshot().unwrap_or("")
-    Ok(cs_server_state_new_v1(
+    var st = cs_server_state_new_v1(
         policy,
         subs,
         usage,
         "local",
         initial_enc,
         allow_fixture_auth
-    ))
+    )
+    st.cli_bin_dir = cli_bin_dir
+    Ok(st)
 
 pub fn cs_server_start_v1(
     host: text,
     port: i64,
     state_dir: text,
     initial_admin_token: text,
-    allow_fixture_auth: bool = false
+    allow_fixture_auth: bool = false,
+    cli_bin_dir: text = ""
 ) -> Result<(), text>:
     val safe_host = slang_runner_validate_bind_host_v1(host)?
     val safe_port = if port > 0: port else: 8317
-    _CS_HOST_STATE = cs_server_load_state_v1(state_dir, initial_admin_token, allow_fixture_auth)?
+    _CS_HOST_STATE = cs_server_load_state_v1(state_dir, initial_admin_token, allow_fixture_auth, cli_bin_dir)?
     loopback_http_serve_v1(safe_host, safe_port, _cs_http_dispatch)
 
 export cs_server_load_state_v1, cs_server_start_v1

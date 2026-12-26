@@ -9,7 +9,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir, dir_list}
 use std.nogc_sync_mut.package_sffi.{set_permissions}
 use std.io_runtime.{platform_name}
 use app.io.env_ops.{env_get}
-use app.io.file_ops.{file_exists, file_write}
+use app.io.file_ops.{file_exists, file_write, file_read, file_remove}
 use app.io.process_ops.{process_spawn_async}
 
 pub struct BrowserLaunchResultV1:
@@ -353,8 +353,28 @@ pub fn login_browser_hook_create_v1(capture_file: text) -> Result<text, text>:
         return Err("browser-hook-chmod-failed")
     Ok(hook_path)
 
+pub fn login_browser_hook_consume_v1(capture_file: text) -> Result<text, text>:
+    if not _is_safe_fs_path(capture_file):
+        return Err("browser-hook-invalid-capture-path")
+    if not file_exists(capture_file):
+        return Err("browser-hook-capture-missing")
+    val raw = file_read(capture_file)
+    val _rm = file_remove(capture_file)
+    var found = ""
+    for line in raw.split("\n"):
+        val clean = line.trim()
+        if clean != "":
+            found = clean
+            break
+    if found == "":
+        return Err("browser-hook-capture-empty")
+    if not browser_url_is_safe_v1(found):
+        return Err("browser-hook-unsafe-url")
+    Ok(found)
+
 export BrowserLaunchResultV1
 export browser_url_is_safe_v1, browser_osc8_link_v1, detect_common_browser_binary_v1
 export browser_binary_is_firefox_v1, browser_launch_plan_with_binary_v1
 export browser_launch_plan_v1, browser_open_for_login_v1
 export login_browser_hook_script_v1, login_browser_hook_create_v1
+export login_browser_hook_consume_v1

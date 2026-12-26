@@ -21,10 +21,11 @@ use app.llm_caret.loopback_http_v1.{
     LoopbackHttpRespV1,
     loopback_http_serve_v1
 }
-use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo4, jo5, jo6, jp, js, ja, extract_json_string}
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo4, jo5, jo6, jp, js, ja, extract_json_string, extract_json_bool}
 use app.llm_caret.server.{
     parse_chat_request_model,
-    parse_chat_request_content
+    parse_chat_request_content,
+    parse_chat_request_messages_json
 }
 
 pub struct SlangRunnerConfigV1:
@@ -187,6 +188,43 @@ pub fn slang_runner_capabilities_json_v1(cfg: SlangRunnerConfigV1) -> text:
         "," + jp("kv_mode", js(cfg.kv_mode)) +
         "," + jp("last_refusal", js(last_refusal)) + "}"
 
+fn _extract_last_message_content(body: text) -> text:
+    val msgs = parse_chat_request_messages_json(body)
+    val hay = if msgs != "": msgs else: body
+    val key = "\"content\":"
+    val klen = key.byte_len()
+    val hlen = hay.byte_len()
+    var pos: i64 = 0
+    var last = ""
+    while pos < hlen:
+        val rest = hay.slice(pos, hlen)
+        val idx = rest.find(key)
+        if idx < 0:
+            break
+        val after = rest.slice(idx + klen, rest.byte_len()).trim()
+        if after.starts_with("\""):
+            var acc = ""
+            var escaped = false
+            var j: i64 = 1
+            while j < after.byte_len():
+                val ch = after.substring(j, j + 1)
+                if escaped:
+                    acc = acc + ch
+                    escaped = false
+                elif ch == "\\":
+                    acc = acc + ch
+                    escaped = true
+                elif ch == "\"":
+                    last = acc
+                    break
+                else:
+                    acc = acc + ch
+                j = j + 1
+        pos = pos + idx + klen
+    if last != "":
+        return last
+    parse_chat_request_content(body)
+
 pub fn slang_runner_handle_v1(
     cfg: SlangRunnerConfigV1,
     method: text,
@@ -204,7 +242,9 @@ pub fn slang_runner_handle_v1(
     if verb == "GET" and route == "/v1/models":
         return (200, slang_runner_models_json_v1(cfg))
     if verb == "POST" and route == "/v1/chat/completions":
-        val prompt = parse_chat_request_content(body)
+        if extract_json_bool(body, "stream") and cfg.stream_mode == "none":
+            return (422, _build_err_json("capability_unavailable: slang stream_mode is none", 422))
+        val prompt = _extract_last_message_content(body)
         if prompt.trim() == "":
             return (400, _build_err_json("messages required", 400))
         val model = parse_chat_request_model(body)

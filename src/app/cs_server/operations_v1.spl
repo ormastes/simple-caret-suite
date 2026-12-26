@@ -1,0 +1,332 @@
+#![allow(primitive_api)] # Operations/events/sessions expose IDs, timestamps, writer epochs, and redacted status strings
+# CS Server Operations Log, Redacted Event Stream & Immutable Session Bindings
+#
+# GUI-free, transport-free state supporting:
+#   - `GET /cs/v1/operations/<id>`
+#   - `GET /cs/v1/events` (JSON & SSE with `since_id` / `Last-Event-ID`, CS-13 redacted)
+#   - `POST /cs/v1/sessions`, `GET /cs/v1/sessions/<id>`,
+#     `POST /cs/v1/sessions/<id>/resume`, `POST /cs/v1/sessions/<id>/cancel`
+
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo5, jo6, jp, js, ja}
+
+pub struct CsOperationRecordV1:
+    op_id: text
+    kind: text
+    target_id: text
+    owner_id: text
+    state: text
+    reason: text = ""
+    created_at_ms: i64 = 0
+    updated_at_ms: i64 = 0
+
+pub struct CsEventRecordV1:
+    event_id: i64
+    event_type: text
+    operation_id: text
+    target_id: text
+    host_id: text
+    summary: text
+    timestamp_ms: i64 = 0
+
+pub struct CsSessionBindingV1:
+    session_id: text
+    owner_id: text
+    host_id: text
+    account_id: text
+    profile_generation: i64
+    model: text
+    workspace_id: text
+    permission_profile: text
+    state: text
+    writer_epoch: i64 = 1
+    created_at_ms: i64 = 0
+    updated_at_ms: i64 = 0
+
+fn _sanitize_event_summary(raw: text) -> text:
+    val low = raw.lower()
+    if (low.contains("verification_uri") or
+            low.contains("user_code") or
+            low.contains("device_code") or
+            low.contains("challenge_url") or
+            low.contains("bearer ") or
+            low.contains("http://") or
+            low.contains("https://")):
+        return "[redacted]"
+    raw
+
+pub fn cs_operation_json_v1(op: CsOperationRecordV1) -> text:
+    val base = jo6(
+        jp("operation_id", js(op.op_id)),
+        jp("kind", js(op.kind)),
+        jp("target_id", js(op.target_id)),
+        jp("owner_id", js(op.owner_id)),
+        jp("state", js(op.state)),
+        jp("reason", js(op.reason))
+    )
+    base.substring(0, base.byte_len() - 1) +
+        "," + jp("created_at_ms", op.created_at_ms.to_text()) +
+        "," + jp("updated_at_ms", op.updated_at_ms.to_text()) + "}"
+
+pub fn cs_event_json_v1(ev: CsEventRecordV1) -> text:
+    val safe_summary = _sanitize_event_summary(ev.summary)
+    val base = jo6(
+        jp("event_id", ev.event_id.to_text()),
+        jp("event_type", js(ev.event_type)),
+        jp("operation_id", js(ev.operation_id)),
+        jp("target_id", js(ev.target_id)),
+        jp("host_id", js(ev.host_id)),
+        jp("summary", js(safe_summary))
+    )
+    base.substring(0, base.byte_len() - 1) +
+        "," + jp("timestamp_ms", ev.timestamp_ms.to_text()) + "}"
+
+pub fn cs_session_json_v1(sess: CsSessionBindingV1) -> text:
+    val base = jo6(
+        jp("session_id", js(sess.session_id)),
+        jp("owner_id", js(sess.owner_id)),
+        jp("host_id", js(sess.host_id)),
+        jp("account_id", js(sess.account_id)),
+        jp("profile_generation", sess.profile_generation.to_text()),
+        jp("model", js(sess.model))
+    )
+    base.substring(0, base.byte_len() - 1) +
+        "," + jp("workspace_id", js(sess.workspace_id)) +
+        "," + jp("permission_profile", js(sess.permission_profile)) +
+        "," + jp("state", js(sess.state)) +
+        "," + jp("writer_epoch", sess.writer_epoch.to_text()) +
+        "," + jp("created_at_ms", sess.created_at_ms.to_text()) +
+        "," + jp("updated_at_ms", sess.updated_at_ms.to_text()) + "}"
+
+pub class CsOperationsLogV1:
+    ops: [CsOperationRecordV1]
+    events: [CsEventRecordV1]
+    sessions: [CsSessionBindingV1]
+    next_event_id: i64
+    next_session_id: i64
+    max_ops: i64
+    max_events: i64
+    max_sessions: i64
+
+    static fn new() -> CsOperationsLogV1:
+        CsOperationsLogV1(
+            ops: [],
+            events: [],
+            sessions: [],
+            next_event_id: 1,
+            next_session_id: 1,
+            max_ops: 512,
+            max_events: 1024,
+            max_sessions: 256
+        )
+
+    me record_operation(
+        op_id: text,
+        kind: text,
+        target_id: text,
+        owner_id: text,
+        state: text,
+        reason: text,
+        now_ms: i64
+    ) -> CsOperationRecordV1:
+        val rec = CsOperationRecordV1(
+            op_id: op_id,
+            kind: kind,
+            target_id: target_id,
+            owner_id: owner_id,
+            state: state,
+            reason: _sanitize_event_summary(reason),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms
+        )
+        var i: i64 = 0
+        while i < self.ops.len():
+            if self.ops[i].op_id == op_id:
+                var updated = rec
+                updated.created_at_ms = self.ops[i].created_at_ms
+                self.ops[i] = updated
+                return updated
+            i = i + 1
+        if self.ops.len() >= self.max_ops:
+            var trimmed: [CsOperationRecordV1] = []
+            var k: i64 = 1
+            while k < self.ops.len():
+                trimmed.push(self.ops[k])
+                k = k + 1
+            self.ops = trimmed
+        self.ops.push(rec)
+        rec
+
+    me update_operation(op_id: text, state: text, reason: text, now_ms: i64) -> bool:
+        val safe_reason = _sanitize_event_summary(reason)
+        var i: i64 = 0
+        while i < self.ops.len():
+            if self.ops[i].op_id == op_id:
+                var op = self.ops[i]
+                op.state = state
+                op.reason = safe_reason
+                op.updated_at_ms = now_ms
+                self.ops[i] = op
+                return true
+            i = i + 1
+        false
+
+    fn find_operation(self, op_id: text) -> CsOperationRecordV1?:
+        for op in self.ops:
+            if op.op_id == op_id:
+                return Some(op)
+        None
+
+    me emit_event(
+        event_type: text,
+        operation_id: text,
+        target_id: text,
+        host_id: text,
+        summary: text,
+        now_ms: i64
+    ) -> CsEventRecordV1:
+        val ev_id = self.next_event_id
+        self.next_event_id = self.next_event_id + 1
+        val ev = CsEventRecordV1(
+            event_id: ev_id,
+            event_type: event_type,
+            operation_id: operation_id,
+            target_id: target_id,
+            host_id: host_id,
+            summary: _sanitize_event_summary(summary),
+            timestamp_ms: now_ms
+        )
+        if self.events.len() >= self.max_events:
+            var trimmed: [CsEventRecordV1] = []
+            var k: i64 = 1
+            while k < self.events.len():
+                trimmed.push(self.events[k])
+                k = k + 1
+            self.events = trimmed
+        self.events.push(ev)
+        ev
+
+    fn events_since(self, since_id: i64) -> [CsEventRecordV1]:
+        var out: [CsEventRecordV1] = []
+        for ev in self.events:
+            if ev.event_id > since_id:
+                out.push(ev)
+        out
+
+    fn events_json(self, since_id: i64) -> text:
+        val items = self.events_since(since_id)
+        var encoded: [text] = []
+        var last_id: i64 = since_id
+        for ev in items:
+            encoded.push(cs_event_json_v1(ev))
+            if ev.event_id > last_id:
+                last_id = ev.event_id
+        jo2(
+            jp("last_event_id", last_id.to_text()),
+            jp("events", ja(encoded))
+        )
+
+    fn events_sse(self, since_id: i64) -> text:
+        val items = self.events_since(since_id)
+        var out = ""
+        for ev in items:
+            out = out + "id: " + ev.event_id.to_text() + "\n" +
+                "event: " + ev.event_type + "\n" +
+                "data: " + cs_event_json_v1(ev) + "\n\n"
+        out
+
+    me create_session(
+        owner_id: text,
+        host_id: text,
+        account_id: text,
+        profile_generation: i64,
+        model: text,
+        workspace_id: text,
+        permission_profile: text,
+        now_ms: i64
+    ) -> Result<CsSessionBindingV1, text>:
+        if owner_id.trim() == "":
+            return Err("bad-request:session_owner_required")
+        if account_id.trim() == "":
+            return Err("bad-request:session_account_required")
+        val sess_id = "sess_" + self.next_session_id.to_text()
+        self.next_session_id = self.next_session_id + 1
+        val eff_host = if host_id.trim() == "": "local" else: host_id.trim()
+        val eff_ws = if workspace_id.trim() == "": "default" else: workspace_id.trim()
+        val eff_perm = if permission_profile.trim() == "": "confirm-writes" else: permission_profile.trim()
+        val sess = CsSessionBindingV1(
+            session_id: sess_id,
+            owner_id: owner_id.trim(),
+            host_id: eff_host,
+            account_id: account_id.trim(),
+            profile_generation: profile_generation,
+            model: model.trim(),
+            workspace_id: eff_ws,
+            permission_profile: eff_perm,
+            state: "active",
+            writer_epoch: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms
+        )
+        if self.sessions.len() >= self.max_sessions:
+            var trimmed: [CsSessionBindingV1] = []
+            var k: i64 = 1
+            while k < self.sessions.len():
+                trimmed.push(self.sessions[k])
+                k = k + 1
+            self.sessions = trimmed
+        self.sessions.push(sess)
+        Ok(sess)
+
+    fn find_session(self, session_id: text) -> CsSessionBindingV1?:
+        for sess in self.sessions:
+            if sess.session_id == session_id:
+                return Some(sess)
+        None
+
+    me resume_session(
+        session_id: text,
+        caller_id: text,
+        is_admin: bool,
+        current_gen: i64,
+        account_authed: bool,
+        now_ms: i64
+    ) -> Result<CsSessionBindingV1, text>:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].session_id == session_id:
+                var sess = self.sessions[i]
+                if sess.owner_id != caller_id and not is_admin:
+                    return Err("forbidden:session_owner_mismatch:" + session_id)
+                if sess.state == "cancelled":
+                    return Err("conflict:session_cancelled:" + session_id)
+                if current_gen != sess.profile_generation or not account_authed:
+                    return Err("conflict:reauth_required:profile_generation_changed_or_unauthenticated")
+                sess.writer_epoch = sess.writer_epoch + 1
+                sess.state = "resumed"
+                sess.updated_at_ms = now_ms
+                self.sessions[i] = sess
+                return Ok(sess)
+            i = i + 1
+        Err("not-found:session_not_found:" + session_id)
+
+    me cancel_session(
+        session_id: text,
+        caller_id: text,
+        is_admin: bool,
+        now_ms: i64
+    ) -> Result<CsSessionBindingV1, text>:
+        var i: i64 = 0
+        while i < self.sessions.len():
+            if self.sessions[i].session_id == session_id:
+                var sess = self.sessions[i]
+                if sess.owner_id != caller_id and not is_admin:
+                    return Err("forbidden:session_owner_mismatch:" + session_id)
+                sess.state = "cancelled"
+                sess.updated_at_ms = now_ms
+                self.sessions[i] = sess
+                return Ok(sess)
+            i = i + 1
+        Err("not-found:session_not_found:" + session_id)
+
+export CsOperationRecordV1, CsEventRecordV1, CsSessionBindingV1, CsOperationsLogV1
+export cs_operation_json_v1, cs_event_json_v1, cs_session_json_v1

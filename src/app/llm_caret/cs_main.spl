@@ -120,6 +120,7 @@ use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.cli.cli_util.{get_cli_args}
 use app.llm_caret.cs_options.{cs_option_takes_value, cs_unknown_option}
 use std.io_runtime.{env_get, time_now_unix_micros, time_now_monotonic_ms}
+use std.common.crypto.sha256.{sha256_text}
 
 const CS_DEFAULT_SESSION: text = "caret"
 const _CS_MIN_COLS: i64 = 40
@@ -251,6 +252,7 @@ fn cs_a2ui_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
 var _cs_auth_ide_host: IdeA2uiHost? = None
 var _cs_auth_a2ui_mounted: bool = false
 var _cs_auth_selected_sub_id: text = ""
+var _cs_auth_a2ui_boot_secret: text = ""
 
 fn _cs_ensure_sub_store() -> Result<bool, text>:
     cs_wf_ensure_sub_store()
@@ -357,8 +359,12 @@ fn _cs_ensure_auth_surface_synced(now_ms: i64) -> Result<IdeA2uiHost, text>:
             _cs_auth_a2ui_mounted = false
             IdeA2uiHost.create()
     if not _cs_auth_a2ui_mounted:
+        if _cs_auth_a2ui_boot_secret == "":
+            _cs_auth_a2ui_boot_secret = sha256_text(
+                "caret-auth-boot|" + time_now_unix_micros().to_text() + "|" + now_ms.to_text()
+            )
         val _m = caret_auth_a2ui_mount_into_ide_host(
-            host, "caret.auth", "local_operator", "caret_auth_local_secret_2026", now_ms
+            host, "caret.auth", "local_operator", _cs_auth_a2ui_boot_secret, now_ms
         )?
         _cs_auth_a2ui_mounted = true
     val _tree = caret_auth_a2ui_sync(host, "caret.auth", cs_wf_sub_store_snapshot(), cs_wf_login_agent_snapshot(), cs_wf_auth_scope())?
