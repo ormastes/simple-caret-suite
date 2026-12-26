@@ -281,7 +281,9 @@ fn _gh_pub_fixture_v2(file_count: i64 = 1) -> ScvGatewayPublishFixtureV2:
         base_ref: "refs/heads/main", allow_prepare: true, allow_reconcile: true,
         allow_topic_publish: false, allow_landing_reconcile: false,
         allow_landing_observation_write: false, landing_request_budget: 12u64,
-        allow_overlay_base_tree: false)
+        allow_overlay_base_tree: false,
+        allow_topic_enqueue: false, require_ci_approval: false,
+        ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
     val scope = ScvDraftBlobAdmittedScopeV1(repository_id: "repo-42",
         principal_id: "scv-service", can_read: true, can_write: true)
     val request = ScvGatewayGithubPublishRequestV2(repository_id: "repo-42",
@@ -345,7 +347,9 @@ fn _gh_pub_worker_v2(gh_port: text, packed: text) -> i64:
         principal_id: "scv-service", base_ref: "refs/heads/main",
         allow_prepare: true, allow_reconcile: true, allow_topic_publish: false,
         allow_landing_reconcile: false, allow_landing_observation_write: false,
-        landing_request_budget: 12u64, allow_overlay_base_tree: false)
+        landing_request_budget: 12u64, allow_overlay_base_tree: false,
+        allow_topic_enqueue: false, require_ci_approval: false,
+        ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
     val scope = ScvDraftBlobAdmittedScopeV1(repository_id: "repo-42",
         principal_id: "scv-service", can_read: true, can_write: true)
     val request = ScvGatewayGithubPublishRequestV2(repository_id: "repo-42",
@@ -539,6 +543,7 @@ describe "SCV GitHub gateway publication preparation v2":
         expect(digest.len()).to_equal(64)
         var policy = fixture.policy
         policy.allow_topic_publish = true
+        policy.allow_topic_enqueue = true
         step("Authenticate the prepared identity before acknowledging queue admission")
         val empty = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
         expect(empty.queue.jobs.len()).to_equal(0)
@@ -652,6 +657,7 @@ describe "SCV GitHub gateway publication preparation v2":
             fixture.request, bare_read, \: false).unwrap()
         var policy = fixture.policy
         policy.allow_topic_publish = true
+        policy.allow_topic_enqueue = true
         val gateway = ScvGatewayConfigV1(repository: policy.repository.repository_id,
             listen_host: "127.0.0.1", listen_port: 0, bearer_token_env: "SCV_TEST_TOKEN", github: policy.github)
         val token = "abcdefghijklmnopqrstuvwxyz012345"
@@ -728,6 +734,7 @@ describe "SCV GitHub gateway publication preparation v2":
             fixture.request, bare_read, \: false).unwrap()
         var policy = fixture.policy
         policy.allow_topic_publish = true
+        policy.allow_topic_enqueue = true
         val restored = scv_gateway_github_publish_restore_outbox_request_v2(policy, fixture.scope,
             fixture.request.request_id, prepared.content_sha256).unwrap()
         expect(restored.files.len()).to_equal(257)
@@ -742,6 +749,7 @@ describe "SCV GitHub gateway publication preparation v2":
             fixture.request, bare_read, \: false).unwrap()
         var policy = fixture.policy
         policy.allow_topic_publish = true
+        policy.allow_topic_enqueue = true
         val initial = scv_gateway_queue_store_open_v1(fixture.source).unwrap()
         val admitted = scv_gateway_queue_store_enqueue_v1(policy, fixture.scope, fixture.request,
             prepared.content_sha256, initial.head, 1).unwrap()
@@ -773,6 +781,7 @@ describe "SCV GitHub gateway publication preparation v2":
         val digest = _gh_pub_parse_kv_v2(raw_res)["sha"] ?? ""
         var policy = fixture.policy
         policy.allow_topic_publish = true
+        policy.allow_topic_enqueue = true
         val restored = scv_gateway_github_publish_restore_outbox_request_v2(policy, fixture.scope,
             fixture.request.request_id, digest).unwrap()
         expect(restored.candidate_commit_bytes).to_equal(fixture.request.candidate_commit_bytes)

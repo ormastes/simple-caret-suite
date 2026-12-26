@@ -2,7 +2,7 @@
 use app.scv.db.local_store.{db_store_read, db_store_commit_strict, db_store_commit_strict_guarded}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
-    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_outbox_identity_v2}
+    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_enqueue_identity_v2}
 use app.scv.gateway_publish_queue_v1.*
 use std.common.crypto.sha256.{sha256_text}
 
@@ -39,7 +39,7 @@ fn _queue_store_commit_v1(root: text, expected_head: text,
 pub fn scv_gateway_queue_store_enqueue_v1(policy: ScvGatewayGithubPublishPolicyV2,
         scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
         content_sha256: text, expected_head: text, now: i64) -> Result<ScvGatewayPublishQueueViewV1, text>:
-    val prepared = scv_gateway_github_publish_outbox_identity_v2(policy, scope, request, content_sha256)?
+    val prepared = scv_gateway_github_publish_enqueue_identity_v2(policy, scope, request, content_sha256)?
     val view = scv_gateway_queue_store_open_v1(policy.source_root)?
     if view.head != expected_head: return Err("SCVDB_STORE_HEAD_ADVANCED")
     val next = scv_gateway_queue_enqueue_v1(view.queue, prepared, now)?

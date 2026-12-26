@@ -1,0 +1,96 @@
+# CLI owner for SCV CI boundary inspection and isolated offline restore.
+# No network access and no inline credentials.
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_ci_boundary_v1.{scv_ci_id_valid_v1, scv_ci_pipeline_status_encode_v1}
+use app.scv.gateway_ci_store_v1.{scv_ci_status_load_v1, scv_ci_store_restore_isolated_v1}
+
+@allow(primitive_api)  # CLI process exit status ABI
+pub struct ScvGatewayCiCommandResultV1:
+    exit_code: i64
+    output: text
+
+fn _ci_cmd_result_v1(code: i64, status: text, detail: text) -> ScvGatewayCiCommandResultV1:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "command": SdnValue.String("scv.gateway.ci"),
+        "status": SdnValue.String(status),
+        "detail": SdnValue.String(detail),
+        "publication": SdnValue.String("not_acceptance")
+    }
+    ScvGatewayCiCommandResultV1(exit_code: code, output: sdn_encode_canonical(SdnValue.Dict(fields)))
+
+fn _ci_cmd_clock_seconds_v1() -> i64:
+    val micros = time_sample_unix_micros_or_failure()
+    if micros < 0: return -1
+    micros / 1000000
+
+pub fn scv_gateway_ci_command_help_v1() -> text:
+    "scv gateway ci status --repository <id> --principal <id> --operation-id <id> [--local-store <dir>] [--store-root <dir>] [--queue-root <dir>] [--upstream-reachable]; scv gateway ci restore-verify --repository <id> --principal <id> --operation-id <id> --src-store <dir> --dst-store <dir> [--src-queue <dir>] [--dst-queue <dir>]"
+
+pub fn scv_gateway_ci_command_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
+    if args.len() == 0 or (args.len() == 1 and (args[0] == "--help" or args[0] == "help")):
+        return _ci_cmd_result_v1(0, "usage", scv_gateway_ci_command_help_v1())
+    val op = args[0]
+    if op != "status" and op != "restore-verify":
+        return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    var values: Dict<text, text> = {}
+    var upstream_reachable = false
+    var index = 1
+    val valued = [
+        "--repository", "--principal", "--operation-id",
+        "--local-store", "--store-root", "--queue-root",
+        "--src-store", "--dst-store", "--src-queue", "--dst-queue"
+    ]
+    while index < args.len():
+        val flag = args[index]
+        if op == "status" and flag == "--upstream-reachable" and not upstream_reachable:
+            upstream_reachable = true
+            index = index + 1
+        elif valued.contains(flag) and not values.contains_key(flag) and index + 1 < args.len():
+            if args[index + 1] == "":
+                return _ci_cmd_result_v1(1, "invalid_request", "Empty argument for " + flag)
+            values[flag] = args[index + 1]
+            index = index + 2
+        else:
+            return _ci_cmd_result_v1(1, "invalid_request", "Unknown, missing, or duplicate CI argument: " + flag)
+    for req in ["--repository", "--principal", "--operation-id"]:
+        if not values.contains_key(req):
+            return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    val repo = values["--repository"]
+    val principal = values["--principal"]
+    val op_id = values["--operation-id"]
+    if not scv_ci_id_valid_v1(repo) or not scv_ci_id_valid_v1(principal) or not scv_ci_id_valid_v1(op_id):
+        return _ci_cmd_result_v1(1, "invalid_request", "Invalid repository, principal, or operation ID")
+    val now = _ci_cmd_clock_seconds_v1()
+    if now < 0:
+        return _ci_cmd_result_v1(1, "clock_unavailable", "Host clock sample unavailable")
+    if op == "status":
+        val scope = ScvDraftBlobAdmittedScopeV1(repository_id: repo, principal_id: principal,
+            can_read: true, can_write: false)
+        match scv_ci_status_load_v1(
+                values["--local-store"] ?? "", values["--store-root"] ?? "",
+                values["--queue-root"] ?? "", scope, op_id, upstream_reachable, now):
+            case Ok(status):
+                return ScvGatewayCiCommandResultV1(exit_code: 0,
+                    output: scv_ci_pipeline_status_encode_v1(status))
+            case Err(reason):
+                return _ci_cmd_result_v1(1, "status_failed", reason)
+    for req in ["--src-store", "--dst-store"]:
+        if not values.contains_key(req):
+            return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
+    val scope = ScvDraftBlobAdmittedScopeV1(repository_id: repo, principal_id: principal,
+        can_read: true, can_write: true)
+    match scv_ci_store_restore_isolated_v1(
+            values["--src-store"], values["--dst-store"],
+            values["--src-queue"] ?? "", values["--dst-queue"] ?? "",
+            scope, op_id, now):
+        case Ok(status):
+            ScvGatewayCiCommandResultV1(exit_code: 0,
+                output: scv_ci_pipeline_status_encode_v1(status))
+        case Err(reason):
+            _ci_cmd_result_v1(1, "restore_failed", reason)
+
+export ScvGatewayCiCommandResultV1, scv_gateway_ci_command_help_v1, scv_gateway_ci_command_v1

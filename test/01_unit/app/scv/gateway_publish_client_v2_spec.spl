@@ -302,7 +302,9 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
             principal_id: "scv-service", base_ref: "refs/heads/main",
             allow_prepare: true, allow_reconcile: true, allow_topic_publish: false,
             allow_landing_reconcile: false, allow_landing_observation_write: false,
-            landing_request_budget: 12u64, allow_overlay_base_tree: false)
+            landing_request_budget: 12u64, allow_overlay_base_tree: false,
+            allow_topic_enqueue: false, require_ci_approval: false,
+            ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
         val denied_resp = scv_gateway_publish_handle_v2(gw, denied_pol, tok, http, ok_read, \: false)
         expect(denied_resp.status).to_equal(HttpStatus.Forbidden)
 
@@ -311,7 +313,9 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
             principal_id: "scv-service", base_ref: "refs/heads/main",
             allow_prepare: true, allow_reconcile: true, allow_topic_publish: false,
             allow_landing_reconcile: false, allow_landing_observation_write: false,
-            landing_request_budget: 12u64, allow_overlay_base_tree: true)
+            landing_request_budget: 12u64, allow_overlay_base_tree: true,
+            allow_topic_enqueue: false, require_ci_approval: false,
+            ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
         val allowed_resp = scv_gateway_publish_handle_v2(gw, allowed_pol, tok, http, ok_read, \: false)
         expect(allowed_resp.status).to_equal(HttpStatus.Ok)
         expect(allowed_resp.body).to_contain("export_prepared")

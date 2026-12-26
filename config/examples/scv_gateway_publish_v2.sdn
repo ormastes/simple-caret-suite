@@ -18,7 +18,9 @@ base_ref: "refs/heads/main"
 allow_prepare: true
 allow_reconcile: true
 allow_topic_publish: true
+allow_topic_enqueue: false
 allow_landing_reconcile: false
 allow_landing_observation_write: false
 landing_request_budget: 12
 allow_overlay_base_tree: false
+require_ci_approval: false

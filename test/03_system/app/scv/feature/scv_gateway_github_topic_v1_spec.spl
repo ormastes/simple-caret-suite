@@ -203,7 +203,9 @@ fn _topic_gw_landing_worker_v1(gh_port: text, packed: text) -> i64:
         base_ref: "refs/heads/main", allow_prepare: true, allow_reconcile: true,
         allow_topic_publish: true, allow_landing_reconcile: true,
         allow_landing_observation_write: true, landing_request_budget: 12u64,
-        allow_overlay_base_tree: false)
+        allow_overlay_base_tree: false,
+        allow_topic_enqueue: false, require_ci_approval: false,
+        ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
     val gw = ScvGatewayConfigV1(repository: "repo-42", listen_host: "127.0.0.1",
         listen_port: 24321, bearer_token_env: "SCV_TEST_TOKEN", github: gh)
     val files = [DbGitCandidateFile(path: "state/topic.sdn", content: "version: 1\nvalue: topic\n")]
@@ -360,7 +362,9 @@ fn _topic_landing_worker_v1(gh_port: text, packed: text) -> i64:
         base_ref: "refs/heads/main", allow_prepare: true, allow_reconcile: true,
         allow_topic_publish: true, allow_landing_reconcile: allow_reconcile,
         allow_landing_observation_write: allow_obs_write, landing_request_budget: budget,
-        allow_overlay_base_tree: false)
+        allow_overlay_base_tree: false,
+        allow_topic_enqueue: false, require_ci_approval: false,
+        ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
     val scope = ScvDraftBlobAdmittedScopeV1(repository_id: "repo-42",
         principal_id: "scv-service", can_read: true, can_write: true)
     val content = if mutate_content: "version: 1\nvalue: changed\n" else: "version: 1\nvalue: topic\n"
@@ -469,7 +473,9 @@ fn _topic_base_fixture_v1() -> TopicTransportFixtureV1:
         principal_id: "scv-service", base_ref: "refs/heads/main", allow_prepare: true,
         allow_reconcile: true, allow_topic_publish: true, allow_landing_reconcile: true,
         allow_landing_observation_write: true, landing_request_budget: 12u64,
-        allow_overlay_base_tree: false)
+        allow_overlay_base_tree: false,
+        allow_topic_enqueue: false, require_ci_approval: false,
+        ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
     val scope = ScvDraftBlobAdmittedScopeV1(repository_id: "repo-42",
         principal_id: "scv-service", can_read: true, can_write: true)
     val files = [DbGitCandidateFile(path: "state/topic.sdn",

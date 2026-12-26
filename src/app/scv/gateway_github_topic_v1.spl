@@ -10,6 +10,7 @@ use app.scv.gateway_github_v1.{ScvGithubReadPolicyV1, ScvGithubReadRequestV1,
     scv_gateway_github_read_live_v1}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
     ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_candidate_for_outbox_v2,
+    scv_gateway_github_publish_release_identity_ok_v2,
     scv_gateway_github_topic_ref_v2}
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.encode.{sdn_encode_canonical}
@@ -72,6 +73,7 @@ fn _scv_gh_topic_scope_v1(policy: ScvGatewayGithubPublishPolicyV2,
         return Err("SCV_GH_TOPIC_SCOPE")
     if not scope.can_write or not policy.allow_topic_publish:
         return Err("SCV_GH_TOPIC_WRITE_DENIED")
+    scv_gateway_github_publish_release_identity_ok_v2(policy, scope)?
     if not _scv_gh_topic_request_id_v1(request.request_id):
         return Err("SCV_GH_TOPIC_REQUEST")
     Ok(true)

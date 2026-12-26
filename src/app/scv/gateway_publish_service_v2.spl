@@ -13,7 +13,9 @@ use app.scv.db.git_candidate.{DbGitCandidateFile}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
     ScvGatewayGithubPublishRequestV2, ScvGatewayGithubPublishResultV2,
     scv_gateway_github_publish_policy_validate_v2,
+    scv_gateway_github_publish_release_identity_ok_v2,
     scv_gateway_github_publish_prepare_v2, scv_gateway_github_publish_reconcile_v2}
+use app.scv.gateway_ci_store_v1.{scv_ci_verify_release_gate_from_store_v1}
 use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicResultV1,
     scv_gateway_github_topic_publish_live_v1}
 use app.scv.gateway_github_landing_v1.{ScvGatewayGithubLandingPortV1,
@@ -182,12 +184,14 @@ fn _scv_gateway_landing_result_wire_v2(result: ScvGatewayGithubLandingResultV1) 
 
 fn _scv_gateway_publish_handler_scope_v2(policy: ScvGatewayGithubPublishPolicyV2,
         method: text) -> ScvDraftBlobAdmittedScopeV1:
-    val read_allowed = if method == "publish" or method == "topic-enqueue": policy.allow_topic_publish else:
-        if method == "landing-reconcile": policy.allow_landing_reconcile else:
-            if method == "reconcile": policy.allow_reconcile else: policy.allow_prepare
-    val write_allowed = if method == "publish" or method == "topic-enqueue": policy.allow_topic_publish else:
-        if method == "landing-reconcile": policy.allow_landing_observation_write else:
-            method == "prepare" and policy.allow_prepare
+    val read_allowed = if method == "topic-enqueue": policy.allow_topic_enqueue else:
+        if method == "publish": policy.allow_topic_publish else:
+            if method == "landing-reconcile": policy.allow_landing_reconcile else:
+                if method == "reconcile": policy.allow_reconcile else: policy.allow_prepare
+    val write_allowed = if method == "topic-enqueue": policy.allow_topic_enqueue else:
+        if method == "publish": policy.allow_topic_publish else:
+            if method == "landing-reconcile": policy.allow_landing_observation_write else:
+                method == "prepare" and policy.allow_prepare
     ScvDraftBlobAdmittedScopeV1(repository_id: policy.repository.repository_id,
         principal_id: policy.principal_id,
         can_read: read_allowed, can_write: write_allowed)
@@ -213,6 +217,8 @@ fn _scv_gateway_publish_request_v2(config: ScvGatewayConfigV1,
 fn _scv_gateway_publish_status_v2(reason: text) -> HttpStatus:
     if reason == "SCV_GH_PUBLISH_WRITE_DENIED" or reason == "SCV_GH_PUBLISH_READ_DENIED" or reason == "SCV_GH_PUBLISH_SCOPE" or
        reason == "SCV_GH_PUBLISH_OVERLAY_DENIED" or
+       reason == "SCV_GH_PUBLISH_TOPIC_ENQUEUE_DENIED" or reason == "SCV_GH_PUBLISH_RELEASE_IDENTITY_DENIED" or
+       reason.starts_with("SCV_CI_GATE_") or
        reason == "SCV_GH_TOPIC_WRITE_DENIED" or reason == "SCV_GH_TOPIC_SCOPE" or reason == "SCV_GH_TOPIC_REMOTE_DENIED":
         return HttpStatus.Forbidden
     if reason == "SCV_GH_LANDING_DENIED" or reason == "SCV_GH_LANDING_SCOPE" or
@@ -240,8 +246,8 @@ pub fn scv_gateway_publish_queue_admission_error_v2(reason: text) -> HttpRespons
 # the existing publisher; no transport callback or Git mutation is invoked.
 fn _scv_gateway_publish_queue_enqueue_v2(policy: ScvGatewayGithubPublishPolicyV2,
         wire: _ScvGatewayPublishWireV2, lease_held: fn() -> bool, clock_micros: fn() -> i64) -> HttpResponse:
-    if not policy.allow_topic_publish:
-        return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_topic_publish_denied")
+    if not policy.allow_topic_enqueue:
+        return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_topic_enqueue_denied")
     if lease_held():
         return _scv_gateway_publish_error_v2(HttpStatus.Conflict, "gateway_queue_writer_busy")
     val scope = _scv_gateway_publish_handler_scope_v2(policy, "topic-enqueue")
@@ -302,6 +308,21 @@ pub fn scv_gateway_publish_handle_with_queue_clock_v2(config: ScvGatewayConfigV1
         if not policy.allow_topic_publish:
             return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_topic_publish_denied")
         val scope = _scv_gateway_publish_handler_scope_v2(policy, "publish")
+        match scv_gateway_github_publish_release_identity_ok_v2(policy, scope):
+            case Ok(_): pass
+            case Err(_):
+                return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_release_identity_denied")
+        if policy.require_ci_approval:
+            val micros = clock_micros()
+            if micros < 0:
+                return _scv_gateway_publish_error_v2(HttpStatus.ServiceUnavailable, "gateway_clock_unavailable")
+            match scv_ci_verify_release_gate_from_store_v1(policy.outbox_root, scope,
+                    wire.request.request_id, wire.request.repository_id, wire.request.base_ref,
+                    wire.request.expected_base_head, wire.request.files, wire.request.candidate_oid,
+                    policy.ci_policy_version, policy.trusted_approvers, micros / 1000000):
+                case Ok(_): pass
+                case Err(_):
+                    return _scv_gateway_publish_error_v2(HttpStatus.Forbidden, "gateway_ci_approval_required")
         match scv_gateway_github_topic_publish_live_v1(policy, scope, wire.request,
                 wire.content_sha256, lease_held):
             case Ok(value):

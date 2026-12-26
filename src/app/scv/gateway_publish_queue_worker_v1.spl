@@ -2,7 +2,9 @@
 # the service owner. No credential loading, network configuration or retry loop
 # exists here; the established topic owner supplies the only transport.
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
-    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_restore_outbox_request_v2}
+    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_release_identity_ok_v2,
+    scv_gateway_github_publish_restore_outbox_request_v2}
+use app.scv.gateway_ci_store_v1.{scv_ci_verify_release_gate_from_store_v1}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
 use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicPortV1, ScvGithubTopicRefObservationV1,
     scv_gateway_github_topic_publish_observed_v1, scv_gateway_github_topic_record_queue_observation_v1}
@@ -79,6 +81,9 @@ pub fn scv_gateway_queue_worker_tick_scoped_v1(root: text, expected_head: text, 
        not binding.scope.can_write or not binding.policy.allow_topic_publish or
        (job.state == "lease_reconcile" and not binding.policy.allow_reconcile):
         return _queue_worker_finish_v1(root, job, clock, "denied", "", "", 0)
+    match scv_gateway_github_publish_release_identity_ok_v2(binding.policy, binding.scope):
+        case Ok(_): pass
+        case Err(_): return _queue_worker_finish_v1(root, job, clock, "denied", "", "", 0)
     val request = match scv_gateway_github_publish_restore_outbox_request_v2(binding.policy,
             binding.scope, job.request_id, job.content_sha256):
         case Ok(value): value
@@ -111,6 +116,15 @@ pub fn scv_gateway_queue_worker_tick_scoped_v1(root: text, expected_head: text, 
         else:
             "conflict"
         return _queue_worker_observation_v1(root, job, binding, request, observed, clock, outcome, retry_delay)
+    # Revalidate CI and scoped approval at publication time before any write.
+    if binding.policy.require_ci_approval:
+        match scv_ci_verify_release_gate_from_store_v1(binding.policy.outbox_root,
+                binding.scope, request.request_id, request.repository_id,
+                request.base_ref, request.expected_base_head, request.files,
+                request.candidate_oid, binding.policy.ci_policy_version,
+                binding.policy.trusted_approvers, clock()):
+            case Ok(_): pass
+            case Err(_): return _queue_worker_finish_v1(root, job, clock, "denied", "", "", 0)
     # The topic owner retains candidate reconstruction, exact repo/ref checks
     # and guarded empty-ref create. Any failed/unknown result is ambiguous;
     # never schedule another write before reconciliation.

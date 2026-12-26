@@ -1,0 +1,453 @@
+# @req REQ-SCV-CI-BOUNDARY-001 REQ-SCV-CI-BOUNDARY-002 REQ-SCV-CI-BOUNDARY-003
+# @req G03 G04 G05 G07
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{dir_create, dir_remove_all, file_write_bytes, file_delete,
+    directory_fsync, process_run_bounded}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.env.variables.{env_set, env_unset}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_exists}
+use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpStatus, HttpMethod}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitCandidateRequest,
+    db_git_candidate_prepare, db_git_candidate_commit_bytes, db_git_candidate_cleanup}
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
+use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
+    ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
+    ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_prepare_v2}
+use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicPortV1,
+    ScvGithubTopicRefObservationV1, scv_gateway_github_topic_git_create_v1}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_publish_service_v2.{scv_gateway_publish_request_encode_v2,
+    scv_gateway_publish_handle_with_queue_clock_v2}
+use app.scv.gateway_publish_queue_store_v1.{scv_gateway_queue_store_open_v1,
+    scv_gateway_queue_store_enqueue_v1}
+use app.scv.gateway_publish_queue_worker_v1.{ScvGatewayQueueWorkerBindingV1,
+    scv_gateway_queue_worker_tick_v1}
+use app.scv.gateway_github_landing_v1.{scv_gateway_github_landing_live_port_v1}
+use app.scv.gateway_commands_v1.{scv_gateway_command_v1}
+use app.scv.gateway_ci_boundary_v1.{ScvCiRunLimitsV1, scv_ci_submission_build_v1}
+use app.scv.gateway_ci_store_v1.{
+    scv_ci_local_pending_save_v1, scv_ci_local_pending_load_v1,
+    scv_ci_intake_admit_v1, scv_ci_intake_load_verified_submission_v1,
+    scv_ci_approval_grant_v1, scv_ci_status_load_v1,
+    scv_ci_store_restore_isolated_v1
+}
+use app.scv.gateway_ci_runner_v1.{
+    ScvCiCheckSpecV1, ScvCiCheckExecutorV1, ScvCiStageOutcomeV1,
+    scv_ci_process_executor_v1, scv_ci_run_intake_v1
+}
+
+struct CiSysFixture:
+    root: text
+    local_store: text
+    a_store: text
+    restore_store: text
+    source: text
+    restore_queue: text
+    remote: text
+    scratch: text
+    ci_scratch: text
+    base_head: text
+    candidate_oid: text
+    raw_commit: text
+    files: [DbGitCandidateFile]
+    gateway: ScvGatewayConfigV1
+    policy: ScvGatewayGithubPublishPolicyV2
+    scope: ScvDraftBlobAdmittedScopeV1
+    request: ScvGatewayGithubPublishRequestV2
+    token: text
+
+fn _ci_sys_git(repo: text, args: [text]) -> text:
+    val prefix = ["--no-replace-objects", "-C", repo, "-c", "core.hooksPath=/dev/null",
+        "-c", "commit.gpgsign=false", "-c", "user.name=SCV CI Test",
+        "-c", "user.email=scv-ci@invalid"]
+    val (stdout, _stderr, code) = process_run_bounded("git", prefix + args, 30000, 65536)
+    expect(code).to_equal(0)
+    stdout.trim()
+
+fn _ci_sys_fixture(prefix: text, op_id: text) -> CiSysFixture:
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, prefix)
+    val local_store = root + "/local-store"
+    val a_store = root + "/a-store"
+    val restore_store = root + "/restore-store"
+    val source = root + "/source"
+    val restore_queue = root + "/restore-queue"
+    val remote = root + "/authority.git"
+    val scratch = root + "/scratch"
+    val ci_scratch = root + "/ci-scratch"
+    for d in [local_store, a_store, restore_store, source, restore_queue, remote, scratch, ci_scratch]:
+        expect(dir_create(d, true)).to_equal(true)
+        expect(directory_fsync(d)).to_equal(true)
+    expect(directory_fsync(root)).to_equal(true)
+    _ci_sys_git(root, ["init", "--bare", "--template=", "--object-format=sha1", remote])
+    _ci_sys_git(root, ["init", "--template=", "--object-format=sha1", source])
+    expect(file_write_bytes(source + "/README.md", text_to_utf8_bytes("base\n"))).to_equal(true)
+    _ci_sys_git(source, ["add", "--", "README.md"])
+    _ci_sys_git(source, ["commit", "-m", "initial base"])
+    val base_head = _ci_sys_git(source, ["rev-parse", "HEAD"])
+    _ci_sys_git(source, ["push", "--no-force", remote, "HEAD:refs/heads/main"])
+
+    val files = [DbGitCandidateFile(path: "src/feature.spl", content: "fn f() -> i64: 42\n")]
+    val creq = DbGitCandidateRequest(source_root: source, remote: remote,
+        scratch_parent: scratch, expected_head: base_head, object_format: "sha1",
+        files: files, message: "SCV CI candidate")
+    val cand = db_git_candidate_prepare(creq, \: false).unwrap()
+    val raw_commit = db_git_candidate_commit_bytes(cand).unwrap()
+    val candidate_oid = cand.candidate_oid
+    db_git_candidate_cleanup(cand).unwrap()
+
+    val repo = ScvGithubRepositoryV1(repository_id: "repo-42", host: "github.com",
+        owner: "simple-org", repository: "simple-repo", github_repository_id: "4242")
+    val github = ScvGithubReadPolicyV1(allowlist: [repo], timeout_ms: 5000,
+        maximum_response_bytes: 2097152, maximum_blob_bytes: 1048576, maximum_requests: 3u64)
+    val tok = "abcdefghijklmnopqrstuvwxyz012345"
+    val gateway = ScvGatewayConfigV1(repository: "repo-42", listen_host: "127.0.0.1",
+        listen_port: 24321, bearer_token_env: "SCV_GATEWAY_TOKEN", github: github)
+    val policy = ScvGatewayGithubPublishPolicyV2(repository: repo, github: github,
+        remote: remote, source_root: source, scratch_parent: scratch, outbox_root: a_store,
+        principal_id: "scv-service", base_ref: "refs/heads/main",
+        allow_prepare: true, allow_reconcile: true, allow_topic_publish: false,
+        allow_landing_reconcile: false, allow_landing_observation_write: false,
+        landing_request_budget: 12u64, allow_overlay_base_tree: false,
+        allow_topic_enqueue: true, require_ci_approval: true,
+        ci_policy_version: "pol-v1", release_principal_id: "scv-service",
+        trusted_approvers: ["approver-1"])
+    val scope = ScvDraftBlobAdmittedScopeV1(repository_id: "repo-42",
+        principal_id: "scv-service", can_read: true, can_write: true)
+    val request = ScvGatewayGithubPublishRequestV2(repository_id: "repo-42",
+        request_id: op_id, base_ref: "refs/heads/main", expected_base_head: base_head,
+        candidate_oid: candidate_oid, candidate_commit_bytes: raw_commit,
+        files: files, rebuild_message_hint: "SCV CI candidate", tree_mode: "complete")
+    CiSysFixture(root: root, local_store: local_store, a_store: a_store,
+        restore_store: restore_store, source: source, restore_queue: restore_queue,
+        remote: remote, scratch: scratch, ci_scratch: ci_scratch,
+        base_head: base_head, candidate_oid: candidate_oid, raw_commit: raw_commit,
+        files: files, gateway: gateway, policy: policy, scope: scope,
+        request: request, token: tok)
+
+fn _ci_sys_cleanup(fx: CiSysFixture):
+    expect(dir_remove_all(fx.root)).to_equal(true)
+
+fn _ci_sys_limits() -> ScvCiRunLimitsV1:
+    ScvCiRunLimitsV1(timeout_ms: 15000, max_output_bytes: 65536,
+        max_files: 64, max_total_bytes: 1048576,
+        deny_network_egress: true, allow_untrusted_pr: false)
+
+fn _ci_sys_stub_exec(exit_code: i64) -> ScvCiCheckExecutorV1:
+    ScvCiCheckExecutorV1(run_stage: \ws, stage, argv, env_pairs, limits:
+        Ok(ScvCiStageOutcomeV1(stage: stage, exit_code: exit_code,
+            output_sha256: sha256_text("{stage}:{exit_code}"), timed_out: false))
+    )
+
+fn _ci_sys_bare_read(remote: text):
+    \pol, rreq:
+        val (out, _err, code) = process_run_bounded("git",
+            ["--no-replace-objects", "-C", remote, "rev-parse", "--verify", rreq.selector], 30000, 65536)
+        if code != 0: return Err("ref_missing")
+        Ok(ScvGithubReadResultV1(repository_id: pol.allowlist[0].repository_id,
+            github_repository_id: pol.allowlist[0].github_repository_id,
+            kind: ScvGithubReadKindV1.Ref, selector: rreq.selector,
+            oid: out.trim(), tree_oid: "", parents: [], blob: [], requests: 3u64,
+            verification: ScvGithubVerificationV1.RefOidFieldMatched))
+
+fn _ci_sys_bare_topic_port(remote: text) -> ScvGatewayGithubTopicPortV1:
+    ScvGatewayGithubTopicPortV1(
+        read_candidate: _ci_sys_bare_read(remote),
+        read_ref: \pol, selector, blocked:
+            if blocked(): return Err("lease_blocked")
+            val (out, _err, code) = process_run_bounded("git",
+                ["--no-replace-objects", "-C", remote, "rev-parse", "--verify", selector], 30000, 65536)
+            if code != 0:
+                return Ok(ScvGithubTopicRefObservationV1(
+                    repository_id: pol.allowlist[0].repository_id,
+                    github_repository_id: pol.allowlist[0].github_repository_id,
+                    selector: selector, exists: false, oid: ""))
+            Ok(ScvGithubTopicRefObservationV1(
+                repository_id: pol.allowlist[0].repository_id,
+                github_repository_id: pol.allowlist[0].github_repository_id,
+                selector: selector, exists: true, oid: out.trim())),
+        create_ref: scv_gateway_github_topic_git_create_v1
+    )
+
+describe "SCV CI boundary end-to-end (Sky Dive §5 / G03-G07)":
+    it "saves local pending submission, admits idempotently on A, and rejects changed bytes for same ID (G03)":
+        val fx = _ci_sys_fixture("ci-g03-", "op-g03-1")
+        step("Persist local pending submission offline")
+        val sub = scv_ci_submission_build_v1(fx.request.request_id, "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1", fx.files, 100).unwrap()
+        val pending = scv_ci_local_pending_save_v1(fx.local_store, sub, "scv.server.home.arpa", true, 100).unwrap()
+        expect(pending.state).to_equal("pending_upload")
+        expect(scv_ci_local_pending_load_v1(fx.local_store, sub.operation_id).unwrap().content_sha256).to_equal(sub.content_sha256)
+
+        step("Admit on A and retry identical submission after lost reply")
+        val first = scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub, "pol-v1", 101).unwrap()
+        val retry = scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub, "pol-v1", 150).unwrap()
+        expect(retry.intake_id).to_equal(first.intake_id)
+        expect(retry.received_at).to_equal(101)
+        expect(retry.publication).to_equal("not_acceptance")
+
+        step("Reject changed bytes under the same operation ID")
+        val altered = scv_ci_submission_build_v1(fx.request.request_id, "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1",
+            [DbGitCandidateFile(path: "src/feature.spl", content: "fn f() -> i64: 99\n")], 160).unwrap()
+        expect(scv_ci_intake_admit_v1(fx.a_store, fx.scope, altered, "pol-v1", 160).unwrap_err()).to_equal("SCV_CI_INTAKE_CONFLICT")
+        expect(scv_ci_intake_load_verified_submission_v1(fx.a_store, fx.scope, sub.operation_id).unwrap().content_sha256).to_equal(sub.content_sha256)
+        _ci_sys_cleanup(fx)
+
+    it "runs CI in a stripped disposable workspace denying host secrets and cleans up after execution":
+        val fx = _ci_sys_fixture("ci-iso-", "op-iso-1")
+        val sub = scv_ci_submission_build_v1(fx.request.request_id, "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1", fx.files, 100).unwrap()
+        scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub, "pol-v1", 101).unwrap()
+
+        val _ = env_set("GH_TOKEN", "ghp_secret_must_not_leak")
+        val _ = env_set("SSH_AUTH_SOCK", "/tmp/secret-ssh.sock")
+        val _ = env_set("DOCKER_HOST", "unix:///var/run/docker.sock")
+        val check_cmd = ["sh", "-c", "test -f src/feature.spl && test -z \"$GH_TOKEN\" && test -z \"$SSH_AUTH_SOCK\" && test -z \"$DOCKER_HOST\""]
+        val spec = ScvCiCheckSpecV1(toolchain: "sh-check", image_digest: "sha256:local",
+            unit_cmd: check_cmd, integration_cmd: check_cmd, build_cmd: check_cmd)
+        val run_rec = scv_ci_run_intake_v1(fx.a_store, fx.ci_scratch, fx.scope,
+            sub.operation_id, spec, _ci_sys_limits(), scv_ci_process_executor_v1(), 102).unwrap()
+        val _ = env_unset("GH_TOKEN")
+        val _ = env_unset("SSH_AUTH_SOCK")
+        val _ = env_unset("DOCKER_HOST")
+
+        expect(run_rec.result).to_equal("passed")
+        expect(run_rec.unit_passed).to_equal(true)
+        expect(run_rec.integration_passed).to_equal(true)
+        expect(run_rec.build_passed).to_equal(true)
+        expect(run_rec.publication).to_equal("not_acceptance")
+        expect(dir_list(fx.ci_scratch).len()).to_equal(0)
+        _ci_sys_cleanup(fx)
+
+    it "splits enqueue from publish and enforces release identity and CI approval gate at publish time (G04)":
+        val fx = _ci_sys_fixture("ci-g04-", "op-g04-1")
+        val prepared = scv_gateway_github_publish_prepare_v2(fx.policy, fx.scope,
+            fx.request, _ci_sys_bare_read(fx.remote), \: false).unwrap()
+        val enq_body = scv_gateway_publish_request_encode_v2("topic-enqueue",
+            fx.request, prepared.content_sha256).unwrap()
+        val pub_body = scv_gateway_publish_request_encode_v2("publish",
+            fx.request, prepared.content_sha256).unwrap()
+        val enq_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+            headers: [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/sdn")],
+            body: enq_body)
+        val pub_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+            headers: [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/sdn")],
+            body: pub_body)
+        val forbidden_read = \p, r: Err("must not call provider")
+        val lport = scv_gateway_github_landing_live_port_v1()
+
+        step("Enqueue-only policy permits topic-enqueue but denies immediate publish and queue-tick")
+        val enq_ok = scv_gateway_publish_handle_with_queue_clock_v2(fx.gateway, fx.policy,
+            fx.token, enq_http, forbidden_read, lport, \: false, \: 100000000)
+        expect(enq_ok.status).to_equal(HttpStatus.Ok)
+        expect(enq_ok.body).to_contain("not_acceptance")
+        val pub_denied = scv_gateway_publish_handle_with_queue_clock_v2(fx.gateway, fx.policy,
+            fx.token, pub_http, forbidden_read, lport, \: false, \: 100000000)
+        expect(pub_denied.status).to_equal(HttpStatus.Forbidden)
+        expect(pub_denied.body).to_contain("gateway_topic_publish_denied")
+
+        val cfg_path = fx.root + "/enqueue-only.sdn"
+        val cfg_text = "version: 2\nrepository: repo-42\nlisten_host: 127.0.0.1\nlisten_port: 24321\n" +
+            "bearer_token_env: SCV_GATEWAY_TOKEN\ngithub_host: github.com\ngithub_owner: simple-org\n" +
+            "github_repository: simple-repo\ngithub_repository_id: \"4242\"\n" +
+            "remote: \"https://github.com/simple-org/simple-repo\"\n" +
+            "source_root: " + fx.source + "\nscratch_parent: " + fx.scratch + "\noutbox_root: " + fx.a_store + "\n" +
+            "principal_id: scv-service\nbase_ref: refs/heads/main\n" +
+            "allow_prepare: false\nallow_reconcile: false\nallow_topic_publish: false\nallow_topic_enqueue: true\n"
+        expect(file_write_bytes(cfg_path, cfg_text.bytes())).to_equal(true)
+        val tick_denied = scv_gateway_command_v1(["publish", "queue-tick", "--config", cfg_path, "--worker-id", "w-enq"])
+        expect(tick_denied.exit_code).to_equal(1)
+        expect(tick_denied.output).to_contain("gateway_queue_grant_denied")
+
+        step("Publish-only policy denies topic-enqueue")
+        var pub_only = fx.policy
+        pub_only.allow_topic_enqueue = false
+        pub_only.allow_topic_publish = true
+        val enq_denied = scv_gateway_publish_handle_with_queue_clock_v2(fx.gateway, pub_only,
+            fx.token, enq_http, forbidden_read, lport, \: false, \: 100000000)
+        expect(enq_denied.status).to_equal(HttpStatus.Forbidden)
+        expect(enq_denied.body).to_contain("gateway_topic_enqueue_denied")
+
+        step("Direct publish bypass without CI/approval is denied with zero GitHub writes")
+        val no_ci_pub = scv_gateway_publish_handle_with_queue_clock_v2(fx.gateway, pub_only,
+            fx.token, pub_http, forbidden_read, lport, \: false, \: 100000000)
+        expect(no_ci_pub.status).to_equal(HttpStatus.Forbidden)
+        expect(no_ci_pub.body).to_contain("gateway_ci_approval_required")
+
+        step("Worker denies publish when release identity mismatches")
+        var wrong_rel = fx.policy
+        wrong_rel.allow_topic_publish = true
+        wrong_rel.release_principal_id = "other-release-bot"
+        val q0 = scv_gateway_queue_store_open_v1(fx.source).unwrap()
+        val bind_wrong = ScvGatewayQueueWorkerBindingV1(policy: wrong_rel, scope: fx.scope)
+        val wrong_res = scv_gateway_queue_worker_tick_v1(fx.source, q0.head, "w-rel", 60, 1, 5,
+            \r, p: Ok(bind_wrong), \: 120, \: false, _ci_sys_bare_topic_port(fx.remote)).unwrap()
+        expect(wrong_res.state).to_equal("denied")
+        _ci_sys_cleanup(fx)
+
+    it "works offline through CI and approval, publishes once after recovery, and restores isolated root (G05/G07)":
+        val fx = _ci_sys_fixture("ci-g05-", "op-g05-1")
+        val prepared = scv_gateway_github_publish_prepare_v2(fx.policy, fx.scope,
+            fx.request, _ci_sys_bare_read(fx.remote), \: false).unwrap()
+        val sub = scv_ci_submission_build_v1(fx.request.request_id, "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1", fx.files, 100).unwrap()
+        scv_ci_local_pending_save_v1(fx.local_store, sub, "scv.server.home.arpa", true, 100).unwrap()
+        val intake = scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub, "pol-v1", 101).unwrap()
+        val spec = ScvCiCheckSpecV1(toolchain: "stub", image_digest: "sha256:img",
+            unit_cmd: ["true"], integration_cmd: ["true"], build_cmd: ["true"])
+        val ci_run = scv_ci_run_intake_v1(fx.a_store, fx.ci_scratch, fx.scope,
+            sub.operation_id, spec, _ci_sys_limits(), _ci_sys_stub_exec(0), 102).unwrap()
+        expect(ci_run.result).to_equal("passed")
+        scv_ci_approval_grant_v1(fx.a_store, fx.scope, intake, ci_run,
+            "approver-1", "trusted_approver", 103, 500, ["approver-1"]).unwrap()
+
+        val q0 = scv_gateway_queue_store_open_v1(fx.source).unwrap()
+        scv_gateway_queue_store_enqueue_v1(fx.policy, fx.scope, fx.request,
+            prepared.content_sha256, q0.head, 104).unwrap()
+
+        step("During GitHub outage local CI and approval remain visible and github is delayed")
+        val offline_status = scv_ci_status_load_v1(fx.local_store, fx.a_store, fx.source,
+            fx.scope, sub.operation_id, false, 150).unwrap()
+        expect(offline_status.local_saved).to_equal("pending_upload")
+        expect(offline_status.received_by_a).to_equal("received")
+        expect(offline_status.ci).to_equal("passed")
+        expect(offline_status.approved).to_equal("approved")
+        expect(offline_status.github).to_equal("delayed")
+        expect(offline_status.publication).to_equal("not_acceptance")
+
+        step("Restore objects, receipts, and queue into an isolated root with zero egress (G07)")
+        val restored = scv_ci_store_restore_isolated_v1(fx.a_store, fx.restore_store,
+            fx.source, fx.restore_queue, fx.scope, sub.operation_id, 150).unwrap()
+        expect(restored.received_by_a).to_equal("received")
+        expect(restored.ci).to_equal("passed")
+        expect(restored.approved).to_equal("approved")
+        expect(restored.github).to_equal("delayed")
+
+        step("After GitHub recovers, release worker revalidates gate and publishes exact ref once")
+        var release_pol = fx.policy
+        release_pol.allow_topic_publish = true
+        val q1 = scv_gateway_queue_store_open_v1(fx.source).unwrap()
+        val bind = ScvGatewayQueueWorkerBindingV1(policy: release_pol, scope: fx.scope)
+        val pub_res = scv_gateway_queue_worker_tick_v1(fx.source, q1.head, "release-w1", 60, 1, 5,
+            \r, p: Ok(bind), \: 160, \: false, _ci_sys_bare_topic_port(fx.remote)).unwrap()
+        expect(pub_res.state).to_equal("published")
+        val topic_ref = q1.queue.jobs[0].topic_ref
+        expect(_ci_sys_git(fx.remote, ["rev-parse", "--verify", topic_ref])).to_equal(fx.candidate_oid)
+        val final_status = scv_ci_status_load_v1(fx.local_store, fx.a_store, fx.source,
+            fx.scope, sub.operation_id, true, 165).unwrap()
+        expect(final_status.github).to_equal("published")
+        expect(final_status.publication).to_equal("verified_published")
+        _ci_sys_cleanup(fx)
+
+    it "blocks only the job with a missing object while another job passes CI":
+        val fx = _ci_sys_fixture("ci-miss-", "op-miss-a")
+        val sub_a = scv_ci_submission_build_v1("op-miss-a", "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1", fx.files, 100).unwrap()
+        val sub_b = scv_ci_submission_build_v1("op-ok-b", "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1",
+            [DbGitCandidateFile(path: "src/other.spl", content: "fn other() -> i64: 7\n")], 100).unwrap()
+        scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub_a, "pol-v1", 101).unwrap()
+        scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub_b, "pol-v1", 101).unwrap()
+
+        # Remove only job A's content-addressed object blob.
+        val repo_hash = sha256_text("scv-gateway-draft-repository-v1\n7:repo-42\n")
+        val princ_hash = sha256_text("scv-gateway-draft-principal-v1\n11:scv-service\n")
+        val obj_a = fx.a_store + "/repositories/" + repo_hash + "/principals/" + princ_hash + "/objects/" + sub_a.content_sha256 + ".blob"
+        expect(file_exists(obj_a)).to_equal(true)
+        expect(file_delete(obj_a)).to_equal(true)
+
+        val spec = ScvCiCheckSpecV1(toolchain: "stub", image_digest: "sha256:img",
+            unit_cmd: ["true"], integration_cmd: ["true"], build_cmd: ["true"])
+        val res_a = scv_ci_run_intake_v1(fx.a_store, fx.ci_scratch, fx.scope,
+            "op-miss-a", spec, _ci_sys_limits(), _ci_sys_stub_exec(0), 102).unwrap()
+        val res_b = scv_ci_run_intake_v1(fx.a_store, fx.ci_scratch, fx.scope,
+            "op-ok-b", spec, _ci_sys_limits(), _ci_sys_stub_exec(0), 102).unwrap()
+        expect(res_a.result).to_equal("blocked_missing_object")
+        expect(res_b.result).to_equal("passed")
+        _ci_sys_cleanup(fx)
+
+    it "enters base_moved_review with zero topic ref creation when upstream base moves":
+        val fx = _ci_sys_fixture("ci-base-", "op-base-1")
+        val prepared = scv_gateway_github_publish_prepare_v2(fx.policy, fx.scope,
+            fx.request, _ci_sys_bare_read(fx.remote), \: false).unwrap()
+        val sub = scv_ci_submission_build_v1(fx.request.request_id, "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1", fx.files, 100).unwrap()
+        val intake = scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub, "pol-v1", 101).unwrap()
+        val spec = ScvCiCheckSpecV1(toolchain: "stub", image_digest: "sha256:img",
+            unit_cmd: ["true"], integration_cmd: ["true"], build_cmd: ["true"])
+        val ci_run = scv_ci_run_intake_v1(fx.a_store, fx.ci_scratch, fx.scope,
+            sub.operation_id, spec, _ci_sys_limits(), _ci_sys_stub_exec(0), 102).unwrap()
+        scv_ci_approval_grant_v1(fx.a_store, fx.scope, intake, ci_run,
+            "approver-1", "trusted_approver", 103, 500, ["approver-1"]).unwrap()
+        val q0 = scv_gateway_queue_store_open_v1(fx.source).unwrap()
+        val enqueued = scv_gateway_queue_store_enqueue_v1(fx.policy, fx.scope, fx.request,
+            prepared.content_sha256, q0.head, 104).unwrap()
+        val topic_ref = enqueued.queue.jobs[0].topic_ref
+
+        step("Advance upstream refs/heads/main past pinned base")
+        expect(file_write_bytes(fx.source + "/README.md", text_to_utf8_bytes("moved\n"))).to_equal(true)
+        _ci_sys_git(fx.source, ["add", "--", "README.md"])
+        _ci_sys_git(fx.source, ["commit", "-m", "advance base"])
+        _ci_sys_git(fx.source, ["push", "--no-force", fx.remote, "HEAD:refs/heads/main"])
+
+        var release_pol = fx.policy
+        release_pol.allow_topic_publish = true
+        val bind = ScvGatewayQueueWorkerBindingV1(policy: release_pol, scope: fx.scope)
+        val res = scv_gateway_queue_worker_tick_v1(fx.source, enqueued.head, "release-base", 60, 1, 5,
+            \r, p: Ok(bind), \: 160, \: false, _ci_sys_bare_topic_port(fx.remote)).unwrap()
+        expect(res.state).to_equal("base_conflict")
+        val (_out, _err, ref_code) = process_run_bounded("git",
+            ["-C", fx.remote, "show-ref", "--verify", "--quiet", topic_ref], 30000, 65536)
+        expect(ref_code).to_equal(1)
+        val status = scv_ci_status_load_v1("", fx.a_store, fx.source,
+            fx.scope, sub.operation_id, true, 165).unwrap()
+        expect(status.github).to_equal("base_moved_review")
+        expect(status.publication).to_equal("not_acceptance")
+        _ci_sys_cleanup(fx)
+
+    it "dispatches scv gateway ci status and restore-verify CLI commands with canonical SDN output":
+        val fx = _ci_sys_fixture("ci-cli-", "op-cli-1")
+        val sub = scv_ci_submission_build_v1(fx.request.request_id, "repo-42", "refs/heads/main",
+            fx.base_head, fx.candidate_oid, "scv-service", "pol-v1", fx.files, 100).unwrap()
+        scv_ci_local_pending_save_v1(fx.local_store, sub, "scv.server.home.arpa", true, 100).unwrap()
+        val intake = scv_ci_intake_admit_v1(fx.a_store, fx.scope, sub, "pol-v1", 101).unwrap()
+        val spec = ScvCiCheckSpecV1(toolchain: "stub", image_digest: "sha256:img",
+            unit_cmd: ["true"], integration_cmd: ["true"], build_cmd: ["true"])
+        val ci_run = scv_ci_run_intake_v1(fx.a_store, fx.ci_scratch, fx.scope,
+            sub.operation_id, spec, _ci_sys_limits(), _ci_sys_stub_exec(0), 102).unwrap()
+        scv_ci_approval_grant_v1(fx.a_store, fx.scope, intake, ci_run,
+            "approver-1", "trusted_approver", 103, 9999999999, ["approver-1"]).unwrap()
+
+        val help_res = scv_gateway_command_v1(["ci", "--help"])
+        expect(help_res.exit_code).to_equal(0)
+        expect(help_res.output).to_contain("restore-verify")
+
+        val status_res = scv_gateway_command_v1([
+            "ci", "status",
+            "--repository", "repo-42", "--principal", "scv-service", "--operation-id", sub.operation_id,
+            "--local-store", fx.local_store, "--store-root", fx.a_store, "--queue-root", fx.source
+        ])
+        expect(status_res.exit_code).to_equal(0)
+        expect(status_res.output).to_contain("local_saved: pending_upload")
+        expect(status_res.output).to_contain("received_by_a: received")
+        expect(status_res.output).to_contain("ci: passed")
+        expect(status_res.output).to_contain("approved: approved")
+        expect(status_res.output).to_contain("publication: not_acceptance")
+
+        val restore_res = scv_gateway_command_v1([
+            "ci", "restore-verify",
+            "--repository", "repo-42", "--principal", "scv-service", "--operation-id", sub.operation_id,
+            "--src-store", fx.a_store, "--dst-store", fx.restore_store,
+            "--src-queue", fx.source, "--dst-queue", fx.restore_queue
+        ])
+        expect(restore_res.exit_code).to_equal(0)
+        expect(restore_res.output).to_contain("received_by_a: received")
+        expect(restore_res.output).to_contain("ci: passed")
+        expect(restore_res.output).to_contain("approved: approved")
+        _ci_sys_cleanup(fx)
