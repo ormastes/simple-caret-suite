@@ -1,0 +1,865 @@
+#![allow(primitive_api)] # Workflow helpers expose timestamps, exit flags, and store snapshot state
+# Caret Suite (CS) Local-First Profile, Usage, Model Catalog & Hosts Workflow
+#
+# GUI-free single-source-of-truth module implementing Sky Dive §7 local-first
+# CS state and slash-command transitions without importing GUI/Skia/GPU/Office.
+# Shared by `cs_main.spl`, `cs_dashboard.spl`, and headless unit/native specs.
+
+use std.io_runtime.{env_get}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    SubscriptionAuthModeV1,
+    LoginBrowserBackendV1,
+    LoginHandoffStateV1,
+    subscription_profile_new,
+    subscription_provider_name_v1
+}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.harness_spec.{parse_harness_spec}
+use app.llm_caret.auth.subscription_store_v1.{
+    CaretSubscriptionStoreV1,
+    CaretProfileMetadataV1,
+    check_concurrent_profile_isolation_v1,
+    verify_effective_account_v1
+}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
+use app.llm_caret.workbench.remote_subscription_switch_v1.{RemoteHostSubscriptionTableV1}
+use app.llm_caret.model_catalog_v1.{
+    ModelBackendKindV1,
+    ModelCatalogEntryV1,
+    ModelCatalogStoreV1,
+    model_backend_name_v1,
+    model_backend_from_name_v1
+}
+use app.llm_caret.openai_compat.{CompatRequest}
+
+# ---------------------------------------------------------------------------
+# Module-level state (single source of truth for CS profile/usage/model state)
+# ---------------------------------------------------------------------------
+
+var _wf_sub_store_ready: bool = false
+var _wf_sub_store_path: text = ""
+var _wf_sub_store_error: text = ""
+var _wf_sub_store: CaretSubscriptionStoreV1 = CaretSubscriptionStoreV1.new("")
+var _wf_usage_store: CaretAccountUsageStoreV1 = CaretAccountUsageStoreV1.new("")
+var _wf_login_agent: CaretLoginAgentV1 = CaretLoginAgentV1.new(CaretSubscriptionStoreV1.new(""))
+var _wf_remote_sub_table: RemoteHostSubscriptionTableV1 = RemoteHostSubscriptionTableV1.new()
+var _wf_auth_scope: text = "local"
+
+var _wf_model_catalog_ready: bool = false
+var _wf_model_catalog_path: text = ""
+var _wf_model_catalog_error: text = ""
+var _wf_model_catalog: ModelCatalogStoreV1 = ModelCatalogStoreV1.new("")
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+fn _wf_shell_words(line: text) -> [text]:
+    var out: [text] = []
+    var cur = ""
+    var in_token = false
+    var quote = ""
+    var escaped = false
+    for ch in line.chars():
+        if escaped:
+            cur = cur + ch
+            in_token = true
+            escaped = false
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = true
+            in_token = true
+            continue
+        if quote != "":
+            if ch == quote:
+                quote = ""
+            else:
+                cur = cur + ch
+            in_token = true
+            continue
+        if ch == "\"" or ch == "'":
+            quote = ch
+            in_token = true
+            continue
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\n":
+            if in_token:
+                out.push(cur)
+                cur = ""
+                in_token = false
+            continue
+        cur = cur + ch
+        in_token = true
+    if in_token:
+        out.push(cur)
+    out
+
+fn _wf_handoff_state_label(state: LoginHandoffStateV1) -> text:
+    match state:
+        case LoginHandoffStateV1.Idle: "idle"
+        case LoginHandoffStateV1.LaunchingCli: "launching_cli"
+        case LoginHandoffStateV1.CapturingChallenge: "capturing_challenge"
+        case LoginHandoffStateV1.AwaitingUserBrowser: "awaiting_user_browser"
+        case LoginHandoffStateV1.AwaitingUserInput: "awaiting_user_input"
+        case LoginHandoffStateV1.VerifyingStatus: "verifying_status"
+        case LoginHandoffStateV1.Authenticated: "authenticated"
+        case LoginHandoffStateV1.Failed: "failed"
+        case LoginHandoffStateV1.Cancelled: "cancelled"
+
+fn _wf_parse_auth_mode(raw: text) -> Result<SubscriptionAuthModeV1, text>:
+    match raw.trim().lower():
+        case "browser": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "browser_oauth": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "oauth": Ok(SubscriptionAuthModeV1.BrowserOAuth)
+        case "device": Ok(SubscriptionAuthModeV1.DeviceCode)
+        case "device_code": Ok(SubscriptionAuthModeV1.DeviceCode)
+        case "api-key": Ok(SubscriptionAuthModeV1.ApiKeyEnv)
+        case "api_key_env": Ok(SubscriptionAuthModeV1.ApiKeyEnv)
+        case "adc": Ok(SubscriptionAuthModeV1.AdcEnterprise)
+        case "adc_enterprise": Ok(SubscriptionAuthModeV1.AdcEnterprise)
+        case _: Err("unknown auth mode '" + raw + "' (expected browser|device|api-key|adc)")
+
+fn _wf_parse_browser_backend(raw: text) -> Result<LoginBrowserBackendV1, text>:
+    match raw.trim().lower():
+        case "system": Ok(LoginBrowserBackendV1.SystemDefault)
+        case "system_default": Ok(LoginBrowserBackendV1.SystemDefault)
+        case "isolated": Ok(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        case "isolated_common_browser": Ok(LoginBrowserBackendV1.IsolatedCommonBrowser)
+        case "relay": Ok(LoginBrowserBackendV1.RemoteUserRelay)
+        case "remote_user_relay": Ok(LoginBrowserBackendV1.RemoteUserRelay)
+        case "simple": Ok(LoginBrowserBackendV1.SimpleWebBrowser)
+        case "simple_web_browser": Ok(LoginBrowserBackendV1.SimpleWebBrowser)
+        case _: Err("unknown browser backend '" + raw + "' (expected system|isolated|relay|simple)")
+
+fn _wf_resolve_agent_index(d: CsDashboard, key: text) -> i64:
+    var i: i64 = 0
+    while i < d.agents.len():
+        if d.agents[i].agent_id == key:
+            return i
+        i = i + 1
+    -1
+
+# ---------------------------------------------------------------------------
+# Fail-closed store resolution, snapshots, sync, and rollback
+# ---------------------------------------------------------------------------
+
+fn _wf_resolve_sub_store_path() -> Result<text, text>:
+    if _wf_sub_store_path != "":
+        return Ok(_wf_sub_store_path)
+    val from_env = env_get("CARET_SUB_STORE_PATH") ?? ""
+    if from_env != "":
+        return Ok(from_env)
+    var home = env_get("HOME") ?? ""
+    if home == "":
+        home = env_get("USERPROFILE") ?? ""
+    if home != "":
+        return Ok(home + "/.caret/subscriptions.sdn")
+    Err("subscription-store-private-home-unavailable: set HOME/USERPROFILE or CARET_SUB_STORE_PATH")
+
+pub fn cs_wf_ensure_sub_store() -> Result<bool, text>:
+    if _wf_sub_store_ready:
+        return Ok(true)
+    val path = match _wf_resolve_sub_store_path():
+        case Ok(p): p
+        case Err(err):
+            _wf_sub_store_error = err
+            return Err(err)
+    val loaded = match CaretSubscriptionStoreV1.load_or_new(path):
+        case Ok(s): s
+        case Err(err):
+            _wf_sub_store_error = err
+            return Err(err)
+    val usage_path = path + ".usage.sdn"
+    val loaded_usage = match CaretAccountUsageStoreV1.load_or_new(usage_path):
+        case Ok(u): u
+        case Err(err):
+            _wf_sub_store_error = err
+            return Err(err)
+    _wf_sub_store = loaded
+    _wf_usage_store = loaded_usage
+    _wf_login_agent = CaretLoginAgentV1.new(_wf_sub_store)
+    _wf_sub_store_error = ""
+    _wf_sub_store_ready = true
+    Ok(true)
+
+pub fn cs_wf_sub_reset_store(store_path: text):
+    _wf_sub_store_path = store_path
+    _wf_sub_store_ready = false
+    _wf_sub_store_error = ""
+    _wf_sub_store = CaretSubscriptionStoreV1.new("")
+    _wf_usage_store = CaretAccountUsageStoreV1.new("")
+    _wf_login_agent = CaretLoginAgentV1.new(CaretSubscriptionStoreV1.new(""))
+    _wf_remote_sub_table = RemoteHostSubscriptionTableV1.new()
+    _wf_auth_scope = "local"
+    val _r = cs_wf_ensure_sub_store()
+
+pub fn cs_wf_sub_store_error() -> text:
+    _wf_sub_store_error
+
+pub fn cs_wf_sub_store_snapshot() -> CaretSubscriptionStoreV1:
+    val _r = cs_wf_ensure_sub_store()
+    _wf_sub_store
+
+pub fn cs_wf_usage_store_snapshot() -> CaretAccountUsageStoreV1:
+    val _r = cs_wf_ensure_sub_store()
+    _wf_usage_store
+
+pub fn cs_wf_login_agent_snapshot() -> CaretLoginAgentV1:
+    val _r = cs_wf_ensure_sub_store()
+    _wf_login_agent
+
+pub fn cs_wf_remote_table_snapshot() -> RemoteHostSubscriptionTableV1:
+    _wf_remote_sub_table
+
+pub fn cs_wf_auth_scope() -> text:
+    _wf_auth_scope
+
+pub fn cs_wf_set_sub_store(store: CaretSubscriptionStoreV1):
+    _wf_sub_store = store
+    _wf_login_agent.store = _wf_sub_store
+
+pub fn cs_wf_set_usage_store(usage: CaretAccountUsageStoreV1):
+    _wf_usage_store = usage
+
+pub fn cs_wf_set_login_agent(agent: CaretLoginAgentV1):
+    _wf_login_agent = agent
+    _wf_sub_store = _wf_login_agent.store
+
+pub fn cs_wf_set_remote_table(table: RemoteHostSubscriptionTableV1):
+    _wf_remote_sub_table = table
+
+pub fn cs_wf_set_auth_scope(scope: text):
+    _wf_auth_scope = scope
+
+pub fn cs_wf_sub_sync_from_agent():
+    _wf_sub_store = _wf_login_agent.store
+
+pub fn cs_wf_sub_sync_to_agent():
+    _wf_login_agent.store = _wf_sub_store
+
+pub fn cs_wf_sub_save_quiet() -> text:
+    cs_wf_sub_sync_to_agent()
+    match _wf_sub_store.save():
+        case Ok(_): ""
+        case Err(err): err
+
+pub fn cs_wf_rollback_sub_state(
+    prev_store: CaretSubscriptionStoreV1,
+    prev_remote: RemoteHostSubscriptionTableV1,
+    prev_scope: text
+):
+    _wf_sub_store = prev_store
+    _wf_remote_sub_table = prev_remote
+    _wf_auth_scope = prev_scope
+    cs_wf_sub_sync_to_agent()
+
+# ---------------------------------------------------------------------------
+# Pre-prompt verification, rate-limit offer & local-first /hosts formatter
+# ---------------------------------------------------------------------------
+
+pub fn cs_wf_verify_agent_account_before_prompt(
+    d: CsDashboard,
+    agent_id: text,
+    store: CaretSubscriptionStoreV1,
+    expected_host: text = "local"
+) -> Result<text, text>:
+    val idx = _wf_resolve_agent_index(d, agent_id)
+    if idx < 0:
+        return Err("agent-not-found:" + agent_id)
+    val agent = d.agents[idx]
+    if agent.subscription_id == "":
+        return Ok("unscoped")
+    val parsed = parse_harness_spec(agent.spec.split(" ")[0])
+    val expected_prov = if parsed.valid and parsed.harness != "caret": parsed.harness else: ""
+    val profile = verify_effective_account_v1(agent.subscription_id, expected_prov, expected_host, store)?
+    Ok(profile.sub_id)
+
+pub fn cs_wf_rate_limit_offer(
+    d: CsDashboard,
+    store: CaretSubscriptionStoreV1,
+    agent_id: text
+) -> text:
+    val idx = _wf_resolve_agent_index(d, agent_id)
+    if idx < 0:
+        return "rate-limit error: no such agent: " + agent_id
+    val agent = d.agents[idx]
+    val current_sub = agent.subscription_id
+    val parsed = parse_harness_spec(agent.spec.split(" ")[0])
+    val prov_name = if parsed.valid: parsed.harness else: ""
+    var alt_sub = ""
+    for p in store.list_profiles(None):
+        val pname = subscription_provider_name_v1(p.provider)
+        if prov_name != "" and prov_name != "caret" and pname != prov_name:
+            continue
+        if p.sub_id != current_sub and store.profile_status(p.sub_id) == LoginHandoffStateV1.Authenticated:
+            alt_sub = p.sub_id
+            break
+    val preserved = "rate-limit on " + agent.agent_id +
+        (if current_sub != "": " (bound account '" + current_sub + "' preserved; pane NOT auto-switched)" else: " (pane preserved; no auto-switch)")
+    if alt_sub != "":
+        val launch_spec = if prov_name != "": prov_name + "@" + alt_sub else: alt_sub
+        return preserved + "\n  offer: start a new session with '/sub open " + alt_sub + "' or '/launch " + launch_spec + "'"
+    preserved + "\n  offer: no other authenticated account available (use /sub add and /sub login to configure one)"
+
+pub fn cs_wf_format_hosts_local_first(client_hostname: text, orch_reply: text) -> text:
+    val trimmed = orch_reply.trim()
+    if trimmed.contains("hosts-listed") and trimmed.contains("hosts"):
+        return orch_reply
+    val host = if client_hostname.trim() == "": "local" else: client_hostname.trim()
+    val reason = if trimmed == "": "no controller reply" else: trimmed
+    "local (" + host + ") [ready, local-only]\ncontroller: disconnected (" + reason + ")"
+
+# ---------------------------------------------------------------------------
+# /sub command handlers (GUI-free, transactional rollback on save error)
+# ---------------------------------------------------------------------------
+
+pub fn cs_wf_sub_handle_list(words: [text]) -> text:
+    var prov_filter: ProviderCliProviderV1? = None
+    if words.len() >= 3:
+        match decode_provider_cli_provider_v1(words[2]):
+            case Ok(p): prov_filter = Some(p)
+            case Err(_): return "sub error: unknown provider '" + words[2] + "'"
+    val profiles = _wf_sub_store.list_profiles(prov_filter)
+    if profiles.len() == 0:
+        return "(no subscriptions configured)\n"
+    var out = ""
+    for p in profiles:
+        val prov_name = subscription_provider_name_v1(p.provider)
+        val active_opt = _wf_sub_store.active_subscription(_wf_auth_scope, p.provider)
+        val is_active = match active_opt:
+            case Some(ap): ap.sub_id == p.sub_id
+            case None: false
+        val sess_opt = _wf_login_agent.find_session(p.sub_id)
+        val effective_state = match sess_opt:
+            case Some(s): s.state
+            case None: _wf_sub_store.profile_status(p.sub_id)
+        val marker = if is_active: "*" else: " "
+        out = out + marker + " " + p.sub_id + "  " + prov_name + "  " +
+            _wf_handoff_state_label(effective_state) + "  " + p.label +
+            "  dir=" + p.config_dir + "\n"
+    out
+
+pub fn cs_wf_sub_handle_add(words: [text], now_ms: i64) -> text:
+    if words.len() < 5:
+        return "usage: /sub add <sub_id> <provider> <config_dir> [--label <text>] [--mode browser|device|api-key|adc] [--backend system|isolated|relay|simple] [--browser-dir <dir>] [--region <mainland-cn|global>] [--email <email>] [--api-key-env <NAME>] [--adc-path <path>] [--exec-host <h>] [--exec-user <u>] [--cred-ref <ref>] [--no-isolation] [--default] [--host <host_id>] [--smux-session <name>]"
+    val sub_id = words[2]
+    val prov = match decode_provider_cli_provider_v1(words[3]):
+        case Ok(p): p
+        case Err(err): return "sub add error: " + err
+    val config_dir = words[4]
+    var label = sub_id
+    var auth_mode = SubscriptionAuthModeV1.BrowserOAuth
+    var browser_backend = LoginBrowserBackendV1.SystemDefault
+    var browser_dir = ""
+    var region = ""
+    var email_hint = ""
+    var api_key_env_name = ""
+    var adc_path = ""
+    var exec_host = "local"
+    var exec_user = ""
+    var cred_ref = ""
+    var isolation_supported = true
+    var is_default = false
+    var remote_host = ""
+    var smux_session = ""
+
+    var i: i64 = 5
+    while i < words.len():
+        val flag = words[i]
+        if flag == "--default":
+            is_default = true
+            i = i + 1
+            continue
+        if flag == "--no-isolation":
+            isolation_supported = false
+            i = i + 1
+            continue
+        if i + 1 >= words.len():
+            return "sub add error: missing value for " + flag
+        val v = words[i + 1]
+        if flag == "--label":
+            label = v
+        elif flag == "--mode":
+            auth_mode = match _wf_parse_auth_mode(v):
+                case Ok(m): m
+                case Err(e): return "sub add error: " + e
+        elif flag == "--backend":
+            browser_backend = match _wf_parse_browser_backend(v):
+                case Ok(b): b
+                case Err(e): return "sub add error: " + e
+        elif flag == "--browser-dir":
+            browser_dir = v
+        elif flag == "--region":
+            region = v
+        elif flag == "--email":
+            email_hint = v
+        elif flag == "--api-key-env":
+            api_key_env_name = v
+        elif flag == "--adc-path":
+            adc_path = v
+        elif flag == "--exec-host":
+            exec_host = v
+        elif flag == "--exec-user":
+            exec_user = v
+        elif flag == "--cred-ref":
+            cred_ref = v
+        elif flag == "--host" or flag == "--remote":
+            remote_host = v
+        elif flag == "--smux-session":
+            smux_session = v
+        else:
+            return "sub add error: unknown option " + flag
+        i = i + 2
+
+    var profile = match subscription_profile_new(sub_id, prov, label, config_dir, auth_mode):
+        case Ok(p): p
+        case Err(e): return "sub add error: " + e
+    profile.browser_backend = browser_backend
+    profile.browser_profile_dir = browser_dir
+    profile.region = region
+    profile.email_hint = email_hint
+    profile.api_key_env_name = api_key_env_name
+    profile.adc_credentials_path = adc_path
+    profile.is_default = is_default
+    profile.created_at_ms = now_ms
+
+    val prev_store = _wf_sub_store.clone_snapshot()
+    val prev_remote = _wf_remote_sub_table.clone_snapshot()
+    val prev_scope = _wf_auth_scope
+
+    match _wf_sub_store.add_profile(profile):
+        case Err(e): return "sub add error: " + e
+        case Ok(_): ()
+    val meta = CaretProfileMetadataV1(
+        execution_host: exec_host,
+        execution_user: exec_user,
+        credential_ref: cred_ref,
+        isolation_supported: isolation_supported
+    )
+    match _wf_sub_store.set_profile_metadata(sub_id, meta):
+        case Err(e):
+            cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+            return "sub add error: " + e
+        case Ok(_): ()
+    match _wf_sub_store.ensure_profile_dirs(sub_id):
+        case Err(e):
+            cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+            return "sub add error: " + e
+        case Ok(_): ()
+    if is_default:
+        val _sw = _wf_sub_store.set_active_subscription(_wf_auth_scope, prov, sub_id)
+    if remote_host != "":
+        match _wf_remote_sub_table.register_remote_subscription(remote_host, profile, smux_session, true, now_ms):
+            case Err(e):
+                cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+                return "sub add error (remote): " + e
+            case Ok(_): ()
+    val save_err = cs_wf_sub_save_quiet()
+    if save_err != "":
+        cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+        return "sub add error: " + save_err
+    "added subscription " + sub_id + " (" + subscription_provider_name_v1(prov) + ", dir=" + config_dir + ")"
+
+pub fn cs_wf_sub_handle_switch(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub switch <sub_id> [--scope <scope>] [--host <host_id>]"
+    val sub_id = words[2]
+    val profile = match _wf_sub_store.find_profile(sub_id):
+        case Some(p): p
+        case None: return "sub switch error: subscription not found: " + sub_id
+    var scope = _wf_auth_scope
+    var host_id = ""
+    var i: i64 = 3
+    while i < words.len():
+        val flag = words[i]
+        if i + 1 >= words.len():
+            return "sub switch error: missing value for " + flag
+        if flag == "--scope":
+            scope = words[i + 1]
+        elif flag == "--host" or flag == "--remote":
+            host_id = words[i + 1]
+        else:
+            return "sub switch error: unknown option " + flag
+        i = i + 2
+
+    val prev_store = _wf_sub_store.clone_snapshot()
+    val prev_remote = _wf_remote_sub_table.clone_snapshot()
+    val prev_scope = _wf_auth_scope
+
+    if host_id != "":
+        var already_reg = false
+        for b in _wf_remote_sub_table.list_remote_subscriptions(host_id, Some(profile.provider)):
+            if b.sub_id == sub_id:
+                already_reg = true
+                break
+        if not already_reg:
+            match _wf_remote_sub_table.register_remote_subscription(host_id, profile, "", true, now_ms):
+                case Err(e):
+                    cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+                    return "sub switch error (remote): " + e
+                case Ok(_): ()
+        else:
+            match _wf_remote_sub_table.switch_remote_subscription(host_id, profile.provider, sub_id):
+                case Err(e):
+                    cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+                    return "sub switch error (remote): " + e
+                case Ok(_): ()
+        match _wf_sub_store.set_active_subscription(host_id, profile.provider, sub_id):
+            case Err(e):
+                cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+                return "sub switch error: " + e
+            case Ok(_): ()
+        val save_err_remote = cs_wf_sub_save_quiet()
+        if save_err_remote != "":
+            cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+            return "sub switch save error (remote): " + save_err_remote
+        return "switched " + subscription_provider_name_v1(profile.provider) + " (host=" + host_id + ") -> " + sub_id
+
+    _wf_auth_scope = scope
+    match _wf_sub_store.set_active_subscription(scope, profile.provider, sub_id):
+        case Err(e):
+            cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+            return "sub switch error: " + e
+        case Ok(_): ()
+    val save_err = cs_wf_sub_save_quiet()
+    if save_err != "":
+        cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+        return "sub switch save error: " + save_err
+    "switched " + subscription_provider_name_v1(profile.provider) + " (scope=" + scope + ") -> " + sub_id
+
+pub fn cs_wf_sub_handle_logout(words: [text], now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub logout <sub_id>"
+    val sub_id = words[2]
+    val profile = match _wf_sub_store.find_profile(sub_id):
+        case Some(p): p
+        case None: return "sub logout error: subscription not found: " + sub_id
+    val prev_store = _wf_sub_store.clone_snapshot()
+    val prev_remote = _wf_remote_sub_table.clone_snapshot()
+    val prev_scope = _wf_auth_scope
+    var kept_sessions: [CaretLoginSessionV1] = []
+    for s in _wf_login_agent.sessions:
+        if s.sub_id != sub_id:
+            kept_sessions.push(s)
+    _wf_login_agent.sessions = kept_sessions
+    var idx: i64 = 0
+    while idx < _wf_sub_store.profiles.len():
+        if _wf_sub_store.profiles[idx].sub_id == sub_id:
+            var p = _wf_sub_store.profiles[idx]
+            p.last_verified_at_ms = 0
+            _wf_sub_store.profiles[idx] = p
+            break
+        idx = idx + 1
+    val _st = _wf_sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Idle, now_ms)
+    val save_err = cs_wf_sub_save_quiet()
+    if save_err != "":
+        cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+        return "sub logout save error: " + save_err
+    "logged out " + sub_id + " (" + subscription_provider_name_v1(profile.provider) + ")"
+
+pub fn cs_wf_sub_handle_remove(words: [text], _now_ms: i64) -> text:
+    if words.len() < 3:
+        return "usage: /sub remove <sub_id>"
+    val sub_id = words[2]
+    val prev_store = _wf_sub_store.clone_snapshot()
+    val prev_remote = _wf_remote_sub_table.clone_snapshot()
+    val prev_scope = _wf_auth_scope
+    if _wf_login_agent.find_session(sub_id).?:
+        val _c = _wf_login_agent.cancel(sub_id)
+    match _wf_sub_store.remove_profile(sub_id):
+        case Err(e):
+            cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+            return "sub remove error: " + e
+        case Ok(_): ()
+    val save_err = cs_wf_sub_save_quiet()
+    if save_err != "":
+        cs_wf_rollback_sub_state(prev_store, prev_remote, prev_scope)
+        return "sub remove save error: " + save_err
+    "removed subscription " + sub_id
+
+pub fn cs_wf_sub_handle_usage(words: [text]) -> text:
+    if words.len() >= 3:
+        return _wf_usage_store.format_account_usage(words[2])
+    val profiles = _wf_sub_store.list_profiles(None)
+    if profiles.len() == 0:
+        return "(no subscriptions configured)\n"
+    var lines: [text] = []
+    for p in profiles:
+        lines.push(_wf_usage_store.format_account_usage(p.sub_id))
+    lines.join("\n")
+
+pub fn cs_wf_sub_handle_rate_limit(d: CsDashboard, words: [text]) -> text:
+    if words.len() < 3:
+        return "usage: /sub rate-limit <agent_id>"
+    cs_wf_rate_limit_offer(d, _wf_sub_store, words[2])
+
+pub fn cs_wf_sub_step(d: CsDashboard, line: text, now_ms: i64 = 1000) -> (CsDashboard, text, bool):
+    val words = _wf_shell_words(line.trim())
+    if words.len() <= 1 or words[1] == "help":
+        return (d, "usage: /sub <list|add|status|switch|logout|remove|usage|rate-limit> [args...]", false)
+    match cs_wf_ensure_sub_store():
+        case Err(err):
+            return (d, "sub store error: " + err, false)
+        case Ok(_): ()
+    val raw_sub = words[1]
+    val subcmd = if raw_sub == "use": "switch" else: raw_sub
+    if subcmd == "list":
+        return (d, cs_wf_sub_handle_list(words), false)
+    if subcmd == "add":
+        return (d, cs_wf_sub_handle_add(words, now_ms), false)
+    if subcmd == "status":
+        if words.len() >= 3 and not words[2].starts_with("-"):
+            val target = words[2]
+            match _wf_sub_store.find_profile(target):
+                case None: return (d, "sub status error: subscription not found: " + target, false)
+                case Some(p):
+                    val st = _wf_sub_store.profile_status(target)
+                    return (d, "sub[" + target + "] provider=" + subscription_provider_name_v1(p.provider) +
+                        " state=" + _wf_handoff_state_label(st) + " dir=" + p.config_dir, false)
+        return (d, "scope=" + _wf_auth_scope + "\n" + cs_wf_sub_handle_list(["/sub", "list"]), false)
+    if subcmd == "switch":
+        return (d, cs_wf_sub_handle_switch(words, now_ms), false)
+    if subcmd == "logout":
+        return (d, cs_wf_sub_handle_logout(words, now_ms), false)
+    if subcmd == "remove":
+        return (d, cs_wf_sub_handle_remove(words, now_ms), false)
+    if subcmd == "usage":
+        return (d, cs_wf_sub_handle_usage(words), false)
+    if subcmd == "rate-limit":
+        return (d, cs_wf_sub_handle_rate_limit(d, words), false)
+    (d, "unknown /sub subcommand '" + raw_sub + "'", false)
+
+# ---------------------------------------------------------------------------
+# /model catalog state and handlers (GUI-free, fail-closed, rollback on error)
+# ---------------------------------------------------------------------------
+
+pub fn cs_wf_ensure_model_catalog() -> Result<bool, text>:
+    if _wf_model_catalog_ready:
+        return Ok(true)
+    val path = match ModelCatalogStoreV1.resolve_default_path(_wf_model_catalog_path):
+        case Ok(p): p
+        case Err(err):
+            _wf_model_catalog_error = err
+            return Err(err)
+    val loaded = match ModelCatalogStoreV1.load_or_new(path):
+        case Ok(c): c
+        case Err(err):
+            _wf_model_catalog_error = err
+            return Err(err)
+    _wf_model_catalog = loaded
+    _wf_model_catalog_error = ""
+    _wf_model_catalog_ready = true
+    Ok(true)
+
+pub fn cs_wf_model_catalog_reset_store(store_path: text):
+    _wf_model_catalog_path = store_path
+    _wf_model_catalog_ready = false
+    _wf_model_catalog_error = ""
+    _wf_model_catalog = ModelCatalogStoreV1.new("")
+    val _r = cs_wf_ensure_model_catalog()
+
+pub fn cs_wf_model_catalog_snapshot() -> ModelCatalogStoreV1:
+    val _r = cs_wf_ensure_model_catalog()
+    _wf_model_catalog
+
+pub fn cs_wf_model_catalog_error() -> text:
+    _wf_model_catalog_error
+
+pub fn cs_wf_model_step(d: CsDashboard, line: text, now_ms: i64 = 1000) -> (CsDashboard, text, bool):
+    val words = _wf_shell_words(line.trim())
+    if words.len() <= 1 or words[1] == "help":
+        return (d, "usage: /model <list|add|edit|refresh|test|disable|enable|select> [args...]", false)
+    match cs_wf_ensure_model_catalog():
+        case Err(err):
+            return (d, "model catalog error: " + err, false)
+        case Ok(_): ()
+    val op = words[1]
+    if op == "list":
+        val entries = _wf_model_catalog.list_entries()
+        if entries.len() == 0:
+            return (d, "(no models configured)", false)
+        var lines: [text] = []
+        for e in entries:
+            val mark = if e.alias == _wf_model_catalog.selected_alias: "*" else: " "
+            val en = if e.enabled: "enabled" else: "disabled"
+            lines.push(mark + " " + e.alias + "  " + model_backend_name_v1(e.backend) +
+                "  " + e.model_id + "  " + en + "  status=" + e.last_status +
+                "  host=" + e.intended_host + "  ep=" + e.endpoint_or_path)
+        return (d, lines.join("\n"), false)
+    if op == "add":
+        if words.len() < 6:
+            return (d, "usage: /model add <alias> <slang_local|openai_compat|ollama|external_cli> <endpoint_or_path> <model_id> [--host <h>] [--trust-ref <r>] [--lan-permitted] [--feature <f>]", false)
+        val backend = match model_backend_from_name_v1(words[3]):
+            case Ok(b): b
+            case Err(e): return (d, "model add error: " + e, false)
+        var host = "local"
+        var trust_ref = ""
+        var lan_permitted = false
+        var features: [text] = []
+        var i: i64 = 6
+        while i < words.len():
+            val flag = words[i]
+            if flag == "--lan-permitted":
+                lan_permitted = true
+                i = i + 1
+                continue
+            if i + 1 >= words.len():
+                return (d, "model add error: missing value for " + flag, false)
+            val v = words[i + 1]
+            if flag == "--host":
+                host = v
+            elif flag == "--trust-ref":
+                trust_ref = v
+            elif flag == "--feature":
+                features.push(v)
+            else:
+                return (d, "model add error: unknown option " + flag, false)
+            i = i + 2
+        val entry = ModelCatalogEntryV1(
+            alias: words[2],
+            backend: backend,
+            endpoint_or_path: words[4],
+            model_id: words[5],
+            supported_features: features,
+            trust_ref: trust_ref,
+            intended_host: host,
+            enabled: true,
+            lan_permitted: lan_permitted,
+            last_checked_ms: -1,
+            last_status: "unchecked"
+        )
+        val prev = _wf_model_catalog.clone_snapshot()
+        match _wf_model_catalog.add_entry(entry):
+            case Err(e): return (d, "model add error: " + e, false)
+            case Ok(_): ()
+        match _wf_model_catalog.save():
+            case Err(e):
+                _wf_model_catalog = prev
+                return (d, "model add save error: " + e, false)
+            case Ok(_): ()
+        return (d, "added model " + entry.alias + " (" + model_backend_name_v1(entry.backend) + ")", false)
+    if op == "edit":
+        if words.len() < 3:
+            return (d, "usage: /model edit <alias> [--endpoint <ep>] [--model <id>] [--host <h>] [--trust-ref <r>] [--lan-permitted|--lan-off]", false)
+        val alias = words[2]
+        var entry = match _wf_model_catalog.find_entry(alias):
+            case Some(e): e
+            case None: return (d, "model edit error: model-catalog-not-found:" + alias, false)
+        var ei: i64 = 3
+        while ei < words.len():
+            val flag = words[ei]
+            if flag == "--lan-permitted":
+                entry.lan_permitted = true
+                ei = ei + 1
+                continue
+            if flag == "--lan-off":
+                entry.lan_permitted = false
+                ei = ei + 1
+                continue
+            if ei + 1 >= words.len():
+                return (d, "model edit error: missing value for " + flag, false)
+            val v = words[ei + 1]
+            if flag == "--endpoint":
+                entry.endpoint_or_path = v
+            elif flag == "--model":
+                entry.model_id = v
+            elif flag == "--host":
+                entry.intended_host = v
+            elif flag == "--trust-ref":
+                entry.trust_ref = v
+            else:
+                return (d, "model edit error: unknown option " + flag, false)
+            ei = ei + 2
+        val prev = _wf_model_catalog.clone_snapshot()
+        match _wf_model_catalog.edit_entry(alias, entry):
+            case Err(e): return (d, "model edit error: " + e, false)
+            case Ok(_): ()
+        match _wf_model_catalog.save():
+            case Err(e):
+                _wf_model_catalog = prev
+                return (d, "model edit save error: " + e, false)
+            case Ok(_): ()
+        return (d, "edited model " + alias, false)
+    if op == "disable" or op == "enable":
+        if words.len() < 3:
+            return (d, "usage: /model " + op + " <alias>", false)
+        val prev = _wf_model_catalog.clone_snapshot()
+        match _wf_model_catalog.set_enabled(words[2], op == "enable"):
+            case Err(e): return (d, "model " + op + " error: " + e, false)
+            case Ok(_): ()
+        match _wf_model_catalog.save():
+            case Err(e):
+                _wf_model_catalog = prev
+                return (d, "model " + op + " save error: " + e, false)
+            case Ok(_): ()
+        return (d, op + "d model " + words[2], false)
+    if op == "select":
+        if words.len() < 3:
+            return (d, "usage: /model select <alias>", false)
+        val prev = _wf_model_catalog.clone_snapshot()
+        match _wf_model_catalog.select_alias(words[2]):
+            case Err(e): return (d, "model select error: " + e, false)
+            case Ok(e):
+                match _wf_model_catalog.save():
+                    case Err(se):
+                        _wf_model_catalog = prev
+                        return (d, "model select save error: " + se, false)
+                    case Ok(_):
+                        return (d, "selected model " + e.alias + " (" + e.model_id + ")", false)
+    if op == "refresh":
+        if words.len() < 3:
+            return (d, "usage: /model refresh <alias>", false)
+        val alias = words[2]
+        val prev = _wf_model_catalog.clone_snapshot()
+        match _wf_model_catalog.find_entry(alias):
+            case None: return (d, "model refresh error: model-catalog-not-found:" + alias, false)
+            case Some(e):
+                if e.backend == ModelBackendKindV1.SlangLocal:
+                    match _wf_model_catalog.refresh_local_slang(alias, now_ms):
+                        case Ok(updated):
+                            match _wf_model_catalog.save():
+                                case Err(se):
+                                    _wf_model_catalog = prev
+                                    return (d, "model refresh save error: " + se, false)
+                                case Ok(_):
+                                    return (d, "refreshed " + alias + " status=" + updated.last_status, false)
+                        case Err(err):
+                            match _wf_model_catalog.save():
+                                case Err(se):
+                                    _wf_model_catalog = prev
+                                    return (d, "model refresh save error: " + se, false)
+                                case Ok(_):
+                                    return (d, "model refresh error: " + err, false)
+                _wf_model_catalog = prev
+                return (d, "model refresh: use async HTTP discovery for " + model_backend_name_v1(e.backend) + " (" + e.endpoint_or_path + ")", false)
+    if op == "test":
+        if words.len() < 3:
+            return (d, "usage: /model test <alias> [--cancel]", false)
+        val alias = words[2]
+        val cancelled = words.len() >= 4 and words[3] == "--cancel"
+        val no_net = fn(_req: CompatRequest) -> (i64, text, text): (0, "", "no-network-transport-configured")
+        val res = _wf_model_catalog.test_entry_with_transport(alias, "ping", cancelled, no_net, now_ms)
+        if res.cancelled:
+            return (d, "model test cancelled: " + alias, false)
+        if not res.ok:
+            return (d, "model test failed: " + res.error, false)
+        return (d, "model test ok: " + res.content, false)
+    (d, "unknown /model subcommand '" + op + "'", false)
+
+export cs_wf_ensure_sub_store, cs_wf_sub_reset_store, cs_wf_sub_store_error,
+    cs_wf_sub_store_snapshot, cs_wf_usage_store_snapshot, cs_wf_login_agent_snapshot,
+    cs_wf_remote_table_snapshot, cs_wf_auth_scope,
+    cs_wf_set_sub_store, cs_wf_set_usage_store, cs_wf_set_login_agent,
+    cs_wf_set_remote_table, cs_wf_set_auth_scope,
+    cs_wf_sub_sync_from_agent, cs_wf_sub_sync_to_agent, cs_wf_sub_save_quiet,
+    cs_wf_rollback_sub_state,
+    cs_wf_verify_agent_account_before_prompt, cs_wf_rate_limit_offer,
+    cs_wf_format_hosts_local_first,
+    cs_wf_sub_handle_list, cs_wf_sub_handle_add, cs_wf_sub_handle_switch,
+    cs_wf_sub_handle_logout, cs_wf_sub_handle_remove, cs_wf_sub_handle_usage,
+    cs_wf_sub_handle_rate_limit, cs_wf_sub_step,
+    cs_wf_ensure_model_catalog, cs_wf_model_catalog_reset_store,
+    cs_wf_model_catalog_snapshot, cs_wf_model_catalog_error, cs_wf_model_step

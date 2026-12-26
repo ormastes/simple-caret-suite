@@ -61,6 +61,7 @@ use std.common.contracts.provider_cli.subscription_profile_v1.{
     login_env_plan_get_v1
 }
 use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1, verify_effective_account_v1}
+use app.llm_caret.cs_profile_workflow_v1.{cs_wf_format_hosts_local_first}
 use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
 use app.llm_caret.workbench.remote_subscription_switch_v1.{
     RemoteHostSubscriptionTableV1,
@@ -1815,7 +1816,11 @@ fn cs_apply_action_with_subscriptions(
     if head.starts_with("orchestrator:"):
         val orch_line = action.substring(13, action.byte_len())
         val orch_words = cs_shell_words(orch_line)
-        val outcome = cs_orchestrator_dispatch_v1(d.session, orch_words)
+        val raw_outcome = cs_orchestrator_dispatch_v1(d.session, orch_words)
+        val outcome = if orch_words.len() > 0 and orch_words[0] == "hosts":
+            cs_wf_format_hosts_local_first("local", raw_outcome)
+        else:
+            raw_outcome
         return (cs_refresh(d), outcome)
     if head == "pane:kill":
         if words.len() < 3:

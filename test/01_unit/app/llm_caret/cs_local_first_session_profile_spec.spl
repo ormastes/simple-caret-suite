@@ -3,6 +3,7 @@
 # @cover src/app/llm_caret/model_catalog_v1.spl 80%
 # @cover src/app/llm_caret/openai_compat.spl 80%
 # @cover src/app/llm_caret/workbench/session_launcher.spl 80%
+# @cover src/app/llm_caret/cs_profile_workflow_v1.spl 80%
 # @cover src/app/llm_caret/cs_dashboard.spl 80%
 # @cover src/app/llm_caret/cs_main.spl 80%
 """
@@ -69,22 +70,26 @@ use app.llm_caret.workbench.session_launcher.{
 }
 use app.llm_caret.workbench.host_picker.{new_host_picker_state_v1}
 use app.llm_caret.workbench.mouse_router.{caret_rect_v1}
-use app.llm_caret.cs_dashboard.{
+use app.llm_caret.cs_dashboard_model.{
     CsAgent,
     CsDashboard,
-    cs_dashboard_new,
-    cs_verify_agent_account_before_prompt_v1,
-    cs_rate_limit_offer_v1
+    cs_dashboard_new
 }
-use app.llm_caret.cs_main.{
-    cs_sub_reset_store,
-    cs_sub_store_snapshot,
-    cs_sub_store_error_snapshot,
-    cs_sub_step,
-    cs_model_catalog_reset_store,
-    cs_model_catalog_snapshot,
-    cs_model_catalog_error_snapshot,
-    cs_model_step
+use app.llm_caret.cs_profile_workflow_v1.{
+    cs_wf_sub_reset_store,
+    cs_wf_sub_store_snapshot,
+    cs_wf_sub_store_error,
+    cs_wf_login_agent_snapshot,
+    cs_wf_set_login_agent,
+    cs_wf_sub_save_quiet,
+    cs_wf_verify_agent_account_before_prompt,
+    cs_wf_rate_limit_offer,
+    cs_wf_format_hosts_local_first,
+    cs_wf_sub_step,
+    cs_wf_model_catalog_reset_store,
+    cs_wf_model_catalog_snapshot,
+    cs_wf_model_catalog_error,
+    cs_wf_model_step
 }
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
@@ -103,18 +108,28 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
         val base = TMP_ROOT + "/skydive_cs_l05_persist"
         val _c0 = dir_remove_all(base)
         val store_path = base + "/subs.sdn"
-        cs_sub_reset_store(store_path)
+        cs_wf_sub_reset_store(store_path)
         var d = cs_dashboard_new("l05-sess")
 
         step("Add two isolated codex profiles with execution metadata and authenticate both")
-        val r_add_a = cs_sub_step(d, "/sub add codex-a codex " + base + "/iso/a --exec-host local --exec-user alice --cred-ref env:CODEX_A_KEY --default")
+        val r_add_a = cs_wf_sub_step(d, "/sub add codex-a codex " + base + "/iso/a --exec-host local --exec-user alice --cred-ref env:CODEX_A_KEY --default")
         expect(r_add_a.1).to_contain("added subscription codex-a")
-        val r_add_b = cs_sub_step(d, "/sub add codex-b codex " + base + "/iso/b --exec-host local --exec-user alice --cred-ref keychain:codex-b")
+        val r_add_b = cs_wf_sub_step(d, "/sub add codex-b codex " + base + "/iso/b --exec-host local --exec-user alice --cred-ref keychain:codex-b")
         expect(r_add_b.1).to_contain("added subscription codex-b")
-        val _ca0 = cs_sub_step(d, "/sub login codex-a")
-        val _ca1 = cs_sub_step(d, "/sub confirm codex-a --exit-code 0 --status-output ok")
-        val _cb0 = cs_sub_step(d, "/sub login codex-b")
-        val _cb1 = cs_sub_step(d, "/sub confirm codex-b --exit-code 0 --status-output ok")
+
+        var auth_store = cs_wf_sub_store_snapshot()
+        var auth_agent = cs_wf_login_agent_snapshot()
+        val pa = auth_store.find_profile("codex-a").unwrap()
+        val pb = auth_store.find_profile("codex-b").unwrap()
+        auth_agent.store = auth_store
+        expect(auth_agent.begin_login(pa, false, "", "", 1000).is_ok()).to_equal(true)
+        expect(auth_agent.confirm_browser_complete("codex-a", 1001).is_ok()).to_equal(true)
+        expect(auth_agent.complete_status_check("codex-a", 0, "ok", 1002).is_ok()).to_equal(true)
+        expect(auth_agent.begin_login(pb, false, "", "", 1010).is_ok()).to_equal(true)
+        expect(auth_agent.confirm_browser_complete("codex-b", 1011).is_ok()).to_equal(true)
+        expect(auth_agent.complete_status_check("codex-b", 0, "ok", 1012).is_ok()).to_equal(true)
+        cs_wf_set_login_agent(auth_agent)
+        expect(cs_wf_sub_save_quiet()).to_equal("")
 
         step("Simulate a running agent bound to codex-a, then switch next-launch default to codex-b")
         val a1 = CsAgent(
@@ -139,13 +154,13 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
             pins: [],
             mru: []
         )
-        val r_sw = cs_sub_step(d, "/sub switch codex-b --scope local")
+        val r_sw = cs_wf_sub_step(d, "/sub switch codex-b --scope local")
         expect(r_sw.1).to_contain("switched codex (scope=local) -> codex-b")
         expect(d.agents[0].subscription_id).to_equal("codex-a")
 
         step("Simulate restart and verify active selection and metadata persist")
-        cs_sub_reset_store(store_path)
-        val snap = cs_sub_store_snapshot()
+        cs_wf_sub_reset_store(store_path)
+        val snap = cs_wf_sub_store_snapshot()
         expect(snap.active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-b")
         val meta_a = snap.profile_metadata("codex-a")
         expect(meta_a.execution_host).to_equal("local")
@@ -153,10 +168,14 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
         expect(meta_a.credential_ref).to_equal("env:CODEX_A_KEY")
         expect(meta_a.isolation_supported).to_equal(true)
 
+        step("Verify /sub usage and /sub rate-limit stay honest and never auto-switch")
+        expect(cs_wf_sub_step(d, "/sub usage codex-a").1).to_contain("remaining=unknown")
+        expect(cs_wf_sub_step(d, "/sub rate-limit a1").1).to_contain("NOT auto-switched")
+
         step("Verify effective account check and rate-limit offer never auto-switch")
-        expect(cs_verify_agent_account_before_prompt_v1(d, "a1", snap, "local").unwrap()).to_equal("codex-a")
-        expect(cs_verify_agent_account_before_prompt_v1(d, "a1", snap, "worker-b").is_err()).to_equal(true)
-        val offer = cs_rate_limit_offer_v1(d, snap, "a1")
+        expect(cs_wf_verify_agent_account_before_prompt(d, "a1", snap, "local").unwrap()).to_equal("codex-a")
+        expect(cs_wf_verify_agent_account_before_prompt(d, "a1", snap, "worker-b").is_err()).to_equal(true)
+        val offer = cs_wf_rate_limit_offer(d, snap, "a1")
         expect(offer).to_contain("NOT auto-switched")
         expect(offer).to_contain("/sub open codex-b")
         expect(snap.active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-b")
@@ -167,13 +186,13 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
         val base = TMP_ROOT + "/skydive_cs_l05_rollback"
         val _c0 = dir_remove_all(base)
         val store_path = base + "/subs.sdn"
-        cs_sub_reset_store(store_path)
+        cs_wf_sub_reset_store(store_path)
         val d = cs_dashboard_new("l05-rb")
 
-        expect(cs_sub_step(d, "/sub add codex-1 codex " + base + "/iso/1 --default").1).to_contain("added subscription codex-1")
-        expect(cs_sub_step(d, "/sub add codex-2 codex " + base + "/iso/2").1).to_contain("added subscription codex-2")
-        expect(cs_sub_step(d, "/sub switch codex-1 --scope local").1).to_contain("-> codex-1")
-        expect(cs_sub_step(d, "/sub switch codex-1 --host worker-b").1).to_contain("-> codex-1")
+        expect(cs_wf_sub_step(d, "/sub add codex-1 codex " + base + "/iso/1 --default").1).to_contain("added subscription codex-1")
+        expect(cs_wf_sub_step(d, "/sub add codex-2 codex " + base + "/iso/2").1).to_contain("added subscription codex-2")
+        expect(cs_wf_sub_step(d, "/sub switch codex-1 --scope local").1).to_contain("-> codex-1")
+        expect(cs_wf_sub_step(d, "/sub switch codex-1 --host worker-b").1).to_contain("-> codex-1")
 
         step("Force deterministic save failure by replacing .scopes.sdn with a directory")
         val scopes_path = store_path + ".scopes.sdn"
@@ -181,13 +200,13 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
         expect(dir_create_all(scopes_path)).to_equal(true)
         expect(is_dir(scopes_path)).to_equal(true)
 
-        val local_fail = cs_sub_step(d, "/sub switch codex-2 --scope local")
+        val local_fail = cs_wf_sub_step(d, "/sub switch codex-2 --scope local")
         expect(local_fail.1).to_contain("sub switch save error")
-        expect(cs_sub_store_snapshot().active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-1")
+        expect(cs_wf_sub_store_snapshot().active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-1")
 
-        val remote_fail = cs_sub_step(d, "/sub switch codex-2 --host worker-b")
+        val remote_fail = cs_wf_sub_step(d, "/sub switch codex-2 --host worker-b")
         expect(remote_fail.1).to_contain("sub switch save error (remote)")
-        expect(cs_sub_store_snapshot().active_subscription("worker-b", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-1")
+        expect(cs_wf_sub_store_snapshot().active_subscription("worker-b", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-1")
 
         val _c1 = dir_remove_all(base)
 
@@ -204,7 +223,9 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
 
         step("Empty existing store is rejected as corrupt")
         val empty_path = base + "/empty.sdn"
-        expect(file_write(empty_path, "")).to_equal(true)
+        # Use whitespace-only content because rt_file_write_text_at skips O_CREAT for data_len==0.
+        expect(file_write(empty_path, "\n")).to_equal(true)
+        expect(file_exists(empty_path)).to_equal(true)
         expect(CaretSubscriptionStoreV1.load_or_new(empty_path).is_err()).to_equal(true)
 
         step("Directory path is rejected")
@@ -219,8 +240,8 @@ describe "L05: local-first multi-profile store, rollback, and fail-closed safety
         env_set("HOME", "")
         env_set("USERPROFILE", "")
         env_set("CARET_SUB_STORE_PATH", "")
-        cs_sub_reset_store("")
-        expect(cs_sub_store_error_snapshot()).to_contain("private-home-unavailable")
+        cs_wf_sub_reset_store("")
+        expect(cs_wf_sub_store_error()).to_contain("private-home-unavailable")
         env_set("HOME", prev_home)
         env_set("USERPROFILE", prev_user)
         env_set("CARET_SUB_STORE_PATH", prev_sub)
@@ -436,13 +457,50 @@ describe "M01: per-user model catalog and discovery helpers":
         env_set("HOME", "")
         env_set("USERPROFILE", "")
         env_set("CARET_MODEL_CATALOG_PATH", "")
-        cs_model_catalog_reset_store("")
-        expect(cs_model_catalog_error_snapshot()).to_contain("private-home-unavailable")
+        cs_wf_model_catalog_reset_store("")
+        expect(cs_wf_model_catalog_error()).to_contain("private-home-unavailable")
         env_set("HOME", prev_home)
         env_set("USERPROFILE", prev_user)
         env_set("CARET_MODEL_CATALOG_PATH", prev_cat)
 
         val _c1 = dir_remove_all(base)
+
+    it "supports /model workflow commands with rollback on save error":
+        val base = TMP_ROOT + "/skydive_cs_m01_wf"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        val model_file = base + "/wf.gguf"
+        expect(file_write(model_file, "gguf-wf")).to_equal(true)
+        val cat_path = base + "/models.sdn"
+        cs_wf_model_catalog_reset_store(cat_path)
+        val d = cs_dashboard_new("m01-wf")
+
+        expect(cs_wf_model_step(d, "/model add gguf slang_local " + model_file + " tiny-v1").1).to_contain("added model gguf")
+        expect(cs_wf_model_step(d, "/model add vllm openai_compat http://127.0.0.1:8000 qwen-a").1).to_contain("added model vllm")
+        expect(cs_wf_model_step(d, "/model edit vllm --model qwen-b --host local").1).to_contain("edited model vllm")
+        expect(cs_wf_model_step(d, "/model list").1).to_contain("qwen-b")
+        expect(cs_wf_model_step(d, "/model select vllm").1).to_contain("selected model vllm")
+        expect(cs_wf_model_step(d, "/model disable gguf").1).to_contain("disabled model gguf")
+        expect(cs_wf_model_step(d, "/model enable gguf").1).to_contain("enabled model gguf")
+        expect(cs_wf_model_step(d, "/model refresh gguf").1).to_contain("status=ready")
+        expect(cs_wf_model_step(d, "/model test vllm --cancel").1).to_contain("cancelled")
+
+        val _rm = file_delete(cat_path)
+        expect(dir_create_all(cat_path)).to_equal(true)
+        expect(is_dir(cat_path)).to_equal(true)
+        expect(cs_wf_model_step(d, "/model select gguf").1).to_contain("model select save error")
+        expect(cs_wf_model_catalog_snapshot().selected_alias).to_equal("vllm")
+
+        val _c1 = dir_remove_all(base)
+
+describe "Local-first /hosts formatter":
+    it "shows local ready when controller is offline and preserves raw hosts-listed SDN replies":
+        val offline = cs_wf_format_hosts_local_first("dev-box", "controller unreachable")
+        expect(offline).to_contain("local (dev-box) [ready, local-only]")
+        expect(offline).to_contain("controller: disconnected (controller unreachable)")
+
+        val raw_sdn = "kind: hosts-listed\nhosts:\n  - id: dev-box"
+        expect(cs_wf_format_hosts_local_first("dev-box", raw_sdn)).to_equal(raw_sdn)
 
 describe "Session launcher effective host and data destination":
     it "displays effective host and destination and emits bound launch specs without breaking defaults":
