@@ -8,6 +8,7 @@
 **TUI Mockup Spec:** [caret_suite_tui_and_container_orchestrator_tui.md](../../../05_design/caret_suite_tui_and_container_orchestrator_tui.md)
 **System Test Plan & Agent Tasks:** [System Test Plan](../../sys_test/caret_suite_tui_and_container_orchestrator_carbon.md) · [Agent Tasks](../../agent_tasks/caret_suite_tui_and_container_orchestrator_carbon.md)
 **Machine-Readable Inventory:** [caret_suite_orchestrator_inventory_2026-12-14.sdn](caret_suite_orchestrator_inventory_2026-12-14.sdn)
+**2026-12-26 Follow-up Carbon Plan (Local Container & Remote Linux Host Container):** [caret_suite_cs_local_and_remote_linux_container_carbon_2026-12-26.md](caret_suite_cs_local_and_remote_linux_container_carbon_2026-12-26.md)
 
 ---
 

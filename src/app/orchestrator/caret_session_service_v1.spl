@@ -16,7 +16,9 @@ use std.nogc_sync_mut.orchestration.server_policy_load_v1.server_policy_load_eff
 use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.{
     WorkerAutoRegistryV1, worker_auto_registry_new_v1,
     worker_auto_registry_load_v1, worker_auto_registry_save_v1}
-use app.orchestrator.worker_auto_channel_v1.worker_auto_service_handle_v1
+use app.orchestrator.worker_auto_channel_v1.{
+    WorkerAutoLaunchStoreV1, worker_auto_launch_store_new_v1,
+    worker_auto_launch_service_handle_v1, worker_auto_service_handle_v1}
 use std.nogc_sync_mut.sosix.fs_v1.sosix_fs_host_arch
 use std.nogc_async_mut.sosix.host_facade.{sosix_host_os}
 use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
@@ -251,6 +253,7 @@ struct CaretServiceStateV1:
     policy: ServerMachinePolicyV1
     registry_path: text
     auto_registry: WorkerAutoRegistryV1
+    auto_launches: WorkerAutoLaunchStoreV1
 
 fn _caret_now_ms_v1() -> i64:
     val now_ms = sosix_time_now_unix_micros() / 1000
@@ -555,6 +558,15 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
     if (not st.direct_local_disabled and st.dispatch.workers.contains_key(st.worker_id) and
             st.dispatch.workers[st.worker_id].listen_addr == info.listen_addr):
         st.dispatch = caret_registry_refresh_worker_heartbeat_v1(st.dispatch, st.worker_id, now_ms, 300000)
+
+    if action.starts_with("auto-launch-"):
+        val mono_now = sosix_time_now_monotonic_ms()
+        val mono_ms = if mono_now > 0: mono_now else: 1
+        val (next_launches, launch_reply) = worker_auto_launch_service_handle_v1(
+            st.auto_registry, st.auto_launches, st.direct_local_disabled,
+            action, target, args, mono_ms)
+        st.auto_launches = next_launches
+        return (st, false, launch_reply)
 
     if ["auto-grant-issue", "auto-register", "auto-heartbeat", "auto-link-loss",
             "auto-roster", "auto-drain", "auto-revoke", "auto-advance-generation"].contains(action):
@@ -1589,7 +1601,8 @@ pub fn orchestrator_caret_serve_command_v1(args: [text]) -> OrchestratorValidati
         direct_local_disabled: direct_local_disabled,
         policy: machine_policy,
         registry_path: registry_file,
-        auto_registry: loaded_auto_reg
+        auto_registry: loaded_auto_reg,
+        auto_launches: worker_auto_launch_store_new_v1()
     )
     if not direct_local_disabled:
         val self_inv = _orch_caret_self_worker_inventory_v1(info, svc_state, _caret_now_ms_v1())
