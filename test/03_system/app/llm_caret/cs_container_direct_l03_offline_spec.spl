@@ -1,0 +1,198 @@
+# @cover src/app/llm_caret/cs_container_direct_v1.spl 80%
+# @req L03
+# Direct offline Simple Container spec: no CS dashboard, no orchestrator, no network.
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.container_session.podman_session_v1.{PodmanMountV1}
+use app.llm_caret.cs_container_direct_v1.{
+    CsDirectContainerPolicyV1,
+    cs_direct_container_default_offline_policy_v1,
+    cs_direct_container_validate_mounts_v1,
+    cs_direct_container_build_spec_v1,
+    cs_direct_container_run_argv_v1,
+    cs_direct_container_run_offline_v1
+}
+
+var _l03_calls: [text] = []
+var _l03_timeouts: [i64] = []
+var _l03_run_exit: i64 = 0
+var _l03_run_stdout: text = ""
+var _l03_run_stderr: text = ""
+var _l03_rm_calls: i64 = 0
+var _l03_exists_calls: i64 = 0
+var _l03_run_calls: i64 = 0
+
+fn _l03_reset(exit_code: i64, stdout: text, stderr: text):
+    _l03_calls = []
+    _l03_timeouts = []
+    _l03_run_exit = exit_code
+    _l03_run_stdout = stdout
+    _l03_run_stderr = stderr
+    _l03_rm_calls = 0
+    _l03_exists_calls = 0
+    _l03_run_calls = 0
+
+fn _l03_join(prog: text, args: [text]) -> text:
+    var out = prog
+    for a in args:
+        out = out + " " + a
+    out
+
+fn _l03_runner(prog: text, args: [text], timeout_ms: i64) -> (text, text, i64):
+    _l03_calls.push(_l03_join(prog, args))
+    _l03_timeouts.push(timeout_ms)
+    if args.len() > 0 and args[0] == "run":
+        _l03_run_calls = _l03_run_calls + 1
+        return (_l03_run_stdout, _l03_run_stderr, _l03_run_exit)
+    if args.len() > 0 and args[0] == "rm":
+        _l03_rm_calls = _l03_rm_calls + 1
+        return ("", "", 0)
+    if args.len() >= 2 and args[0] == "container" and args[1] == "exists":
+        _l03_exists_calls = _l03_exists_calls + 1
+        return ("", "", 1)
+    ("", "unexpected command", 127)
+
+fn _l03_image_present(_img: text) -> bool:
+    true
+
+fn _l03_image_missing(_img: text) -> bool:
+    false
+
+describe "CS direct offline container runner (L03)":
+    it "runs cached image offline with --network none, --pull=never, mounts, timeout, and single reap":
+        _l03_reset(0, "hello-offline\n", "warn-msg\n")
+        val home = "/home/tester"
+        val ws = "/tmp/direct-l03-ws"
+        var policy = cs_direct_container_default_offline_policy_v1(ws, home)
+        policy.read_only_mounts = [
+            PodmanMountV1(source: "/tmp/direct-l03-ro", target: "/ro-data", read_only: true)
+        ]
+        policy.timeout_seconds = 75
+
+        expect(policy.allow_image_pull).to_equal(false)
+        expect(policy.network).to_equal("none")
+        val spec = cs_direct_container_build_spec_v1(
+            "direct-l03-ok", "owner-l03", "docker.io/library/alpine:latest",
+            ["/bin/sh", "-c", "echo hi"], policy
+        ).unwrap()
+
+        val argv = cs_direct_container_run_argv_v1(spec, policy.allow_image_pull).unwrap()
+        expect(argv[0]).to_equal("podman")
+        expect(argv[1]).to_equal("run")
+        expect(argv[2]).to_equal("--pull=never")
+        expect(argv).to_contain("--network")
+        expect(argv).to_contain("none")
+        expect(argv).to_contain("--timeout")
+        expect(argv).to_contain("75")
+        expect(argv).to_contain("{ws}:{ws}:rw")
+        expect(argv).to_contain("/tmp/direct-l03-ro:/ro-data:ro")
+
+        var saw_net_none = false
+        var idx = 0
+        while idx + 1 < argv.len():
+            if argv[idx] == "--network" and argv[idx + 1] == "none":
+                saw_net_none = true
+            idx = idx + 1
+        expect(saw_net_none).to_equal(true)
+
+        val run_res = cs_direct_container_run_offline_v1(
+            spec, policy, _l03_image_present, _l03_runner
+        ).unwrap()
+        expect(run_res.exit_code).to_equal(0)
+        expect(run_res.stdout).to_equal("hello-offline\n")
+        expect(run_res.stderr).to_equal("warn-msg\n")
+        expect(run_res.reaped).to_equal(true)
+        expect(run_res.error).to_equal("")
+        expect(_l03_run_calls).to_equal(1)
+        expect(_l03_rm_calls).to_equal(1)
+        expect(_l03_exists_calls).to_equal(1)
+        expect(_l03_timeouts[0]).to_equal(75000)
+        expect(_l03_calls[0]).to_contain("--pull=never")
+        expect(_l03_calls[0]).to_contain("--network none")
+        expect(_l03_calls[0]).to_contain("{ws}:{ws}:rw")
+        expect(_l03_calls[0]).to_contain("/tmp/direct-l03-ro:/ro-data:ro")
+        expect(_l03_calls[0]).to_contain("--timeout 75")
+
+    it "still triggers a single cleanup reap on non-zero container exit":
+        _l03_reset(42, "partial-out\n", "boom\n")
+        val policy = cs_direct_container_default_offline_policy_v1("/tmp/direct-l03-fail", "/home/tester")
+        val spec = cs_direct_container_build_spec_v1(
+            "direct-l03-fail", "owner-l03", "docker.io/library/alpine:latest",
+            ["/bin/sh", "-c", "exit 42"], policy
+        ).unwrap()
+
+        val run_res = cs_direct_container_run_offline_v1(
+            spec, policy, _l03_image_present, _l03_runner
+        ).unwrap()
+        expect(run_res.exit_code).to_equal(42)
+        expect(run_res.stdout).to_equal("partial-out\n")
+        expect(run_res.stderr).to_equal("boom\n")
+        expect(run_res.reaped).to_equal(true)
+        expect(run_res.error).to_equal("")
+        expect(_l03_run_calls).to_equal(1)
+        expect(_l03_rm_calls).to_equal(1)
+        expect(_l03_exists_calls).to_equal(1)
+
+    it "fails closed on missing image when allow_image_pull is false with zero runner calls":
+        _l03_reset(0, "", "")
+        val policy = cs_direct_container_default_offline_policy_v1("/tmp/direct-l03-miss", "/home/tester")
+        val spec = cs_direct_container_build_spec_v1(
+            "direct-l03-miss", "owner-l03", "docker.io/library/missing:latest",
+            ["/bin/true"], policy
+        ).unwrap()
+
+        val res = cs_direct_container_run_offline_v1(
+            spec, policy, _l03_image_missing, _l03_runner
+        )
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_equal("container_image_missing_no_pull")
+        expect(_l03_calls.len()).to_equal(0)
+        expect(_l03_run_calls).to_equal(0)
+        expect(_l03_rm_calls).to_equal(0)
+        expect(_l03_exists_calls).to_equal(0)
+
+    it "refuses unsafe RW mounts, traversal, secret directories, and writable entries in read_only_mounts":
+        val home = "/home/tester"
+        val bad_workspaces = [
+            "",
+            "relative/path",
+            "/",
+            "/home",
+            home,
+            "/etc",
+            "/etc/sub",
+            "/tmp",
+            "/tmp/a/../b",
+            "/tmp/a:b",
+            "/tmp/a,b",
+            "/home/tester/.ssh",
+            "/home/tester/.gnupg",
+            "/home/tester/.config/gh",
+            "/home/tester/.aws"
+        ]
+        for bad in bad_workspaces:
+            val pol = cs_direct_container_default_offline_policy_v1(bad, home)
+            expect(cs_direct_container_validate_mounts_v1(pol).is_err()).to_equal(true)
+
+        step("Reject read_only=false inside read_only_mounts")
+        var rw_in_ro = cs_direct_container_default_offline_policy_v1("/tmp/direct-l03-ok", home)
+        rw_in_ro.read_only_mounts = [
+            PodmanMountV1(source: "/tmp/extra", target: "/extra", read_only: false)
+        ]
+        expect(cs_direct_container_validate_mounts_v1(rw_in_ro).is_err()).to_equal(true)
+
+        step("Reject secret directories inside read_only_mounts")
+        for secret_path in ["/home/tester/.ssh", "/home/tester/.gnupg", "/home/tester/.config/gh", "/home/tester/.aws"]:
+            var sec_pol = cs_direct_container_default_offline_policy_v1("/tmp/direct-l03-ok", home)
+            sec_pol.read_only_mounts = [
+                PodmanMountV1(source: secret_path, target: "/mnt/secret", read_only: true)
+            ]
+            expect(cs_direct_container_validate_mounts_v1(sec_pol).is_err()).to_equal(true)
+
+        step("Reject unsupported network and non-positive timeout")
+        var bad_net = cs_direct_container_default_offline_policy_v1("/tmp/direct-l03-ok", home)
+        bad_net.network = "bridge"
+        expect(cs_direct_container_build_spec_v1("n1", "o1", "alpine", ["/bin/true"], bad_net).is_err()).to_equal(true)
+
+        var bad_to = cs_direct_container_default_offline_policy_v1("/tmp/direct-l03-ok", home)
+        bad_to.timeout_seconds = 0
+        expect(cs_direct_container_build_spec_v1("n1", "o1", "alpine", ["/bin/true"], bad_to).is_err()).to_equal(true)

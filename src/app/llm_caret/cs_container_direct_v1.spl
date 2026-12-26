@@ -1,0 +1,207 @@
+# cs_container_direct_v1.spl - standalone direct offline container runner.
+#
+# Thin wrapper directly over `std.nogc_sync_mut.container_session.podman_session_v1`
+# with NO CS dashboard, NO orchestrator, NO network calls, and NO raw `rt_*` calls.
+# Enforces fail-closed mount validation, explicit offline `--pull=never` when
+# image pulling is disabled, preflight local image check before invoking the
+# engine runner, and guaranteed cleanup reap via `podman_session_reap_v1`.
+
+use std.nogc_sync_mut.container_session.podman_session_v1.{
+    PodmanMountV1, PodmanSessionSpecV1, PodmanSessionRunV1,
+    podman_session_path_valid_v1, podman_session_run_argv_v1,
+    podman_session_reap_v1
+}
+
+@allow(primitive_api)
+pub struct CsDirectContainerPolicyV1:
+    allow_image_pull: bool
+    network: text
+    workspace_rw: text
+    read_only_mounts: [PodmanMountV1]
+    timeout_seconds: i64
+    home_dir: text
+
+pub fn cs_direct_container_default_offline_policy_v1(
+        workspace_rw: text, home_dir: text) -> CsDirectContainerPolicyV1:
+    CsDirectContainerPolicyV1(
+        allow_image_pull: false,
+        network: "none",
+        workspace_rw: workspace_rw,
+        read_only_mounts: [],
+        timeout_seconds: 120,
+        home_dir: home_dir
+    )
+
+fn _cs_direct_normal_path_v1(path: text) -> text:
+    if not podman_session_path_valid_v1(path):
+        return ""
+    var out = ""
+    for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            return ""
+        out = out + "/" + part
+    if out == "":
+        return "/"
+    out
+
+fn _cs_direct_under_v1(path: text, root: text) -> bool:
+    root != "" and (path == root or path.starts_with(root + "/"))
+
+fn _cs_direct_has_secret_dir_v1(path: text) -> bool:
+    for secret in ["/.ssh", "/.gnupg", "/.config/gh", "/.aws"]:
+        if path.contains(secret):
+            return true
+    false
+
+fn _cs_direct_validate_raw_path_v1(path: text, label: text) -> Result<text, text>:
+    if path == "":
+        return Err("container_mount_path_empty: " + label)
+    if not path.starts_with("/"):
+        return Err("container_mount_path_relative: " + label)
+    if path.contains(":") or path.contains(","):
+        return Err("container_mount_path_separator: " + label)
+    val normal = _cs_direct_normal_path_v1(path)
+    if normal == "":
+        return Err("container_mount_path_invalid: " + label)
+    Ok(normal)
+
+fn _cs_direct_network_valid_v1(network: text) -> bool:
+    network == "none" or network == "private" or network == "host"
+
+pub fn cs_direct_container_validate_mounts_v1(
+        policy: CsDirectContainerPolicyV1) -> Result<bool, text>:
+    val ws = _cs_direct_validate_raw_path_v1(policy.workspace_rw, "workspace_rw")?
+    if _cs_direct_has_secret_dir_v1(ws):
+        return Err("container_rw_mount_secret_refused: " + ws)
+    val exact_forbidden = [
+        "/", "/home", "/root", "/etc", "/usr", "/bin", "/sbin", "/lib",
+        "/var", "/run", "/opt", "/tmp", "/mnt", "/srv"
+    ]
+    for exact in exact_forbidden:
+        if ws == exact:
+            return Err("container_rw_mount_refused: " + ws)
+    val normal_home = if policy.home_dir != "": _cs_direct_normal_path_v1(policy.home_dir) else: ""
+    if normal_home != "" and ws == normal_home:
+        return Err("container_rw_mount_home_refused: " + ws)
+    val system_trees = [
+        "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
+        "/boot", "/dev", "/proc", "/sys"
+    ]
+    for tree in system_trees:
+        if _cs_direct_under_v1(ws, tree):
+            return Err("container_rw_mount_system_tree_refused: " + ws)
+    for mount in policy.read_only_mounts:
+        if not mount.read_only:
+            return Err("container_ro_mount_not_readonly: " + mount.source)
+        val src = _cs_direct_validate_raw_path_v1(mount.source, "read_only_mounts.source")?
+        val dst = _cs_direct_validate_raw_path_v1(mount.target, "read_only_mounts.target")?
+        if _cs_direct_has_secret_dir_v1(src):
+            return Err("container_ro_mount_secret_refused: " + src)
+        if _cs_direct_has_secret_dir_v1(dst):
+            return Err("container_ro_mount_secret_refused: " + dst)
+    Ok(true)
+
+pub fn cs_direct_container_build_spec_v1(
+        name: text, owner: text, image: text, command: [text],
+        policy: CsDirectContainerPolicyV1) -> Result<PodmanSessionSpecV1, text>:
+    cs_direct_container_validate_mounts_v1(policy)?
+    if not _cs_direct_network_valid_v1(policy.network):
+        return Err("container_network_unsupported: " + policy.network)
+    if policy.timeout_seconds < 1:
+        return Err("container_timeout_invalid")
+    val ws = _cs_direct_normal_path_v1(policy.workspace_rw)
+    var mounts: [PodmanMountV1] = [
+        PodmanMountV1(source: ws, target: ws, read_only: false)
+    ]
+    for mount in policy.read_only_mounts:
+        val src = _cs_direct_normal_path_v1(mount.source)
+        val dst = _cs_direct_normal_path_v1(mount.target)
+        mounts.push(PodmanMountV1(source: src, target: dst, read_only: true))
+    Ok(PodmanSessionSpecV1(
+        name: name,
+        owner: owner,
+        image: image,
+        command: command,
+        workdir: ws,
+        mounts: mounts,
+        network: policy.network,
+        tty: false,
+        keep_id: true,
+        env: [],
+        timeout_seconds: policy.timeout_seconds,
+        instance: ""
+    ))
+
+pub fn cs_direct_container_run_argv_v1(
+        spec: PodmanSessionSpecV1, allow_image_pull: bool) -> Result<[text], text>:
+    val base = podman_session_run_argv_v1(spec)?
+    if allow_image_pull:
+        return Ok(base)
+    var out: [text] = []
+    var inserted = false
+    for part in base:
+        out.push(part)
+        if not inserted and part == "run":
+            out.push("--pull=never")
+            inserted = true
+    Ok(out)
+
+pub fn cs_direct_container_run_offline_v1(
+        spec: PodmanSessionSpecV1,
+        policy: CsDirectContainerPolicyV1,
+        image_exists: fn(text) -> bool,
+        runner: fn(text, [text], i64) -> (text, text, i64)) -> Result<PodmanSessionRunV1, text>:
+    if not policy.allow_image_pull and not image_exists(spec.image):
+        return Err("container_image_missing_no_pull")
+    cs_direct_container_validate_mounts_v1(policy)?
+    if not _cs_direct_network_valid_v1(policy.network):
+        return Err("container_network_unsupported: " + policy.network)
+    if policy.timeout_seconds < 1:
+        return Err("container_timeout_invalid")
+    val argv = cs_direct_container_run_argv_v1(spec, policy.allow_image_pull)?
+    val timeout_s = if spec.timeout_seconds > 0: spec.timeout_seconds else: policy.timeout_seconds
+    val timeout_ms = timeout_s * 1000
+    if argv.len() == 0:
+        return Err("podman-session-argv-empty")
+    var args: [text] = []
+    var idx = 1
+    while idx < argv.len():
+        args.push(argv[idx])
+        idx = idx + 1
+    val result = runner(argv[0], args, timeout_ms)
+    val reap_runner = \cmd_argv, t_ms:
+        if cmd_argv.len() == 0:
+            ("", "podman-session-argv-empty", -1)
+        else:
+            var rest: [text] = []
+            var r_idx = 1
+            while r_idx < cmd_argv.len():
+                rest.push(cmd_argv[r_idx])
+                r_idx = r_idx + 1
+            runner(cmd_argv[0], rest, t_ms)
+    match podman_session_reap_v1(spec.name, reap_runner):
+        case Ok(_):
+            Ok(PodmanSessionRunV1(
+                stdout: result.0,
+                stderr: result.1,
+                exit_code: result.2,
+                reaped: true,
+                error: ""
+            ))
+        case Err(reason):
+            Ok(PodmanSessionRunV1(
+                stdout: result.0,
+                stderr: result.1,
+                exit_code: result.2,
+                reaped: false,
+                error: reason
+            ))
+
+export CsDirectContainerPolicyV1
+export cs_direct_container_default_offline_policy_v1
+export cs_direct_container_validate_mounts_v1
+export cs_direct_container_build_spec_v1
+export cs_direct_container_run_argv_v1
+export cs_direct_container_run_offline_v1
