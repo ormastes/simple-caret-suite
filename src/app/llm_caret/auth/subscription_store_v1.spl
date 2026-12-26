@@ -20,13 +20,20 @@ use std.common.contracts.provider_cli.subscription_profile_v1.{
     subscription_registry_encode_sdn_v1,
     subscription_registry_decode_sdn_v1
 }
-use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_atomic_write, file_write}
+use std.io_runtime.{file_read_result}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write, file_write}
 use std.nogc_sync_mut.package_sffi.{set_permissions}
 
 pub struct CaretSubscriptionDirsV1:
     isolation_dir: text
     browser_profile_dir: text
+
+pub struct CaretProfileMetadataV1:
+    execution_host: text = "local"
+    execution_user: text = ""
+    credential_ref: text = ""
+    isolation_supported: bool = true
 
 fn _is_safe_ascii_text(value: text) -> bool:
     for byte in value.bytes():
@@ -151,9 +158,18 @@ fn _is_forbidden_secret_field(raw_key: text) -> bool:
         k.contains("apikey") or k == "credential" or k == "credentials" or
         k == "bearer" or k == "authorization" or k == "cookie")
 
+fn _looks_like_raw_secret_value(value: text) -> bool:
+    val v = value.trim().lower()
+    (v.contains("sk-") or v.contains("ghp_") or v.contains("gho_") or
+        v.contains("github_pat_") or v.contains("aiza") or v.contains("xox") or
+        v.contains("bearer ") or v.contains("-----begin ") or
+        v.contains("api_key=") or v.contains("apikey=") or v.contains("password=") or
+        v.contains("token="))
+
 fn _encode_scopes_sdn(
     active_by_scope: Dict<text, text>,
-    status_by_sub_id: Dict<text, LoginHandoffStateV1>
+    status_by_sub_id: Dict<text, LoginHandoffStateV1>,
+    metadata_by_sub_id: Dict<text, CaretProfileMetadataV1>
 ) -> Result<text, text>:
     var out = "subscription_scopes_v1 |kind, key, sub_id, value|\n"
     for k in active_by_scope.keys():
@@ -166,13 +182,30 @@ fn _encode_scopes_sdn(
         val esc_s = _escape_sdn_cell(sub_id)?
         val esc_st = _escape_sdn_cell(st_name)?
         out = out + "    \"status\", \"" + esc_s + "\", \"" + esc_s + "\", \"" + esc_st + "\"\n"
+    for sub_id in metadata_by_sub_id.keys():
+        val meta = metadata_by_sub_id[sub_id]
+        val esc_s = _escape_sdn_cell(sub_id)?
+        val esc_host = _escape_sdn_cell(meta.execution_host)?
+        val esc_user = _escape_sdn_cell(meta.execution_user)?
+        val esc_ref = _escape_sdn_cell(meta.credential_ref)?
+        val iso_txt = if meta.isolation_supported: "true" else: "false"
+        out = out + "    \"meta\", \"execution_host\", \"" + esc_s + "\", \"" + esc_host + "\"\n"
+        out = out + "    \"meta\", \"execution_user\", \"" + esc_s + "\", \"" + esc_user + "\"\n"
+        out = out + "    \"meta\", \"credential_ref\", \"" + esc_s + "\", \"" + esc_ref + "\"\n"
+        out = out + "    \"meta\", \"isolation_supported\", \"" + esc_s + "\", \"" + iso_txt + "\"\n"
     Ok(out)
+
+struct _DecodedScopesV1:
+    active_by_scope: Dict<text, text>
+    status_by_sub_id: Dict<text, LoginHandoffStateV1>
+    metadata_by_sub_id: Dict<text, CaretProfileMetadataV1>
 
 fn _decode_scopes_sdn(
     source: text,
     active_by_scope: Dict<text, text>,
-    status_by_sub_id: Dict<text, LoginHandoffStateV1>
-) -> Result<(Dict<text, text>, Dict<text, LoginHandoffStateV1>), text>:
+    status_by_sub_id: Dict<text, LoginHandoffStateV1>,
+    metadata_by_sub_id: Dict<text, CaretProfileMetadataV1>
+) -> Result<_DecodedScopesV1, text>:
     if source.byte_len() > 131072:
         return Err("subscription-scope-sdn-size-bound")
     val lines = source.split("\n")
@@ -180,6 +213,7 @@ fn _decode_scopes_sdn(
         return Err("subscription-scope-sdn-header-invalid")
     var next_scopes = active_by_scope
     var next_statuses = status_by_sub_id
+    var next_meta = metadata_by_sub_id
     var i: i64 = 1
     while i < lines.len():
         val line = lines[i]
@@ -195,42 +229,71 @@ fn _decode_scopes_sdn(
         val key = cells[1]
         val sub_id = cells[2]
         val value = cells[3]
-        if _is_forbidden_secret_field(kind) or _is_forbidden_secret_field(key) or _is_forbidden_secret_field(value):
+        if _is_forbidden_secret_field(kind) or _is_forbidden_secret_field(key) or _is_forbidden_secret_field(value) or _looks_like_raw_secret_value(value):
             return Err("subscription-registry-secret-key-forbidden")
         if kind == "scope":
             next_scopes[key] = sub_id
         elif kind == "status":
             next_statuses[sub_id] = _handoff_state_from_name(value)?
+        elif kind == "meta":
+            var meta = if next_meta.contains_key(sub_id): next_meta[sub_id] else: CaretProfileMetadataV1()
+            if key == "execution_host":
+                meta.execution_host = if value.trim() == "": "local" else: value.trim()
+            elif key == "execution_user":
+                meta.execution_user = value
+            elif key == "credential_ref":
+                meta.credential_ref = value
+            elif key == "isolation_supported":
+                if value == "true":
+                    meta.isolation_supported = true
+                elif value == "false":
+                    meta.isolation_supported = false
+                else:
+                    return Err("subscription-scope-sdn-invalid-bool:" + value)
+            else:
+                return Err("subscription-scope-sdn-unknown-meta-field:" + key)
+            next_meta[sub_id] = meta
         else:
             return Err("subscription-scope-sdn-unknown-kind:" + kind)
         i = i + 1
-    Ok((next_scopes, next_statuses))
+    Ok(_DecodedScopesV1(
+        active_by_scope: next_scopes,
+        status_by_sub_id: next_statuses,
+        metadata_by_sub_id: next_meta
+    ))
 
 pub class CaretSubscriptionStoreV1:
     store_path: text
     profiles: [SubscriptionProfileV1]
     active_by_scope: Dict<text, text>
     status_by_sub_id: Dict<text, LoginHandoffStateV1>
+    metadata_by_sub_id: Dict<text, CaretProfileMetadataV1>
 
     static fn new(store_path: text) -> CaretSubscriptionStoreV1:
         CaretSubscriptionStoreV1(
             store_path: store_path,
             profiles: [],
             active_by_scope: {},
-            status_by_sub_id: {}
+            status_by_sub_id: {},
+            metadata_by_sub_id: {}
         )
 
     static fn load_or_new(store_path: text) -> Result<CaretSubscriptionStoreV1, text>:
         if store_path.trim() == "":
             return Err("subscription-store-empty-path")
+        if is_dir(store_path):
+            return Err("subscription-store-unreadable-is-dir:" + store_path)
         if not file_exists(store_path):
             return Ok(CaretSubscriptionStoreV1.new(store_path))
-        val raw = file_read_text(store_path)
+        val raw = match file_read_result(store_path):
+            case Ok(content): content
+            case Err(err): return Err("subscription-store-unreadable:" + store_path + ":" + err)
         if raw.trim() == "":
-            return Ok(CaretSubscriptionStoreV1.new(store_path))
+            return Err("subscription-store-empty-corrupt:" + store_path)
         val snap = subscription_registry_decode_sdn_v1(raw)?
         var scopes: Dict<text, text> = {}
         var statuses: Dict<text, LoginHandoffStateV1> = {}
+        var metas: Dict<text, CaretProfileMetadataV1> = {}
         for p in snap.profiles:
             if p.last_verified_at_ms > 0:
                 statuses[p.sub_id] = LoginHandoffStateV1.Authenticated
@@ -240,19 +303,47 @@ pub class CaretSubscriptionStoreV1:
                 scopes[_scope_map_key("default", p.provider)] = p.sub_id
 
         val scopes_path = store_path + ".scopes.sdn"
+        if is_dir(scopes_path):
+            return Err("subscription-store-scopes-unreadable-is-dir:" + scopes_path)
         if file_exists(scopes_path):
-            val raw_scopes = file_read_text(scopes_path)
-            if raw_scopes.trim() != "":
-                val parsed = _decode_scopes_sdn(raw_scopes, scopes, statuses)?
-                scopes = parsed.0
-                statuses = parsed.1
+            val raw_scopes = match file_read_result(scopes_path):
+                case Ok(content): content
+                case Err(err): return Err("subscription-store-scopes-unreadable:" + scopes_path + ":" + err)
+            if raw_scopes.trim() == "":
+                return Err("subscription-store-scopes-empty-corrupt:" + scopes_path)
+            val parsed = _decode_scopes_sdn(raw_scopes, scopes, statuses, metas)?
+            scopes = parsed.active_by_scope
+            statuses = parsed.status_by_sub_id
+            metas = parsed.metadata_by_sub_id
 
         Ok(CaretSubscriptionStoreV1(
             store_path: store_path,
             profiles: snap.profiles,
             active_by_scope: scopes,
-            status_by_sub_id: statuses
+            status_by_sub_id: statuses,
+            metadata_by_sub_id: metas
         ))
+
+    fn clone_snapshot(self) -> CaretSubscriptionStoreV1:
+        var prof_copy: [SubscriptionProfileV1] = []
+        for p in self.profiles:
+            prof_copy.push(p)
+        var scope_copy: Dict<text, text> = {}
+        for k in self.active_by_scope.keys():
+            scope_copy[k] = self.active_by_scope[k]
+        var status_copy: Dict<text, LoginHandoffStateV1> = {}
+        for sid in self.status_by_sub_id.keys():
+            status_copy[sid] = self.status_by_sub_id[sid]
+        var meta_copy: Dict<text, CaretProfileMetadataV1> = {}
+        for mid in self.metadata_by_sub_id.keys():
+            meta_copy[mid] = self.metadata_by_sub_id[mid]
+        CaretSubscriptionStoreV1(
+            store_path: self.store_path,
+            profiles: prof_copy,
+            active_by_scope: scope_copy,
+            status_by_sub_id: status_copy,
+            metadata_by_sub_id: meta_copy
+        )
 
     fn _find_index(self, sub_id: text) -> i64:
         var i: i64 = 0
@@ -281,6 +372,11 @@ pub class CaretSubscriptionStoreV1:
     fn save(self) -> Result<bool, text>:
         if self.store_path.trim() == "":
             return Err("subscription-store-empty-path")
+        val scopes_path = self.store_path + ".scopes.sdn"
+        if is_dir(self.store_path):
+            return Err("subscription-store-write-target-is-dir:" + self.store_path)
+        if is_dir(scopes_path):
+            return Err("subscription-store-scopes-write-target-is-dir:" + scopes_path)
         val parent = _parent_dir_of(self.store_path)
         if parent != "":
             if not dir_create_all(parent):
@@ -291,21 +387,28 @@ pub class CaretSubscriptionStoreV1:
             profiles: self.profiles
         )
         val encoded = subscription_registry_encode_sdn_v1(snap)?
-        val wrote_main = if file_atomic_write(self.store_path, encoded):
-            true
-        else:
-            file_write(self.store_path, encoded)
+        val encoded_scopes = _encode_scopes_sdn(self.active_by_scope, self.status_by_sub_id, self.metadata_by_sub_id)?
+
+        var had_prev_main = false
+        var prev_main = ""
+        if file_exists(self.store_path):
+            match file_read_result(self.store_path):
+                case Ok(existing):
+                    had_prev_main = true
+                    prev_main = existing
+                case Err(_):
+                    ()
+
+        val wrote_main = file_atomic_write(self.store_path, encoded)
         if not wrote_main:
             return Err("subscription-store-write-failed:" + self.store_path)
         val _perm_main = set_permissions(self.store_path, 0o600)
 
-        val scopes_path = self.store_path + ".scopes.sdn"
-        val encoded_scopes = _encode_scopes_sdn(self.active_by_scope, self.status_by_sub_id)?
-        val wrote_scopes = if file_atomic_write(scopes_path, encoded_scopes):
-            true
-        else:
-            file_write(scopes_path, encoded_scopes)
+        val wrote_scopes = file_atomic_write(scopes_path, encoded_scopes)
         if not wrote_scopes:
+            if had_prev_main:
+                val _restored = file_atomic_write(self.store_path, prev_main)
+                val _perm_r = set_permissions(self.store_path, 0o600)
             return Err("subscription-store-scopes-write-failed:" + scopes_path)
         val _perm_scopes = set_permissions(scopes_path, 0o600)
         Ok(true)
@@ -366,7 +469,39 @@ pub class CaretSubscriptionStoreV1:
             if sid != sub_id:
                 next_statuses[sid] = self.status_by_sub_id[sid]
         self.status_by_sub_id = next_statuses
+
+        var next_meta: Dict<text, CaretProfileMetadataV1> = {}
+        for mid in self.metadata_by_sub_id.keys():
+            if mid != sub_id:
+                next_meta[mid] = self.metadata_by_sub_id[mid]
+        self.metadata_by_sub_id = next_meta
         Ok(true)
+
+    me set_profile_metadata(sub_id: text, meta: CaretProfileMetadataV1) -> Result<bool, text>:
+        if self._find_index(sub_id) < 0:
+            return Err("subscription-not-found:" + sub_id)
+        if (not _is_safe_ascii_text(meta.execution_host) or
+                not _is_safe_ascii_text(meta.execution_user) or
+                not _is_safe_ascii_text(meta.credential_ref)):
+            return Err("subscription-invalid-metadata")
+        if (_looks_like_raw_secret_value(meta.execution_host) or
+                _looks_like_raw_secret_value(meta.execution_user) or
+                _looks_like_raw_secret_value(meta.credential_ref) or
+                _is_forbidden_secret_field(meta.credential_ref)):
+            return Err("subscription-registry-secret-key-forbidden")
+        val clean_host = if meta.execution_host.trim() == "": "local" else: meta.execution_host.trim()
+        self.metadata_by_sub_id[sub_id] = CaretProfileMetadataV1(
+            execution_host: clean_host,
+            execution_user: meta.execution_user.trim(),
+            credential_ref: meta.credential_ref.trim(),
+            isolation_supported: meta.isolation_supported
+        )
+        Ok(true)
+
+    fn profile_metadata(self, sub_id: text) -> CaretProfileMetadataV1:
+        if self.metadata_by_sub_id.contains_key(sub_id):
+            return self.metadata_by_sub_id[sub_id]
+        CaretProfileMetadataV1()
 
     me set_active_subscription(scope_key: text, provider: ProviderCliProviderV1, sub_id: text) -> Result<bool, text>:
         if not _is_valid_scope_key(scope_key):
@@ -386,6 +521,14 @@ pub class CaretSubscriptionStoreV1:
         val sub_id = self.active_by_scope[key]
         self.find_profile(sub_id)
 
+    me clear_active_subscription_for_sub(sub_id: text):
+        var next_scopes: Dict<text, text> = {}
+        for k in self.active_by_scope.keys():
+            val v = self.active_by_scope[k]
+            if v != sub_id:
+                next_scopes[k] = v
+        self.active_by_scope = next_scopes
+
     me update_profile_status(sub_id: text, new_status: LoginHandoffStateV1, now_ms: i64) -> Result<bool, text>:
         if now_ms < 0:
             return Err("subscription-invalid-timestamp")
@@ -396,6 +539,12 @@ pub class CaretSubscriptionStoreV1:
         if new_status == LoginHandoffStateV1.Authenticated:
             var p = self.profiles[idx]
             p.last_verified_at_ms = now_ms
+            self.profiles[idx] = p
+        elif (new_status == LoginHandoffStateV1.Idle or
+                new_status == LoginHandoffStateV1.Failed or
+                new_status == LoginHandoffStateV1.Cancelled):
+            var p = self.profiles[idx]
+            p.last_verified_at_ms = 0
             self.profiles[idx] = p
         Ok(true)
 
@@ -430,4 +579,58 @@ pub class CaretSubscriptionStoreV1:
             browser_profile_dir: p.browser_profile_dir
         ))
 
-export CaretSubscriptionDirsV1, CaretSubscriptionStoreV1
+pub fn check_concurrent_profile_isolation_v1(
+    running_sub_ids: [text],
+    candidate_sub_id: text,
+    store: CaretSubscriptionStoreV1
+) -> Result<bool, text>:
+    val cand = match store.find_profile(candidate_sub_id):
+        case Some(p): p
+        case None: return Err("subscription-not-found:" + candidate_sub_id)
+    val cand_meta = store.profile_metadata(candidate_sub_id)
+    for rid in running_sub_ids:
+        if rid == "":
+            continue
+        val other = match store.find_profile(rid):
+            case Some(p): p
+            case None: continue
+        if other.provider != cand.provider:
+            continue
+        val other_meta = store.profile_metadata(rid)
+        if not cand_meta.isolation_supported or not other_meta.isolation_supported:
+            val separate_users = (cand_meta.execution_user != "" and
+                other_meta.execution_user != "" and
+                cand_meta.execution_user != other_meta.execution_user)
+            if not separate_users and rid != candidate_sub_id:
+                return Err("concurrent-profile-isolation-unsupported:" + candidate_sub_id + ":" + rid)
+        if rid != candidate_sub_id and other.config_dir == cand.config_dir:
+            val separate_users = (cand_meta.execution_user != "" and
+                other_meta.execution_user != "" and
+                cand_meta.execution_user != other_meta.execution_user)
+            if not separate_users:
+                return Err("profile-config-dir-collision:" + candidate_sub_id + ":" + rid)
+    Ok(true)
+
+pub fn verify_effective_account_v1(
+    bound_sub_id: text,
+    expected_provider: text,
+    expected_host: text,
+    store: CaretSubscriptionStoreV1
+) -> Result<SubscriptionProfileV1, text>:
+    if bound_sub_id.trim() == "":
+        return Err("effective-account-unbound")
+    val profile = match store.find_profile(bound_sub_id):
+        case Some(p): p
+        case None: return Err("effective-account-missing:" + bound_sub_id)
+    if store.profile_status(bound_sub_id) != LoginHandoffStateV1.Authenticated:
+        return Err("effective-account-not-authenticated:" + bound_sub_id)
+    val actual_prov = subscription_provider_name_v1(profile.provider)
+    if expected_provider != "" and actual_prov != expected_provider:
+        return Err("effective-account-provider-mismatch:" + actual_prov + "!=" + expected_provider)
+    val meta = store.profile_metadata(bound_sub_id)
+    if expected_host != "" and meta.execution_host != expected_host:
+        return Err("effective-account-host-mismatch:" + meta.execution_host + "!=" + expected_host)
+    Ok(profile)
+
+export CaretSubscriptionDirsV1, CaretProfileMetadataV1, CaretSubscriptionStoreV1,
+    check_concurrent_profile_isolation_v1, verify_effective_account_v1

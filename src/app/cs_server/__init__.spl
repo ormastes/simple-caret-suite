@@ -1,0 +1,10 @@
+# Caret Suite (CS) Server Package
+#
+# Standalone-extractable control plane, memory-only approval inbox, and
+# multi-backend LLM gateway for Caret Suite clients.
+# See doc/04_architecture/cs_server_repo_boundary.md.
+
+export use app.cs_server.access_policy_v1.*
+export use app.cs_server.approvals_v1.*
+export use app.cs_server.router_v1.*
+export use app.cs_server.http_server_v1.*

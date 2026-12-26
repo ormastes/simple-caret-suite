@@ -1,0 +1,1189 @@
+#![allow(primitive_api)] # Router exposes HTTP status codes, timestamps, revisions, and flags
+# CS Server Control Plane & Multi-Backend LLM Router (GUI-Free, Transport-Free)
+#
+# Implements the CS Server design (26 Dec 2026):
+#   - `/cs/v1/devices/*`    single-use pairing codes, device pairing/revocation
+#   - `/cs/v1/accounts/*`   account login (202), logout (generation bump), verify
+#                           (rejects caller-supplied status injection, CS-03)
+#   - `/cs/v1/approvals/*`  memory-only inbox, redacted listings (CS-13),
+#                           single-winner claim (CS-04), deny/cancel
+#   - `/cs/v1/usage`        honest local usage + `remaining=unknown` (CS-07)
+#   - `/cs/v1/config/*`     validate (dry-run), apply (`If-Match`), rollback (CS-06)
+#   - `GET /`, `GET /setup` minimal HTML console with strict security headers
+#   - `/v1/accounts*`, `/v1/servers*`, `/v1/access*` compatibility admin routes
+#   - `POST /v1/chat/completions` scoped `inference.run` + `Idempotency-Key`
+#     across `slang_local_http`, `openai_compat`, `cli_agy`, `cli_claude`,
+#     `cli_codex`, and `cli_opencode` using canonical Caret adapters.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.json.tokenizer.{json_unescape_string}
+use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    LoginHandoffStateV1,
+    subscription_profile_new,
+    subscription_provider_name_v1,
+    subscription_env_plan_v1
+}
+use app.llm_caret.json_helpers.{
+    jo1, jo2, jo3, jo4, jo5, jo6, jp, js, ja,
+    build_message_json, extract_json_string, extract_json_bool
+}
+use app.llm_caret.auth.subscription_store_v1.{
+    CaretSubscriptionStoreV1,
+    verify_effective_account_v1
+}
+use app.llm_caret.auth.account_usage_v1.{
+    UsageSourceV1,
+    AccountUsageEventV1,
+    CaretAccountUsageStoreV1
+}
+use app.llm_caret.openai_compat.{
+    CompatRequest,
+    build_compat_request,
+    parse_compat_response
+}
+use app.llm_caret.server.{
+    parse_chat_request_model,
+    parse_chat_request_content
+}
+use app.llm_caret.agy_cli.{
+    build_agy_subscription_invocation,
+    agy_cli_send_with_runner
+}
+use app.llm_caret.claude_cli.{build_claude_args}
+use app.llm_caret.codex_cli.{build_codex_args}
+use app.llm_caret.opencode_cli.{build_opencode_args}
+use app.cs_server.access_policy_v1.{
+    CsBackendKindV1,
+    CsBackendServerV1,
+    CsPrincipalV1,
+    CsAccessGrantV1,
+    CsServerPolicyStoreV1,
+    cs_backend_kind_name_v1,
+    cs_backend_kind_from_name_v1,
+    cs_principal_default_scopes_v1,
+    cs_principal_has_scope_v1,
+    cs_validate_candidate_policy_sdn_v1
+}
+use app.cs_server.approvals_v1.{CsApprovalInboxV1}
+
+pub struct CsServerStateV1:
+    policy_store: CsServerPolicyStoreV1
+    sub_store: CaretSubscriptionStoreV1
+    usage_store: CaretAccountUsageStoreV1
+    expected_host: text = "local"
+    approvals: CsApprovalInboxV1 = CsApprovalInboxV1.new()
+    profile_generations: Dict<text, i64> = {}
+    idempotency_digests: Dict<text, text> = {}
+    idempotency_bodies: Dict<text, text> = {}
+    last_good_policy_sdn: text = ""
+    op_counter: i64 = 0
+    allow_fixture_auth: bool = false
+
+pub struct CsServerHandleResultV1:
+    status_code: i64
+    body: text
+    state: CsServerStateV1
+    content_type: text = "application/json; charset=utf-8"
+    extra_headers: [(text, text)] = []
+
+pub fn cs_server_state_new_v1(
+    policy_store: CsServerPolicyStoreV1,
+    sub_store: CaretSubscriptionStoreV1,
+    usage_store: CaretAccountUsageStoreV1,
+    expected_host: text = "local",
+    last_good_policy_sdn: text = "",
+    allow_fixture_auth: bool = false
+) -> CsServerStateV1:
+    CsServerStateV1(
+        policy_store: policy_store,
+        sub_store: sub_store,
+        usage_store: usage_store,
+        expected_host: expected_host,
+        approvals: CsApprovalInboxV1.new(),
+        profile_generations: {},
+        idempotency_digests: {},
+        idempotency_bodies: {},
+        last_good_policy_sdn: last_good_policy_sdn,
+        op_counter: 0,
+        allow_fixture_auth: allow_fixture_auth
+    )
+
+pub fn cs_server_result_v1(
+    status_code: i64,
+    body: text,
+    state: CsServerStateV1,
+    content_type: text = "application/json; charset=utf-8",
+    extra_headers: [(text, text)] = []
+) -> CsServerHandleResultV1:
+    CsServerHandleResultV1(
+        status_code: status_code,
+        body: body,
+        state: state,
+        content_type: content_type,
+        extra_headers: extra_headers
+    )
+
+fn _status_output_is_unauthenticated(output: text) -> bool:
+    val low = output.lower()
+    (low.contains("\"loggedin\":false") or
+        low.contains("\"logged_in\":false") or
+        low.contains("\"authenticated\":false") or
+        low.contains("not logged in"))
+
+fn _private_security_headers() -> [(text, text)]:
+    [
+        ("Cache-Control", "no-store"),
+        ("X-Frame-Options", "DENY"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    ]
+
+fn _cs_err_json(msg: text, status_code: i64) -> text:
+    jo1(jp("error", jo3(jp("message", js(msg)), jp("type", js("error")), jp("code", status_code.to_text()))))
+
+fn _cs_ok_json(msg: text) -> text:
+    jo2(jp("ok", "true"), jp("message", js(msg)))
+
+fn _cs_chat_json(content: text, model: text, server_id: text, account_id: text, now_ms: i64) -> text:
+    val ts = (now_ms / 1000).to_text()
+    val msg = jo2(jp("role", js("assistant")), jp("content", js(content)))
+    val choice = jo3(jp("index", "0"), jp("message", msg), jp("finish_reason", js("stop")))
+    val usage = jo3(jp("prompt_tokens", "0"), jp("completion_tokens", "0"), jp("total_tokens", "0"))
+    val base = jo6(
+        jp("id", js("chatcmpl-cs-server")),
+        jp("object", js("chat.completion")),
+        jp("created", ts),
+        jp("model", js(model)),
+        jp("choices", ja([choice])),
+        jp("usage", usage)
+    )
+    base.substring(0, base.byte_len() - 1) +
+        "," + jp("cs_server", js(server_id)) +
+        "," + jp("cs_account", js(account_id)) +
+        base.substring(base.byte_len() - 1)
+
+fn _cs_setup_html(state: CsServerStateV1) -> text:
+    val srv_count = state.policy_store.list_servers().len().to_text()
+    val acct_count = state.sub_store.list_profiles(None).len().to_text()
+    val rev_txt = state.policy_store.revision.to_text()
+    val pending = state.approvals.list_public_json("", true).len().to_text()
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>CS Server Setup</title></head>" +
+        "<body><h1>Caret Suite Server</h1>" +
+        "<p>Host: local | Revision: " + rev_txt + "</p>" +
+        "<ul><li>Servers: " + srv_count + "</li>" +
+        "<li>Accounts: " + acct_count + "</li>" +
+        "<li>Pending approvals: " + pending + "</li></ul>" +
+        "<p>Use authenticated /cs/v1/* endpoints to pair devices, manage accounts, validate SDN, and review approvals.</p>" +
+        "</body></html>"
+
+fn _bool_field_default(body: text, key: text, fallback: bool) -> bool:
+    if not body.contains("\"" + key + "\""):
+        return fallback
+    extract_json_bool(body, key)
+
+fn _handoff_label(st: LoginHandoffStateV1) -> text:
+    match st:
+        case LoginHandoffStateV1.Idle: "idle"
+        case LoginHandoffStateV1.LaunchingCli: "launching_cli"
+        case LoginHandoffStateV1.CapturingChallenge: "capturing_challenge"
+        case LoginHandoffStateV1.AwaitingUserBrowser: "awaiting_user_browser"
+        case LoginHandoffStateV1.AwaitingUserInput: "awaiting_user_input"
+        case LoginHandoffStateV1.VerifyingStatus: "verifying_status"
+        case LoginHandoffStateV1.Authenticated: "authenticated"
+        case LoginHandoffStateV1.Failed: "failed"
+        case LoginHandoffStateV1.Cancelled: "cancelled"
+
+fn _parse_auth_mode(raw: text) -> SubscriptionAuthModeV1:
+    match raw.trim().lower():
+        case "device": SubscriptionAuthModeV1.DeviceCode
+        case "device_code": SubscriptionAuthModeV1.DeviceCode
+        case "api-key": SubscriptionAuthModeV1.ApiKeyEnv
+        case "api_key_env": SubscriptionAuthModeV1.ApiKeyEnv
+        case "adc": SubscriptionAuthModeV1.AdcEnterprise
+        case "adc_enterprise": SubscriptionAuthModeV1.AdcEnterprise
+        case _: SubscriptionAuthModeV1.BrowserOAuth
+
+fn _strip_query(path: text) -> text:
+    val idx = path.find("?")
+    if idx < 0:
+        return path
+    path.slice(0, idx)
+
+fn _query_param(path: text, name: text) -> text:
+    val qidx = path.find("?")
+    if qidx < 0:
+        return ""
+    val q = path.slice(qidx + 1, path.byte_len())
+    val prefix = name + "="
+    for part in q.split("&"):
+        if part.starts_with(prefix):
+            return part.slice(prefix.byte_len(), part.byte_len())
+    ""
+
+fn _can_see_server(policy: CsServerPolicyStoreV1, principal: CsPrincipalV1, server_id: text) -> bool:
+    if principal.role == "admin":
+        return true
+    for g in policy.list_grants_for_principal(principal.principal_id):
+        if g.server_id == "*" or g.server_id == server_id:
+            return true
+    false
+
+fn _can_see_account(policy: CsServerPolicyStoreV1, principal: CsPrincipalV1, sub_id: text) -> bool:
+    if principal.role == "admin":
+        return true
+    for g in policy.list_grants_for_principal(principal.principal_id):
+        if g.account_id == "*" or g.account_id == sub_id:
+            return true
+    false
+
+fn _resolve_server_id(
+    policy: CsServerPolicyStoreV1,
+    server_header: text,
+    body: text,
+    requested_model: text
+) -> text:
+    if server_header.trim() != "":
+        return server_header.trim()
+    val from_body = extract_json_string(body, "server").trim()
+    if from_body != "":
+        return from_body
+    if requested_model.trim() != "":
+        for s in policy.list_servers():
+            if s.enabled and (s.server_id == requested_model.trim() or s.default_model == requested_model.trim()):
+                return s.server_id
+    var enabled_id = ""
+    var enabled_count: i64 = 0
+    for s in policy.list_servers():
+        if s.enabled:
+            enabled_id = s.server_id
+            enabled_count = enabled_count + 1
+    if enabled_count == 1:
+        return enabled_id
+    ""
+
+fn _build_isolated_cli_env(
+    sub_id: text,
+    expected_prov: text,
+    expected_host: text,
+    sub_store: CaretSubscriptionStoreV1
+) -> Result<[text], text>:
+    if sub_id.trim() == "":
+        return Ok([])
+    val profile = verify_effective_account_v1(sub_id, expected_prov, expected_host, sub_store)?
+    val plan = subscription_env_plan_v1(profile, false, "")?
+    var env_pairs: [text] = []
+    for ev in plan.env_vars:
+        env_pairs.push(ev.name + "=" + ev.value)
+    env_pairs.push("CARET_SUBSCRIPTION_ID=" + profile.sub_id)
+    Ok(env_pairs)
+
+fn _record_usage_success(
+    state: CsServerStateV1,
+    sub_id: text,
+    server_id: text,
+    now_ms: i64
+) -> CaretAccountUsageStoreV1:
+    var usage = state.usage_store
+    if sub_id.trim() == "":
+        return usage
+    val prev = usage.clone_snapshot()
+    val ev = AccountUsageEventV1(
+        event_id: "cs-srv-" + server_id + "-" + sub_id + "-" + now_ms.to_text(),
+        sub_id: sub_id,
+        source: UsageSourceV1.MeasuredLocal,
+        sessions_delta: 0,
+        active_duration_ms_delta: 0,
+        requests_delta: 1,
+        input_tokens_delta: 0,
+        output_tokens_delta: 0,
+        recorded_at_ms: now_ms
+    )
+    val _rec = usage.record_event(ev)
+    match usage.save():
+        case Ok(_): usage
+        case Err(_): prev
+
+fn _http_status_for_approval_err(err: text) -> i64:
+    if err.starts_with("forbidden:"):
+        return 403
+    if err.starts_with("conflict:"):
+        return 409
+    if err.starts_with("not-found:"):
+        return 404
+    400
+
+fn _get_generation(state: CsServerStateV1, sub_id: text) -> i64:
+    if state.profile_generations.contains_key(sub_id):
+        return state.profile_generations[sub_id]
+    1
+
+fn _parse_if_match_rev(raw: text) -> i64:
+    val clean = raw.trim().replace("\"", "")
+    if clean == "":
+        return -1
+    clean.to_int() ?? -1
+
+pub fn cs_server_handle_request_v1(
+    state: CsServerStateV1,
+    method: text,
+    path: text,
+    auth_header: text,
+    server_header: text,
+    account_header: text,
+    body: text,
+    now_ms: i64,
+    http_transport: fn(CompatRequest) -> (i64, text, text),
+    cli_runner: fn(text, [text], [text]) -> (text, text, i64),
+    idempotency_key: text = "",
+    if_match: text = "",
+    device_id: text = ""
+) -> CsServerHandleResultV1:
+    var cur = state
+    val verb = method.trim().upper()
+    val route = _strip_query(path).trim()
+
+    # Minimal server-rendered setup/overview console (zero secrets, strict headers).
+    # Unauthenticated requests receive a zero-metadata shell (no counts/revision).
+    if verb == "GET" and (route == "/" or route == "/setup"):
+        match cur.policy_store.authenticate_bearer(auth_header):
+            case Ok(_):
+                return cs_server_result_v1(
+                    200,
+                    _cs_setup_html(cur),
+                    cur,
+                    "text/html; charset=utf-8",
+                    _private_security_headers()
+                )
+            case Err(_):
+                val shell = "<!doctype html><html><head><meta charset=\"utf-8\"><title>CS Server Setup</title></head>" +
+                    "<body><h1>Authentication Required</h1><p>Provide a valid bearer token to view server status.</p></body></html>"
+                return cs_server_result_v1(
+                    401,
+                    shell,
+                    cur,
+                    "text/html; charset=utf-8",
+                    _private_security_headers()
+                )
+
+    if verb == "GET" and (route == "/v1/health" or route == "/cs/v1/health"):
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo4(
+                jp("status", js("ok")),
+                jp("service", js("cs_server")),
+                jp("version", js("0.1.0")),
+                jp("revision", cur.policy_store.revision.to_text())
+            ),
+            state: cur
+        )
+
+    # Single-use device pairing endpoint (does not require an existing bearer token)
+    if verb == "POST" and route == "/cs/v1/devices/pair":
+        val code = extract_json_string(body, "code")
+        val dev = extract_json_string(body, "device_id")
+        val label = extract_json_string(body, "label")
+        match cur.approvals.pair_device(code, dev, label, now_ms):
+            case Ok(paired):
+                return CsServerHandleResultV1(
+                    status_code: 200,
+                    body: jo4(
+                        jp("ok", "true"),
+                        jp("device_id", js(paired.device_id)),
+                        jp("owner_id", js(paired.owner_id)),
+                        jp("label", js(paired.label))
+                    ),
+                    state: cur,
+                    extra_headers: _private_security_headers()
+                )
+            case Err(e):
+                val code_num = if e.contains("already-used") or e.contains("expired"): 409 else: 403
+                return CsServerHandleResultV1(
+                    status_code: code_num,
+                    body: _cs_err_json(e, code_num),
+                    state: cur,
+                    extra_headers: _private_security_headers()
+                )
+
+    val principal = match cur.policy_store.authenticate_bearer(auth_header):
+        case Ok(p): p
+        case Err(e):
+            return CsServerHandleResultV1(status_code: 401, body: _cs_err_json(e, 401), state: cur)
+
+    # ------------------------------------------------------------------
+    # /cs/v1/* Control Plane (devices, approvals, account lifecycle, config)
+    # ------------------------------------------------------------------
+
+    if verb == "POST" and route == "/cs/v1/devices/pairing-code":
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return cs_server_result_v1(403, _cs_err_json("config.manage scope required", 403), cur)
+        val raw_code = extract_json_string(body, "code")
+        val owner_raw = extract_json_string(body, "owner_id")
+        val owner = if owner_raw.trim() == "": principal.principal_id else: owner_raw.trim()
+        if owner != principal.principal_id and principal.role != "admin":
+            return cs_server_result_v1(403, _cs_err_json("admin role required to override owner_id", 403), cur)
+        match cur.approvals.issue_pairing_code(owner, raw_code, now_ms + 300000):
+            case Ok(_):
+                return CsServerHandleResultV1(
+                    status_code: 200,
+                    body: jo3(jp("ok", "true"), jp("owner_id", js(owner)), jp("expires_at_ms", (now_ms + 300000).to_text())),
+                    state: cur,
+                    extra_headers: _private_security_headers()
+                )
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+
+    if verb == "DELETE" and route.starts_with("/cs/v1/devices/"):
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        val dev_id = route.slice(15, route.byte_len())
+        match cur.approvals.revoke_device(dev_id):
+            case Ok(_):
+                return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("revoked device " + dev_id), state: cur)
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 404, body: _cs_err_json(e, 404), state: cur)
+
+    if verb == "GET" and route == "/cs/v1/approvals":
+        if not cs_principal_has_scope_v1(principal, "approvals.respond"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("approvals.respond scope required", 403), state: cur)
+        val items = cur.approvals.list_public_json(principal.principal_id, principal.role == "admin")
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo1(jp("approvals", ja(items))),
+            state: cur,
+            extra_headers: _private_security_headers()
+        )
+
+    if verb == "POST" and route.starts_with("/cs/v1/approvals/") and route.ends_with("/claim"):
+        if not cs_principal_has_scope_v1(principal, "approvals.respond"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("approvals.respond scope required", 403), state: cur)
+        val ap_id = route.slice(17, route.byte_len() - 6)
+        val body_dev = extract_json_string(body, "device_id")
+        val eff_dev = if device_id.trim() != "": device_id.trim() else: body_dev.trim()
+        match cur.approvals.claim_approval(ap_id, principal.principal_id, eff_dev, now_ms):
+            case Ok(priv_json):
+                return CsServerHandleResultV1(
+                    status_code: 200,
+                    body: priv_json,
+                    state: cur,
+                    extra_headers: _private_security_headers()
+                )
+            case Err(e):
+                val code = _http_status_for_approval_err(e)
+                return CsServerHandleResultV1(
+                    status_code: code,
+                    body: _cs_err_json(e, code),
+                    state: cur,
+                    extra_headers: _private_security_headers()
+                )
+
+    if verb == "POST" and route.starts_with("/cs/v1/approvals/") and route.ends_with("/deny"):
+        if not cs_principal_has_scope_v1(principal, "approvals.respond"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("approvals.respond scope required", 403), state: cur)
+        val ap_id = route.slice(17, route.byte_len() - 5)
+        match cur.approvals.deny_approval(ap_id, principal.principal_id):
+            case Ok(_):
+                return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("denied " + ap_id), state: cur)
+            case Err(e):
+                val code = _http_status_for_approval_err(e)
+                return CsServerHandleResultV1(status_code: code, body: _cs_err_json(e, code), state: cur)
+
+    if verb == "POST" and route.starts_with("/cs/v1/approvals/") and route.ends_with("/cancel"):
+        if not cs_principal_has_scope_v1(principal, "approvals.respond"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("approvals.respond scope required", 403), state: cur)
+        val ap_id = route.slice(17, route.byte_len() - 7)
+        match cur.approvals.cancel_approval(ap_id, principal.principal_id):
+            case Ok(_):
+                return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("cancelled " + ap_id), state: cur)
+            case Err(e):
+                val code = _http_status_for_approval_err(e)
+                return CsServerHandleResultV1(status_code: code, body: _cs_err_json(e, code), state: cur)
+
+    # POST /cs/v1/accounts/<id>/login (202 memory-only approval attempt)
+    if verb == "POST" and route.starts_with("/cs/v1/accounts/") and route.ends_with("/login"):
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
+        val sub_id = route.slice(16, route.byte_len() - 6)
+        if not _can_see_account(cur.policy_store, principal, sub_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to account: " + sub_id, 403), cur)
+        if not cur.sub_store.find_profile(sub_id).?:
+            return cs_server_result_v1(404, _cs_err_json("account not found: " + sub_id, 404), cur)
+        val owner_raw = extract_json_string(body, "owner_id")
+        val owner = if owner_raw.trim() == "": principal.principal_id else: owner_raw.trim()
+        if owner != principal.principal_id and principal.role != "admin":
+            return cs_server_result_v1(403, _cs_err_json("admin role required to override owner_id", 403), cur)
+        val label = extract_json_string(body, "profile_label")
+        val uri = extract_json_string(body, "verification_uri")
+        val ucode = extract_json_string(body, "user_code")
+        cur.op_counter = cur.op_counter + 1
+        val op_id = "op_" + cur.op_counter.to_text()
+        val ap_id = "ap_" + cur.op_counter.to_text()
+        val gen = _get_generation(cur, sub_id)
+        match cur.approvals.create_login_attempt(
+            op_id, ap_id, owner, sub_id,
+            if label == "": sub_id else: label,
+            cur.expected_host, gen, now_ms + 300000,
+            if uri == "": "https://accounts.example.invalid/device" else: uri,
+            if ucode == "": "CODE-" + cur.op_counter.to_text() else: ucode
+        ):
+            case Ok(att):
+                return CsServerHandleResultV1(
+                    status_code: 202,
+                    body: jo5(
+                        jp("operation_id", js(att.attempt_id)),
+                        jp("approval_id", js(att.approval_id)),
+                        jp("state", js(att.state)),
+                        jp("host_id", js(att.host_id)),
+                        jp("generation", att.profile_generation.to_text())
+                    ),
+                    state: cur,
+                    extra_headers: _private_security_headers()
+                )
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 409, body: _cs_err_json(e, 409), state: cur)
+
+    # POST /cs/v1/accounts/<id>/logout (CLI signout + clear scope + generation bump, CS-05)
+    if verb == "POST" and route.starts_with("/cs/v1/accounts/") and route.ends_with("/logout"):
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
+        val sub_id = route.slice(16, route.byte_len() - 7)
+        if not _can_see_account(cur.policy_store, principal, sub_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to account: " + sub_id, 403), cur)
+        val profile = match cur.sub_store.find_profile(sub_id):
+            case Some(p): p
+            case None:
+                return cs_server_result_v1(404, _cs_err_json("account not found: " + sub_id, 404), cur)
+        var cli_signout = "unsupported"
+        match subscription_env_plan_v1(profile, false, ""):
+            case Ok(plan):
+                if plan.logout_argv.len() > 0:
+                    var env_pairs: [text] = []
+                    for ev in plan.env_vars:
+                        env_pairs.push(ev.name + "=" + ev.value)
+                    env_pairs.push("CARET_SUBSCRIPTION_ID=" + profile.sub_id)
+                    val lres = cli_runner(plan.program, plan.logout_argv, env_pairs)
+                    cli_signout = if lres.2 == 0: "ok" else: "failed"
+            case Err(_):
+                cli_signout = "unsupported"
+        val prev_sub = cur.sub_store.clone_snapshot()
+        cur.sub_store.clear_active_subscription_for_sub(sub_id)
+        val _st = cur.sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Idle, now_ms)
+        match cur.sub_store.save():
+            case Err(se):
+                cur.sub_store = prev_sub
+                return cs_server_result_v1(500, _cs_err_json("sub store save error: " + se, 500), cur)
+            case Ok(_): ()
+        val next_gen = _get_generation(cur, sub_id) + 1
+        cur.profile_generations[sub_id] = next_gen
+        cur.approvals.invalidate_generation(sub_id, next_gen)
+        return cs_server_result_v1(
+            200,
+            jo4(
+                jp("sub_id", js(sub_id)),
+                jp("cs_detached", "true"),
+                jp("cli_signout", js(cli_signout)),
+                jp("generation", next_gen.to_text())
+            ),
+            cur
+        )
+
+    # POST /cs/v1/accounts/<id>/verify (refuses synthetic caller self-attestation, CS-03;
+    # runs execution host CLI adapter status probe)
+    if verb == "POST" and route.starts_with("/cs/v1/accounts/") and route.ends_with("/verify"):
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
+        val injected_status = extract_json_string(body, "status")
+        val injected_exit = extract_json_string(body, "exit_code")
+        if injected_status != "" or injected_exit != "" or body.contains("\"exit_code\""):
+            return cs_server_result_v1(
+                400,
+                _cs_err_json("synthetic_confirmation_refused: only the execution host adapter may verify identity", 400),
+                cur
+            )
+        val sub_id = route.slice(16, route.byte_len() - 7)
+        if not _can_see_account(cur.policy_store, principal, sub_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to account: " + sub_id, 403), cur)
+        val profile = match cur.sub_store.find_profile(sub_id):
+            case Some(p): p
+            case None:
+                return cs_server_result_v1(404, _cs_err_json("account not found: " + sub_id, 404), cur)
+        val gen = _get_generation(cur, sub_id)
+        val plan = match subscription_env_plan_v1(profile, false, ""):
+            case Ok(pl): pl
+            case Err(e):
+                return cs_server_result_v1(400, _cs_err_json("env-plan-error: " + e, 400), cur)
+        if plan.status_argv.len() == 0:
+            return cs_server_result_v1(
+                202,
+                jo3(jp("sub_id", js(sub_id)), jp("state", js("verification_unsupported_by_cli")), jp("generation", gen.to_text())),
+                cur
+            )
+        var env_pairs: [text] = []
+        for ev in plan.env_vars:
+            env_pairs.push(ev.name + "=" + ev.value)
+        env_pairs.push("CARET_SUBSCRIPTION_ID=" + profile.sub_id)
+        val vres = cli_runner(plan.program, plan.status_argv, env_pairs)
+        val verified_ok = vres.2 == 0 and not _status_output_is_unauthenticated(vres.0) and not _status_output_is_unauthenticated(vres.1)
+        if not verified_ok:
+            val prev_sub = cur.sub_store.clone_snapshot()
+            val _stf = cur.sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Failed, now_ms)
+            match cur.sub_store.save():
+                case Err(_): cur.sub_store = prev_sub
+                case Ok(_): ()
+            cur.approvals.complete_pending_for_sub(sub_id, gen, false, now_ms)
+            return cs_server_result_v1(
+                409,
+                _cs_err_json("verification_failed: host CLI did not confirm authentication", 409),
+                cur
+            )
+        val prev_sub = cur.sub_store.clone_snapshot()
+        val _sta = cur.sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Authenticated, now_ms)
+        match cur.sub_store.save():
+            case Err(se):
+                cur.sub_store = prev_sub
+                return cs_server_result_v1(500, _cs_err_json("sub store save error: " + se, 500), cur)
+            case Ok(_): ()
+        cur.approvals.complete_pending_for_sub(sub_id, gen, true, now_ms)
+        return cs_server_result_v1(
+            200,
+            jo3(jp("sub_id", js(sub_id)), jp("state", js("authenticated")), jp("generation", gen.to_text())),
+            cur
+        )
+
+    # Config validate / apply (If-Match) / rollback (CS-06)
+    if verb == "POST" and route == "/cs/v1/config/validate":
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        val cand = json_unescape_string(extract_json_string(body, "policy_sdn"))
+        match cs_validate_candidate_policy_sdn_v1(cand):
+            case Ok(rev):
+                return CsServerHandleResultV1(
+                    status_code: 200,
+                    body: jo2(jp("valid", "true"), jp("candidate_revision", rev.to_text())),
+                    state: cur
+                )
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+
+    if verb == "POST" and route == "/cs/v1/config/apply":
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        val exp_rev = _parse_if_match_rev(if_match)
+        if exp_rev != cur.policy_store.revision:
+            return CsServerHandleResultV1(
+                status_code: 409,
+                body: _cs_err_json("revision_conflict: expected=" + cur.policy_store.revision.to_text() + " got=" + if_match, 409),
+                state: cur
+            )
+        val cand = json_unescape_string(extract_json_string(body, "policy_sdn"))
+        var next_pol = match CsServerPolicyStoreV1.from_sdn(cur.policy_store.store_path, cand):
+            case Ok(p): p
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+        val prev_encoded = match cur.policy_store.encoded_snapshot():
+            case Ok(enc): enc
+            case Err(_): ""
+        val prev_pol = cur.policy_store.clone_snapshot()
+        next_pol.revision = cur.policy_store.revision + 1
+        match next_pol.save():
+            case Err(se):
+                cur.policy_store = prev_pol
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        if prev_encoded != "":
+            cur.last_good_policy_sdn = prev_encoded
+        cur.policy_store = next_pol
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo2(jp("ok", "true"), jp("revision", cur.policy_store.revision.to_text())),
+            state: cur
+        )
+
+    if verb == "POST" and route == "/cs/v1/config/rollback":
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        if cur.last_good_policy_sdn.trim() == "":
+            return CsServerHandleResultV1(status_code: 409, body: _cs_err_json("no previous revision available for rollback", 409), state: cur)
+        var restored = match CsServerPolicyStoreV1.from_sdn(cur.policy_store.store_path, cur.last_good_policy_sdn):
+            case Ok(p): p
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json(e, 500), state: cur)
+        val prev_pol = cur.policy_store.clone_snapshot()
+        # Rollback creates a NEW incremented revision (CS-06).
+        restored.revision = cur.policy_store.revision + 1
+        match restored.save():
+            case Err(se):
+                cur.policy_store = prev_pol
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        cur.policy_store = restored
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo2(jp("ok", "true"), jp("revision", cur.policy_store.revision.to_text())),
+            state: cur
+        )
+
+    # ------------------------------------------------------------------
+    # Shared & compatibility routes (/v1/* and /cs/v1/* aliases)
+    # ------------------------------------------------------------------
+
+    if verb == "GET" and route == "/v1/models":
+        if not cs_principal_has_scope_v1(principal, "models.read"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("models.read scope required", 403), state: cur)
+        var entries: [text] = []
+        for s in cur.policy_store.list_servers():
+            if not s.enabled or not _can_see_server(cur.policy_store, principal, s.server_id):
+                continue
+            val mid = if s.default_model != "": s.default_model else: s.server_id
+            entries.push(jo4(
+                jp("id", js(mid)),
+                jp("server_id", js(s.server_id)),
+                jp("backend", js(cs_backend_kind_name_v1(s.kind))),
+                jp("default_account", js(s.default_account_id))
+            ))
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo2(jp("object", js("list")), jp("data", ja(entries))),
+            state: cur
+        )
+
+    if verb == "GET" and (route == "/v1/servers" or route == "/cs/v1/servers"):
+        if not cs_principal_has_scope_v1(principal, "servers.read"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("servers.read scope required", 403), state: cur)
+        var items: [text] = []
+        for s in cur.policy_store.list_servers():
+            if not _can_see_server(cur.policy_store, principal, s.server_id):
+                continue
+            val en = if s.enabled: "true" else: "false"
+            items.push(jo6(
+                jp("server_id", js(s.server_id)),
+                jp("kind", js(cs_backend_kind_name_v1(s.kind))),
+                jp("endpoint", js(s.endpoint_or_cmd)),
+                jp("default_model", js(s.default_model)),
+                jp("default_account", js(s.default_account_id)),
+                jp("enabled", en)
+            ))
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo1(jp("servers", ja(items))),
+            state: cur
+        )
+
+    if verb == "POST" and (route == "/v1/servers" or route == "/cs/v1/servers"):
+        if not cs_principal_has_scope_v1(principal, "servers.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("servers.manage scope required", 403), state: cur)
+        val server_id = extract_json_string(body, "server_id")
+        val kind_raw = extract_json_string(body, "kind")
+        val endpoint = extract_json_string(body, "endpoint")
+        val default_model = extract_json_string(body, "default_model")
+        val default_account = extract_json_string(body, "default_account")
+        val trust_ref = extract_json_string(body, "trust_ref")
+        val lan_permitted = _bool_field_default(body, "lan_permitted", false)
+        val enabled = _bool_field_default(body, "enabled", true)
+        val bkind = match cs_backend_kind_from_name_v1(kind_raw):
+            case Ok(k): k
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+        val srv = CsBackendServerV1(
+            server_id: server_id,
+            kind: bkind,
+            endpoint_or_cmd: endpoint,
+            default_model: default_model,
+            default_account_id: default_account,
+            lan_permitted: lan_permitted,
+            trust_ref: trust_ref,
+            enabled: enabled
+        )
+        val prev_pol = cur.policy_store.clone_snapshot()
+        match cur.policy_store.register_server(srv):
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+            case Ok(_): ()
+        match cur.policy_store.save():
+            case Err(se):
+                cur.policy_store = prev_pol
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("registered server " + server_id), state: cur)
+
+    if verb == "DELETE" and route.starts_with("/v1/servers/"):
+        if not cs_principal_has_scope_v1(principal, "servers.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("servers.manage scope required", 403), state: cur)
+        val server_id = route.slice(12, route.byte_len())
+        val prev_pol = cur.policy_store.clone_snapshot()
+        match cur.policy_store.remove_server(server_id):
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 404, body: _cs_err_json(e, 404), state: cur)
+            case Ok(_): ()
+        match cur.policy_store.save():
+            case Err(se):
+                cur.policy_store = prev_pol
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("removed server " + server_id), state: cur)
+
+    if verb == "GET" and (route == "/v1/accounts/usage" or route == "/cs/v1/usage"):
+        if not cs_principal_has_scope_v1(principal, "usage.read"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("usage.read scope required", 403), state: cur)
+        var target_sub = _query_param(path, "sub_id")
+        if target_sub == "":
+            target_sub = _query_param(path, "account_id")
+        if target_sub != "":
+            if not _can_see_account(cur.policy_store, principal, target_sub):
+                return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("access denied to account usage", 403), state: cur)
+            val txt = cur.usage_store.format_account_usage(target_sub)
+            return CsServerHandleResultV1(
+                status_code: 200,
+                body: jo2(jp("sub_id", js(target_sub)), jp("usage", js(txt))),
+                state: cur
+            )
+        var lines: [text] = []
+        for p in cur.sub_store.list_profiles(None):
+            if _can_see_account(cur.policy_store, principal, p.sub_id):
+                lines.push(cur.usage_store.format_account_usage(p.sub_id))
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo1(jp("usage", js(lines.join("\n")))),
+            state: cur
+        )
+
+    if verb == "GET" and (route == "/v1/accounts" or route == "/cs/v1/accounts"):
+        if not cs_principal_has_scope_v1(principal, "accounts.read"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("accounts.read scope required", 403), state: cur)
+        var items: [text] = []
+        for p in cur.sub_store.list_profiles(None):
+            if not _can_see_account(cur.policy_store, principal, p.sub_id):
+                continue
+            val st = cur.sub_store.profile_status(p.sub_id)
+            val meta = cur.sub_store.profile_metadata(p.sub_id)
+            items.push(jo5(
+                jp("sub_id", js(p.sub_id)),
+                jp("provider", js(subscription_provider_name_v1(p.provider))),
+                jp("state", js(_handoff_label(st))),
+                jp("execution_host", js(meta.execution_host)),
+                jp("generation", _get_generation(cur, p.sub_id).to_text())
+            ))
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo1(jp("accounts", ja(items))),
+            state: cur
+        )
+
+    if verb == "POST" and (route == "/v1/accounts" or route == "/cs/v1/accounts"):
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("accounts.manage scope required", 403), state: cur)
+        val sub_id = extract_json_string(body, "sub_id")
+        val prov_raw = extract_json_string(body, "provider")
+        val config_dir = extract_json_string(body, "config_dir")
+        val mode_raw = extract_json_string(body, "auth_mode")
+        val prov = match decode_provider_cli_provider_v1(prov_raw):
+            case Ok(p): p
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+        val profile = match subscription_profile_new(sub_id, prov, sub_id, config_dir, _parse_auth_mode(mode_raw)):
+            case Ok(pr): pr
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+        val prev_sub = cur.sub_store.clone_snapshot()
+        match cur.sub_store.add_profile(profile):
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+            case Ok(_): ()
+        match cur.sub_store.save():
+            case Err(se):
+                cur.sub_store = prev_sub
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("sub store save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        cur.profile_generations[sub_id] = 1
+        return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("added account " + sub_id), state: cur)
+
+    if verb == "POST" and route == "/v1/accounts/authenticate":
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
+        if not cur.allow_fixture_auth:
+            return cs_server_result_v1(
+                403,
+                _cs_err_json("synthetic_auth_disabled: use /cs/v1/accounts/<id>/verify with host CLI adapter", 403),
+                cur
+            )
+        val sub_id = extract_json_string(body, "sub_id")
+        if not _can_see_account(cur.policy_store, principal, sub_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to account: " + sub_id, 403), cur)
+        val prev_sub = cur.sub_store.clone_snapshot()
+        match cur.sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Authenticated, now_ms):
+            case Err(e):
+                return cs_server_result_v1(404, _cs_err_json(e, 404), cur)
+            case Ok(_): ()
+        match cur.sub_store.save():
+            case Err(se):
+                cur.sub_store = prev_sub
+                return cs_server_result_v1(500, _cs_err_json("sub store save error: " + se, 500), cur)
+            case Ok(_): ()
+        return cs_server_result_v1(200, _cs_ok_json("authenticated account " + sub_id), cur)
+
+    if verb == "POST" and route == "/v1/accounts/switch":
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
+        val sub_id = extract_json_string(body, "sub_id")
+        if not _can_see_account(cur.policy_store, principal, sub_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to account: " + sub_id, 403), cur)
+        val scope_raw = extract_json_string(body, "scope")
+        val scope = if scope_raw.trim() == "": "local" else: scope_raw.trim()
+        val prof = match cur.sub_store.find_profile(sub_id):
+            case Some(p): p
+            case None:
+                return cs_server_result_v1(404, _cs_err_json("account not found: " + sub_id, 404), cur)
+        val prev_sub = cur.sub_store.clone_snapshot()
+        match cur.sub_store.set_active_subscription(scope, prof.provider, sub_id):
+            case Err(e):
+                return cs_server_result_v1(400, _cs_err_json(e, 400), cur)
+            case Ok(_): ()
+        match cur.sub_store.save():
+            case Err(se):
+                cur.sub_store = prev_sub
+                return cs_server_result_v1(500, _cs_err_json("sub store save error: " + se, 500), cur)
+            case Ok(_): ()
+        return cs_server_result_v1(200, _cs_ok_json("switched scope=" + scope + " -> " + sub_id), cur)
+
+    if verb == "DELETE" and route.starts_with("/v1/accounts/"):
+        if not cs_principal_has_scope_v1(principal, "accounts.manage"):
+            return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
+        val sub_id = route.slice(13, route.byte_len())
+        if not _can_see_account(cur.policy_store, principal, sub_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to account: " + sub_id, 403), cur)
+        val prev_sub = cur.sub_store.clone_snapshot()
+        match cur.sub_store.remove_profile(sub_id):
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 404, body: _cs_err_json(e, 404), state: cur)
+            case Ok(_): ()
+        match cur.sub_store.save():
+            case Err(se):
+                cur.sub_store = prev_sub
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("sub store save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("removed account " + sub_id), state: cur)
+
+    if verb == "GET" and route == "/v1/access":
+        val list = if principal.role == "admin":
+            cur.policy_store.list_grants()
+        else:
+            cur.policy_store.list_grants_for_principal(principal.principal_id)
+        var items: [text] = []
+        for g in list:
+            items.push(jo4(
+                jp("grant_id", js(g.grant_id)),
+                jp("principal_id", js(g.principal_id)),
+                jp("server_id", js(g.server_id)),
+                jp("account_id", js(g.account_id))
+            ))
+        return CsServerHandleResultV1(
+            status_code: 200,
+            body: jo1(jp("grants", ja(items))),
+            state: cur
+        )
+
+    if verb == "POST" and route == "/v1/access":
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        val kind = extract_json_string(body, "kind")
+        val prev_pol = cur.policy_store.clone_snapshot()
+        if kind == "principal":
+            val pid = extract_json_string(body, "principal_id")
+            val role_raw = extract_json_string(body, "role")
+            val role = if role_raw == "": "member" else: role_raw
+            val token = extract_json_string(body, "token")
+            val scopes_raw = extract_json_string(body, "scopes")
+            val scopes = if scopes_raw.trim() == "":
+                cs_principal_default_scopes_v1(role)
+            else:
+                scopes_raw.split("|")
+            var requests_wildcard_scope = false
+            for sc in scopes:
+                if sc.trim() == "*":
+                    requests_wildcard_scope = true
+            if (role == "admin" or requests_wildcard_scope) and principal.role != "admin":
+                return cs_server_result_v1(403, _cs_err_json("admin role required to register admin principal or wildcard scope", 403), cur)
+            match cur.policy_store.register_principal_with_scopes(pid, role, token, scopes):
+                case Err(e):
+                    return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+                case Ok(_): ()
+            match cur.policy_store.save():
+                case Err(se):
+                    cur.policy_store = prev_pol
+                    return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+                case Ok(_): ()
+            return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("registered principal " + pid), state: cur)
+        if kind == "grant":
+            val gid = extract_json_string(body, "grant_id")
+            val pid = extract_json_string(body, "principal_id")
+            val sid = extract_json_string(body, "server_id")
+            val aid = extract_json_string(body, "account_id")
+            val mg = _bool_field_default(body, "allow_manage", false)
+            val g = CsAccessGrantV1(grant_id: gid, principal_id: pid, server_id: sid, account_id: aid, allow_manage: mg)
+            match cur.policy_store.grant_access(g):
+                case Err(e):
+                    return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
+                case Ok(_): ()
+            match cur.policy_store.save():
+                case Err(se):
+                    cur.policy_store = prev_pol
+                    return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+                case Ok(_): ()
+            return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("granted " + gid), state: cur)
+        return CsServerHandleResultV1(status_code: 400, body: _cs_err_json("unknown access kind (expected principal|grant)", 400), state: cur)
+
+    if verb == "DELETE" and route.starts_with("/v1/access/"):
+        if not cs_principal_has_scope_v1(principal, "config.manage"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        val gid = route.slice(11, route.byte_len())
+        val prev_pol = cur.policy_store.clone_snapshot()
+        match cur.policy_store.revoke_access(gid):
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 404, body: _cs_err_json(e, 404), state: cur)
+            case Ok(_): ()
+        match cur.policy_store.save():
+            case Err(se):
+                cur.policy_store = prev_pol
+                return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
+            case Ok(_): ()
+        return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("revoked grant " + gid), state: cur)
+
+    # POST /v1/chat/completions (scoped inference.run + Idempotency-Key + multi-backend)
+    if verb == "POST" and route == "/v1/chat/completions":
+        if not cs_principal_has_scope_v1(principal, "inference.run"):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("route_not_authorized: inference.run scope required", 403), state: cur)
+        val prompt = parse_chat_request_content(body)
+        if prompt.trim() == "":
+            return CsServerHandleResultV1(status_code: 400, body: _cs_err_json("messages required", 400), state: cur)
+        val req_model = parse_chat_request_model(body)
+        val server_id = _resolve_server_id(cur.policy_store, server_header, body, req_model)
+        if server_id == "":
+            return CsServerHandleResultV1(status_code: 400, body: _cs_err_json("server_id required (X-Caret-Server or body.server)", 400), state: cur)
+        val srv = match cur.policy_store.find_server(server_id):
+            case Some(s): s
+            case None:
+                return CsServerHandleResultV1(status_code: 404, body: _cs_err_json("cs-server-not-found:" + server_id, 404), state: cur)
+        if not srv.enabled:
+            return CsServerHandleResultV1(status_code: 503, body: _cs_err_json("model_not_ready: disabled:" + server_id, 503), state: cur)
+        val acct_from_body = extract_json_string(body, "account").trim()
+        val account_id = if account_header.trim() != "": account_header.trim()
+            elif acct_from_body != "": acct_from_body
+            else: srv.default_account_id
+        match cur.policy_store.authorize_request(principal, srv.server_id, account_id):
+            case Err(e):
+                return CsServerHandleResultV1(status_code: 403, body: _cs_err_json(e, 403), state: cur)
+            case Ok(_): ()
+
+        val idem_clean = idempotency_key.trim()
+        val idem_scope_key = if idem_clean != "":
+            principal.principal_id + "|" + srv.server_id + "|" + cur.policy_store.revision.to_text() + "|" + idem_clean
+        else:
+            ""
+        val req_digest = if idem_scope_key != "": sha256_text(srv.server_id + "|" + account_id + "|" + body) else: ""
+        if idem_scope_key != "" and cur.idempotency_digests.contains_key(idem_scope_key):
+            if cur.idempotency_digests[idem_scope_key] != req_digest:
+                return CsServerHandleResultV1(status_code: 409, body: _cs_err_json("idempotency_conflict: payload differs for key " + idem_clean, 409), state: cur)
+            return CsServerHandleResultV1(status_code: 200, body: cur.idempotency_bodies[idem_scope_key], state: cur)
+
+        val use_model = if req_model.trim() != "": req_model.trim() else: srv.default_model
+        var resp_body = ""
+
+        match srv.kind:
+            case CsBackendKindV1.SlangLocalHttp:
+                val messages_json = ja([build_message_json("user", prompt)])
+                val req = build_compat_request(srv.endpoint_or_cmd, "", use_model, messages_json, 512, -1.0)
+                val res = http_transport(req)
+                if res.0 != 200:
+                    val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+                    return CsServerHandleResultV1(status_code: 503, body: _cs_err_json("model_not_ready: upstream failed: " + detail, 503), state: cur)
+                val parsed = parse_compat_response(res.1)
+                if parsed.is_error:
+                    return CsServerHandleResultV1(status_code: 502, body: _cs_err_json(parsed.error, 502), state: cur)
+                cur.usage_store = _record_usage_success(cur, account_id, srv.server_id, now_ms)
+                resp_body = _cs_chat_json(parsed.content, parsed.model, srv.server_id, account_id, now_ms)
+
+            case CsBackendKindV1.OpenAiCompat:
+                val messages_json = ja([build_message_json("user", prompt)])
+                val req = build_compat_request(srv.endpoint_or_cmd, "", use_model, messages_json, 512, -1.0)
+                val res = http_transport(req)
+                if res.0 != 200:
+                    val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+                    return CsServerHandleResultV1(status_code: 502, body: _cs_err_json("upstream failed: " + detail, 502), state: cur)
+                val parsed = parse_compat_response(res.1)
+                if parsed.is_error:
+                    return CsServerHandleResultV1(status_code: 502, body: _cs_err_json(parsed.error, 502), state: cur)
+                cur.usage_store = _record_usage_success(cur, account_id, srv.server_id, now_ms)
+                resp_body = _cs_chat_json(parsed.content, parsed.model, srv.server_id, account_id, now_ms)
+
+            case CsBackendKindV1.CliAgy:
+                if account_id == "":
+                    return CsServerHandleResultV1(status_code: 400, body: _cs_err_json("account_id required for cli_agy", 400), state: cur)
+                val prof = match cur.sub_store.find_profile(account_id):
+                    case Some(p): p
+                    case None:
+                        return CsServerHandleResultV1(status_code: 404, body: _cs_err_json("account not found: " + account_id, 404), state: cur)
+                val inv = match build_agy_subscription_invocation(srv.endpoint_or_cmd, prompt, use_model, "", [], prof, cur.sub_store, cur.expected_host):
+                    case Ok(i): i
+                    case Err(e):
+                        return CsServerHandleResultV1(status_code: 409, body: _cs_err_json("reauth_required: " + e, 409), state: cur)
+                val resp = agy_cli_send_with_runner(inv, use_model, "", account_id, cli_runner)
+                if resp.is_error:
+                    return CsServerHandleResultV1(status_code: 502, body: _cs_err_json(resp.error, 502), state: cur)
+                cur.usage_store = _record_usage_success(cur, account_id, srv.server_id, now_ms)
+                resp_body = _cs_chat_json(resp.content, use_model, srv.server_id, account_id, now_ms)
+
+            case CsBackendKindV1.CliClaude:
+                if account_id == "":
+                    return cs_server_result_v1(400, _cs_err_json("account_id required for cli_claude", 400), cur)
+                val env_pairs = match _build_isolated_cli_env(account_id, "claude", cur.expected_host, cur.sub_store):
+                    case Ok(ep): ep
+                    case Err(e):
+                        return cs_server_result_v1(409, _cs_err_json("reauth_required: " + e, 409), cur)
+                val args = build_claude_args(prompt, use_model, "text", "", "", 0, 0, "", [], [], false)
+                val res = cli_runner(srv.endpoint_or_cmd, args, env_pairs)
+                if res.2 != 0:
+                    return cs_server_result_v1(502, _cs_err_json("claude CLI failed: " + res.1.trim(), 502), cur)
+                cur.usage_store = _record_usage_success(cur, account_id, srv.server_id, now_ms)
+                resp_body = _cs_chat_json(res.0.trim(), use_model, srv.server_id, account_id, now_ms)
+
+            case CsBackendKindV1.CliCodex:
+                if account_id == "":
+                    return cs_server_result_v1(400, _cs_err_json("account_id required for cli_codex", 400), cur)
+                val env_pairs = match _build_isolated_cli_env(account_id, "codex", cur.expected_host, cur.sub_store):
+                    case Ok(ep): ep
+                    case Err(e):
+                        return cs_server_result_v1(409, _cs_err_json("reauth_required: " + e, 409), cur)
+                val args = build_codex_args(prompt, use_model, "", [])
+                val res = cli_runner(srv.endpoint_or_cmd, args, env_pairs)
+                if res.2 != 0:
+                    return cs_server_result_v1(502, _cs_err_json("codex CLI failed: " + res.1.trim(), 502), cur)
+                cur.usage_store = _record_usage_success(cur, account_id, srv.server_id, now_ms)
+                resp_body = _cs_chat_json(res.0.trim(), use_model, srv.server_id, account_id, now_ms)
+
+            case CsBackendKindV1.CliOpencode:
+                val env_pairs = if account_id == "":
+                    ["HOME=/nonexistent", "XDG_CONFIG_HOME=/nonexistent"]
+                else:
+                    match _build_isolated_cli_env(account_id, "", cur.expected_host, cur.sub_store):
+                        case Ok(ep): ep
+                        case Err(e):
+                            return cs_server_result_v1(409, _cs_err_json("reauth_required: " + e, 409), cur)
+                val args = build_opencode_args(prompt, use_model, "", "text", "", false, [])
+                val res = cli_runner(srv.endpoint_or_cmd, args, env_pairs)
+                if res.2 != 0:
+                    return cs_server_result_v1(502, _cs_err_json("opencode CLI failed: " + res.1.trim(), 502), cur)
+                cur.usage_store = _record_usage_success(cur, account_id, srv.server_id, now_ms)
+                resp_body = _cs_chat_json(res.0.trim(), use_model, srv.server_id, account_id, now_ms)
+
+        if idem_scope_key != "":
+            if cur.idempotency_digests.keys().len() >= 1024:
+                cur.idempotency_digests = {}
+                cur.idempotency_bodies = {}
+            cur.idempotency_digests[idem_scope_key] = req_digest
+            cur.idempotency_bodies[idem_scope_key] = resp_body
+        return cs_server_result_v1(200, resp_body, cur)
+
+    cs_server_result_v1(404, _cs_err_json("not found: " + route, 404), cur)
+
+export CsServerStateV1, CsServerHandleResultV1, cs_server_state_new_v1, cs_server_result_v1, cs_server_handle_request_v1

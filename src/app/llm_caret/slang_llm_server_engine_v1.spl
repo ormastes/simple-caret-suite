@@ -1,0 +1,72 @@
+#![allow(primitive_api)] # Engine adapter bridges slang ggml backend into slang_llm_server_v1
+# Dedicated `slang` ggml Engine Adapter for `slang_llm_server_main.spl`.
+#
+# Kept separate from `slang_llm_server_v1.spl` so CS Server, CS Client, and
+# headless unit tests stay free of GPU/CUDA/Vulkan/SPIR-V imports.
+
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.gc_async_mut.slang.entrypoints.llm.{
+    engine_backend_available,
+    slang_generate,
+    slang_release
+}
+use app.llm_caret.slang_llm_server_v1.{
+    SlangRunnerConfigV1,
+    SlangRunnerReplyV1,
+    slang_runner_fixture_or_refuse_generate_v1,
+    slang_llm_server_start_with_generator_v1
+}
+
+pub fn slang_runner_engine_generate_v1(
+    cfg: SlangRunnerConfigV1,
+    model: text,
+    prompt: text,
+    max_tokens: i64
+) -> SlangRunnerReplyV1:
+    if cfg.hello_fixture:
+        return slang_runner_fixture_or_refuse_generate_v1(cfg, model, prompt, max_tokens)
+    val use_model = if model.trim() == "": cfg.default_model else: model.trim()
+    if not engine_backend_available():
+        return SlangRunnerReplyV1(
+            ok: false,
+            status_code: 503,
+            model: use_model,
+            content: "",
+            backend: "none",
+            error: "model_not_runnable: slang ggml backend unavailable (build libslang_ggml.so or pass --hello-fixture for loopback smoke)"
+        )
+    val model_dir = cfg.model_root + "/" + use_model
+    if not is_dir(model_dir):
+        return SlangRunnerReplyV1(
+            ok: false,
+            status_code: 503,
+            model: use_model,
+            content: "",
+            backend: "none",
+            error: "model_not_runnable: model directory missing at " + model_dir
+        )
+    val cap = if max_tokens > 0: max_tokens else: cfg.max_tokens
+    val out = slang_generate(cfg.model_root, use_model, prompt, cap, "", cfg.n_ctx)
+    slang_release()
+    if out.is_error:
+        return SlangRunnerReplyV1(
+            ok: false,
+            status_code: 503,
+            model: use_model,
+            content: "",
+            backend: out.backend,
+            error: "model_not_runnable: " + out.error
+        )
+    SlangRunnerReplyV1(
+        ok: true,
+        status_code: 200,
+        model: out.model,
+        content: out.content,
+        backend: out.backend,
+        error: ""
+    )
+
+pub fn slang_llm_server_start_engine_v1(cfg: SlangRunnerConfigV1) -> Result<(), text>:
+    slang_llm_server_start_with_generator_v1(cfg, slang_runner_engine_generate_v1)
+
+export slang_runner_engine_generate_v1, slang_llm_server_start_engine_v1

@@ -1,0 +1,104 @@
+#![allow(primitive_api)] # HTTP host binds loopback port and loads private state directory
+# CS Server Loopback HTTP Host
+#
+# Binds `cs_server_handle_request_v1` onto the pure-Simple `loopback_http_v1`
+# listener (zero `std.nogc_sync_mut.http_server.*` imports — avoids the
+# `HttpResponse` MIR bare-name struct collision and worker-thread SIGSEGV),
+# persisting `policy.sdn`, `subscriptions.sdn`, and `subscriptions.sdn.usage.sdn`
+# with `0600` permissions inside `state_dir`.
+
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use app.llm_caret.loopback_http_v1.{
+    LoopbackHttpReqV1,
+    LoopbackHttpRespV1,
+    loopback_http_serve_v1
+}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.slang_llm_server_v1.{slang_runner_validate_bind_host_v1}
+use app.llm_caret.agy_cli.{agy_cli_host_runner}
+use app.llm_caret.cs_client_v1.{cs_client_http_transport_v1}
+use app.cs_server.access_policy_v1.{CsServerPolicyStoreV1}
+use app.cs_server.router_v1.{
+    CsServerStateV1,
+    cs_server_state_new_v1,
+    cs_server_handle_request_v1
+}
+
+var _CS_HOST_STATE: CsServerStateV1 = cs_server_state_new_v1(
+    CsServerPolicyStoreV1.new(""),
+    CaretSubscriptionStoreV1.new(""),
+    CaretAccountUsageStoreV1.new(""),
+    "local",
+    "",
+    false
+)
+
+fn _cs_http_dispatch(req: LoopbackHttpReqV1) -> LoopbackHttpRespV1:
+    val now_ms = time_now_unix_micros() / 1000
+    val out = cs_server_handle_request_v1(
+        _CS_HOST_STATE,
+        req.method,
+        req.path,
+        req.header("Authorization"),
+        req.header("X-Caret-Server"),
+        req.header("X-Caret-Account"),
+        req.body,
+        now_ms,
+        cs_client_http_transport_v1,
+        agy_cli_host_runner,
+        req.header("Idempotency-Key"),
+        req.header("If-Match"),
+        req.header("X-Caret-Device")
+    )
+    _CS_HOST_STATE = out.state
+    val ct = if out.content_type.trim() == "": "application/json; charset=utf-8" else: out.content_type
+    LoopbackHttpRespV1(
+        status_code: out.status_code,
+        content_type: ct,
+        body: out.body,
+        extra_headers: out.extra_headers
+    )
+
+pub fn cs_server_load_state_v1(
+    state_dir: text,
+    initial_admin_token: text,
+    allow_fixture_auth: bool = false
+) -> Result<CsServerStateV1, text>:
+    if state_dir.trim() == "":
+        return Err("cs-server-empty-state-dir")
+    if not dir_create_all(state_dir):
+        return Err("cs-server-state-dir-create-failed:" + state_dir)
+    val policy_path = state_dir + "/policy.sdn"
+    val sub_path = state_dir + "/subscriptions.sdn"
+    val usage_path = sub_path + ".usage.sdn"
+    var policy = CsServerPolicyStoreV1.load_or_new(policy_path)?
+    val subs = CaretSubscriptionStoreV1.load_or_new(sub_path)?
+    val usage = CaretAccountUsageStoreV1.load_or_new(usage_path)?
+    if initial_admin_token.trim() != "" and not policy.find_principal("admin").?:
+        val _adm = policy.register_principal("admin", "admin", initial_admin_token)?
+        val _sv = policy.save()?
+    val initial_enc = policy.encoded_snapshot().unwrap_or("")
+    Ok(cs_server_state_new_v1(
+        policy,
+        subs,
+        usage,
+        "local",
+        initial_enc,
+        allow_fixture_auth
+    ))
+
+pub fn cs_server_start_v1(
+    host: text,
+    port: i64,
+    state_dir: text,
+    initial_admin_token: text,
+    allow_fixture_auth: bool = false
+) -> Result<(), text>:
+    val safe_host = slang_runner_validate_bind_host_v1(host)?
+    val safe_port = if port > 0: port else: 8317
+    _CS_HOST_STATE = cs_server_load_state_v1(state_dir, initial_admin_token, allow_fixture_auth)?
+    loopback_http_serve_v1(safe_host, safe_port, _cs_http_dispatch)
+
+export cs_server_load_state_v1, cs_server_start_v1

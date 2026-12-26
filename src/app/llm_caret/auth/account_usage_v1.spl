@@ -1,0 +1,528 @@
+#![allow(primitive_api)] # Usage store exposes counters, token counts, durations, timestamps, and opt-in flags
+# Caret Per-Account Local Usage & Provider Allowance Store (Secret-Free)
+#
+# Persists non-secret per-account usage totals and provider-reported allowance
+# snapshots in SDN format (`0600` permissions, atomic write). Never captures
+# prompts, never infers remaining allowance from token counts, keeps unknown
+# values explicitly unknown (`-1` / `"unknown"`), gates cross-account aggregation
+# behind explicit opt-in, and deduplicates events by `event_id`.
+
+use std.io_runtime.{file_read_result}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write, file_write}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+
+pub enum UsageSourceV1:
+    MeasuredLocal
+    Estimated
+    ProviderReported
+    Unknown
+
+pub struct AccountUsageEventV1:
+    event_id: text
+    sub_id: text
+    source: UsageSourceV1
+    sessions_delta: i64 = 0
+    active_duration_ms_delta: i64 = 0
+    requests_delta: i64 = -1
+    input_tokens_delta: i64 = -1
+    output_tokens_delta: i64 = -1
+    recorded_at_ms: i64 = 0
+
+pub struct AccountAllowanceSnapshotV1:
+    source: UsageSourceV1 = UsageSourceV1.Unknown
+    remaining_allowance: text = "unknown"
+    reset_at_ms: i64 = -1
+    last_refresh_ms: i64 = -1
+    unavailable_reason: text = ""
+
+pub struct AccountUsageRecordV1:
+    sub_id: text
+    measured_sessions: i64 = 0
+    measured_active_duration_ms: i64 = 0
+    measured_requests: i64 = -1
+    measured_input_tokens: i64 = -1
+    measured_output_tokens: i64 = -1
+    estimated_requests: i64 = -1
+    estimated_tokens: i64 = -1
+    allowance: AccountAllowanceSnapshotV1 = AccountAllowanceSnapshotV1()
+    last_event_at_ms: i64 = -1
+
+pub struct AccountUsageAggregateV1:
+    account_count: i64
+    total_measured_sessions: i64
+    total_measured_active_duration_ms: i64
+    total_measured_requests: i64
+    total_measured_tokens: i64
+    total_estimated_requests: i64
+    total_estimated_tokens: i64
+
+fn _usage_is_safe_ascii(value: text) -> bool:
+    for byte in value.bytes():
+        if byte < 32 or byte > 126:
+            return false
+    true
+
+fn _usage_is_forbidden_secret_text(raw: text) -> bool:
+    val k = raw.trim().lower()
+    (k.contains("token=") or k.contains("secret") or k.contains("password") or
+        k.contains("passwd") or k.contains("private_key") or k.contains("api_key") or
+        k.contains("apikey") or k.contains("bearer ") or k.contains("sk-") or
+        k.contains("ghp_") or k.contains("gho_") or k.contains("github_pat_") or
+        k.contains("aiza") or k.contains("xox") or k.contains("-----begin ") or
+        k == "authorization" or k == "cookie" or k == "prompt")
+
+fn _usage_source_name(src: UsageSourceV1) -> text:
+    match src:
+        case UsageSourceV1.MeasuredLocal: "measured_local"
+        case UsageSourceV1.Estimated: "estimated"
+        case UsageSourceV1.ProviderReported: "provider_reported"
+        case UsageSourceV1.Unknown: "unknown"
+
+fn _usage_source_from_name(name: text) -> Result<UsageSourceV1, text>:
+    match name:
+        case "measured_local": Ok(UsageSourceV1.MeasuredLocal)
+        case "estimated": Ok(UsageSourceV1.Estimated)
+        case "provider_reported": Ok(UsageSourceV1.ProviderReported)
+        case "unknown": Ok(UsageSourceV1.Unknown)
+        case _: Err("account-usage-unknown-source:" + name)
+
+fn _usage_parent_dir_of(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    var last_slash: i64 = -1
+    var i: i64 = 0
+    while i < norm.byte_len():
+        if norm.substring(i, i + 1) == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash <= 0:
+        return ""
+    norm.slice(0, last_slash)
+
+fn _usage_escape_cell(value: text) -> Result<text, text>:
+    if value.byte_len() > 256 or not _usage_is_safe_ascii(value):
+        return Err("account-usage-sdn-value-out-of-bounds")
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    Ok(out)
+
+fn _usage_split_cells(line: text) -> Result<[text], text>:
+    if not _usage_is_safe_ascii(line):
+        return Err("account-usage-sdn-non-ascii")
+    var cells: [text] = []
+    var i: i64 = 0
+    val n = line.byte_len()
+    while i < n:
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i >= n:
+            break
+        if line.substring(i, i + 1) != "\"":
+            return Err("account-usage-sdn-expected-quote")
+        i = i + 1
+        var out = ""
+        var closed = false
+        while i < n:
+            val ch = line.substring(i, i + 1)
+            if ch == "\\":
+                if i + 2 > n:
+                    return Err("account-usage-sdn-malformed-escape")
+                val code = line.substring(i + 1, i + 2)
+                if code == "\"" or code == "\\":
+                    out = out + code
+                else:
+                    return Err("account-usage-sdn-malformed-escape")
+                i = i + 2
+            elif ch == "\"":
+                closed = true
+                i = i + 1
+                break
+            else:
+                out = out + ch
+                i = i + 1
+        if not closed:
+            return Err("account-usage-sdn-unclosed-quote")
+        cells.push(out)
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i < n:
+            if line.substring(i, i + 1) != ",":
+                return Err("account-usage-sdn-expected-comma")
+            i = i + 1
+    Ok(cells)
+
+fn _add_optional_counter(prev: i64, delta: i64) -> i64:
+    if delta < 0:
+        return prev
+    if prev < 0:
+        return delta
+    prev + delta
+
+fn _parse_i64_checked(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("account-usage-invalid-int:" + raw)
+    var i: i64 = 0
+    var neg = false
+    if s.byte_at(0) == 45: # '-'
+        if s.byte_len() == 1:
+            return Err("account-usage-invalid-int:" + raw)
+        neg = true
+        i = 1
+    var acc: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return Err("account-usage-invalid-int:" + raw)
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Ok(if neg: 0 - acc else: acc)
+
+fn _format_optional_i64(value: i64) -> text:
+    if value < 0:
+        return "unknown"
+    value.to_text()
+
+fn _default_record(sub_id: text) -> AccountUsageRecordV1:
+    AccountUsageRecordV1(
+        sub_id: sub_id,
+        measured_sessions: 0,
+        measured_active_duration_ms: 0,
+        measured_requests: -1,
+        measured_input_tokens: -1,
+        measured_output_tokens: -1,
+        estimated_requests: -1,
+        estimated_tokens: -1,
+        allowance: AccountAllowanceSnapshotV1(),
+        last_event_at_ms: -1
+    )
+
+fn _encode_usage_sdn(
+    opt_in_aggregation: bool,
+    records: Dict<text, AccountUsageRecordV1>,
+    seen_event_ids: Dict<text, bool>
+) -> Result<text, text>:
+    var out = "account_usage_v1 |kind, key, field, value|\n"
+    val opt_val = if opt_in_aggregation: "true" else: "false"
+    out = out + "    \"meta\", \"global\", \"opt_in_aggregation\", \"" + opt_val + "\"\n"
+    for sub_id in records.keys():
+        val rec = records[sub_id]
+        val esc_s = _usage_escape_cell(sub_id)?
+        val esc_rem = _usage_escape_cell(rec.allowance.remaining_allowance)?
+        val esc_unavail = _usage_escape_cell(rec.allowance.unavailable_reason)?
+        out = out + "    \"rec\", \"" + esc_s + "\", \"measured_sessions\", \"" + rec.measured_sessions.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"measured_active_duration_ms\", \"" + rec.measured_active_duration_ms.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"measured_requests\", \"" + rec.measured_requests.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"measured_input_tokens\", \"" + rec.measured_input_tokens.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"measured_output_tokens\", \"" + rec.measured_output_tokens.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"estimated_requests\", \"" + rec.estimated_requests.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"estimated_tokens\", \"" + rec.estimated_tokens.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"allowance_source\", \"" + _usage_source_name(rec.allowance.source) + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"allowance_remaining\", \"" + esc_rem + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"allowance_reset_at_ms\", \"" + rec.allowance.reset_at_ms.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"allowance_last_refresh_ms\", \"" + rec.allowance.last_refresh_ms.to_text() + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"allowance_unavailable_reason\", \"" + esc_unavail + "\"\n"
+        out = out + "    \"rec\", \"" + esc_s + "\", \"last_event_at_ms\", \"" + rec.last_event_at_ms.to_text() + "\"\n"
+    for eid in seen_event_ids.keys():
+        if seen_event_ids[eid]:
+            val esc_e = _usage_escape_cell(eid)?
+            out = out + "    \"event\", \"" + esc_e + "\", \"seen\", \"true\"\n"
+    Ok(out)
+
+struct _DecodedUsageV1:
+    opt_in_aggregation: bool
+    records: Dict<text, AccountUsageRecordV1>
+    seen_event_ids: Dict<text, bool>
+
+fn _decode_usage_sdn(source: text) -> Result<_DecodedUsageV1, text>:
+    if source.byte_len() > 262144:
+        return Err("account-usage-sdn-size-bound")
+    val lines = source.split("\n")
+    if lines.len() == 0 or lines[0] != "account_usage_v1 |kind, key, field, value|":
+        return Err("account-usage-sdn-header-invalid")
+    var opt_in = false
+    var records: Dict<text, AccountUsageRecordV1> = {}
+    var seen: Dict<text, bool> = {}
+    var i: i64 = 1
+    while i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+            continue
+        if not line.starts_with("    "):
+            return Err("account-usage-sdn-indent-invalid")
+        val cells = _usage_split_cells(line.trim())?
+        if cells.len() != 4:
+            return Err("account-usage-sdn-row-invalid")
+        val kind = cells[0]
+        val key = cells[1]
+        val field = cells[2]
+        val value = cells[3]
+        if _usage_is_forbidden_secret_text(kind) or _usage_is_forbidden_secret_text(field) or _usage_is_forbidden_secret_text(value):
+            return Err("account-usage-secret-field-forbidden")
+        if kind == "meta":
+            if key == "global" and field == "opt_in_aggregation":
+                if value == "true":
+                    opt_in = true
+                elif value == "false":
+                    opt_in = false
+                else:
+                    return Err("account-usage-invalid-bool:" + value)
+            else:
+                return Err("account-usage-unknown-meta:" + key + ":" + field)
+        elif kind == "event":
+            if key.trim() == "":
+                return Err("account-usage-empty-event-id")
+            seen[key] = true
+        elif kind == "rec":
+            var rec = if records.contains_key(key): records[key] else: _default_record(key)
+            if field == "measured_sessions":
+                rec.measured_sessions = _parse_i64_checked(value)?
+            elif field == "measured_active_duration_ms":
+                rec.measured_active_duration_ms = _parse_i64_checked(value)?
+            elif field == "measured_requests":
+                rec.measured_requests = _parse_i64_checked(value)?
+            elif field == "measured_input_tokens":
+                rec.measured_input_tokens = _parse_i64_checked(value)?
+            elif field == "measured_output_tokens":
+                rec.measured_output_tokens = _parse_i64_checked(value)?
+            elif field == "estimated_requests":
+                rec.estimated_requests = _parse_i64_checked(value)?
+            elif field == "estimated_tokens":
+                rec.estimated_tokens = _parse_i64_checked(value)?
+            elif field == "allowance_source":
+                var a = rec.allowance
+                a.source = _usage_source_from_name(value)?
+                rec.allowance = a
+            elif field == "allowance_remaining":
+                var a = rec.allowance
+                a.remaining_allowance = value
+                rec.allowance = a
+            elif field == "allowance_reset_at_ms":
+                var a = rec.allowance
+                a.reset_at_ms = _parse_i64_checked(value)?
+                rec.allowance = a
+            elif field == "allowance_last_refresh_ms":
+                var a = rec.allowance
+                a.last_refresh_ms = _parse_i64_checked(value)?
+                rec.allowance = a
+            elif field == "allowance_unavailable_reason":
+                var a = rec.allowance
+                a.unavailable_reason = value
+                rec.allowance = a
+            elif field == "last_event_at_ms":
+                rec.last_event_at_ms = _parse_i64_checked(value)?
+            else:
+                return Err("account-usage-unknown-field:" + field)
+            records[key] = rec
+        else:
+            return Err("account-usage-unknown-kind:" + kind)
+        i = i + 1
+    Ok(_DecodedUsageV1(
+        opt_in_aggregation: opt_in,
+        records: records,
+        seen_event_ids: seen
+    ))
+
+pub class CaretAccountUsageStoreV1:
+    store_path: text
+    opt_in_aggregation: bool
+    records: Dict<text, AccountUsageRecordV1>
+    seen_event_ids: Dict<text, bool>
+
+    static fn new(store_path: text) -> CaretAccountUsageStoreV1:
+        CaretAccountUsageStoreV1(
+            store_path: store_path,
+            opt_in_aggregation: false,
+            records: {},
+            seen_event_ids: {}
+        )
+
+    static fn load_or_new(store_path: text) -> Result<CaretAccountUsageStoreV1, text>:
+        if store_path.trim() == "":
+            return Err("account-usage-empty-path")
+        if is_dir(store_path):
+            return Err("account-usage-unreadable-is-dir:" + store_path)
+        if not file_exists(store_path):
+            return Ok(CaretAccountUsageStoreV1.new(store_path))
+        val raw = match file_read_result(store_path):
+            case Ok(text_val): text_val
+            case Err(err): return Err("account-usage-unreadable:" + store_path + ":" + err)
+        if raw.trim() == "":
+            return Err("account-usage-empty-corrupt:" + store_path)
+        val parsed = _decode_usage_sdn(raw)?
+        Ok(CaretAccountUsageStoreV1(
+            store_path: store_path,
+            opt_in_aggregation: parsed.opt_in_aggregation,
+            records: parsed.records,
+            seen_event_ids: parsed.seen_event_ids
+        ))
+
+    fn clone_snapshot(self) -> CaretAccountUsageStoreV1:
+        var rec_copy: Dict<text, AccountUsageRecordV1> = {}
+        for k in self.records.keys():
+            rec_copy[k] = self.records[k]
+        var seen_copy: Dict<text, bool> = {}
+        for eid in self.seen_event_ids.keys():
+            seen_copy[eid] = self.seen_event_ids[eid]
+        CaretAccountUsageStoreV1(
+            store_path: self.store_path,
+            opt_in_aggregation: self.opt_in_aggregation,
+            records: rec_copy,
+            seen_event_ids: seen_copy
+        )
+
+    fn save(self) -> Result<bool, text>:
+        if self.store_path.trim() == "":
+            return Err("account-usage-empty-path")
+        if is_dir(self.store_path):
+            return Err("account-usage-write-target-is-dir:" + self.store_path)
+        val parent = _usage_parent_dir_of(self.store_path)
+        if parent != "":
+            if not dir_create_all(parent):
+                return Err("account-usage-dir-create-failed:" + parent)
+        val encoded = _encode_usage_sdn(self.opt_in_aggregation, self.records, self.seen_event_ids)?
+        val wrote = if file_atomic_write(self.store_path, encoded):
+            true
+        else:
+            file_write(self.store_path, encoded)
+        if not wrote:
+            return Err("account-usage-write-failed:" + self.store_path)
+        val _perm = set_permissions(self.store_path, 0o600)
+        Ok(true)
+
+    me set_aggregation_opt_in(enabled: bool):
+        self.opt_in_aggregation = enabled
+
+    fn account_record(self, sub_id: text) -> AccountUsageRecordV1:
+        if self.records.contains_key(sub_id):
+            return self.records[sub_id]
+        _default_record(sub_id)
+
+    me record_event(ev: AccountUsageEventV1) -> Result<bool, text>:
+        if ev.event_id.trim() == "" or ev.event_id.byte_len() > 128 or not _usage_is_safe_ascii(ev.event_id):
+            return Err("account-usage-invalid-event-id")
+        if ev.sub_id.trim() == "" or ev.sub_id.byte_len() > 128 or not _usage_is_safe_ascii(ev.sub_id):
+            return Err("account-usage-invalid-sub-id")
+        if ev.sessions_delta < 0 or ev.active_duration_ms_delta < 0:
+            return Err("account-usage-negative-delta")
+        if _usage_is_forbidden_secret_text(ev.event_id) or _usage_is_forbidden_secret_text(ev.sub_id):
+            return Err("account-usage-secret-field-forbidden")
+        if self.seen_event_ids.contains_key(ev.event_id):
+            return Ok(false)
+
+        var rec = self.account_record(ev.sub_id)
+        match ev.source:
+            case UsageSourceV1.MeasuredLocal:
+                rec.measured_sessions = rec.measured_sessions + ev.sessions_delta
+                rec.measured_active_duration_ms = rec.measured_active_duration_ms + ev.active_duration_ms_delta
+                rec.measured_requests = _add_optional_counter(rec.measured_requests, ev.requests_delta)
+                rec.measured_input_tokens = _add_optional_counter(rec.measured_input_tokens, ev.input_tokens_delta)
+                rec.measured_output_tokens = _add_optional_counter(rec.measured_output_tokens, ev.output_tokens_delta)
+            case UsageSourceV1.Estimated:
+                rec.estimated_requests = _add_optional_counter(rec.estimated_requests, ev.requests_delta)
+                if ev.input_tokens_delta >= 0 or ev.output_tokens_delta >= 0:
+                    val est_in = if ev.input_tokens_delta >= 0: ev.input_tokens_delta else: 0
+                    val est_out = if ev.output_tokens_delta >= 0: ev.output_tokens_delta else: 0
+                    rec.estimated_tokens = _add_optional_counter(rec.estimated_tokens, est_in + est_out)
+            case UsageSourceV1.ProviderReported:
+                rec.measured_requests = _add_optional_counter(rec.measured_requests, ev.requests_delta)
+                rec.measured_input_tokens = _add_optional_counter(rec.measured_input_tokens, ev.input_tokens_delta)
+                rec.measured_output_tokens = _add_optional_counter(rec.measured_output_tokens, ev.output_tokens_delta)
+            case UsageSourceV1.Unknown:
+                ()
+        if ev.recorded_at_ms > rec.last_event_at_ms:
+            rec.last_event_at_ms = ev.recorded_at_ms
+        self.records[ev.sub_id] = rec
+        self.seen_event_ids[ev.event_id] = true
+        Ok(true)
+
+    me record_provider_allowance(
+        sub_id: text,
+        remaining: text,
+        reset_at_ms: i64,
+        now_ms: i64,
+        unavailable_reason: text
+    ) -> Result<bool, text>:
+        if sub_id.trim() == "" or not _usage_is_safe_ascii(sub_id):
+            return Err("account-usage-invalid-sub-id")
+        if _usage_is_forbidden_secret_text(remaining) or _usage_is_forbidden_secret_text(unavailable_reason):
+            return Err("account-usage-secret-field-forbidden")
+        var rec = self.account_record(sub_id)
+        if unavailable_reason.trim() != "":
+            rec.allowance = AccountAllowanceSnapshotV1(
+                source: UsageSourceV1.Unknown,
+                remaining_allowance: "unknown",
+                reset_at_ms: -1,
+                last_refresh_ms: now_ms,
+                unavailable_reason: unavailable_reason.trim()
+            )
+        else:
+            val rem_clean = if remaining.trim() == "": "unknown" else: remaining.trim()
+            rec.allowance = AccountAllowanceSnapshotV1(
+                source: UsageSourceV1.ProviderReported,
+                remaining_allowance: rem_clean,
+                reset_at_ms: reset_at_ms,
+                last_refresh_ms: now_ms,
+                unavailable_reason: ""
+            )
+        self.records[sub_id] = rec
+        Ok(true)
+
+    fn aggregate_summary(self) -> Result<AccountUsageAggregateV1, text>:
+        if not self.opt_in_aggregation:
+            return Err("usage-aggregation-not-opted-in")
+        var count: i64 = 0
+        var total_sess: i64 = 0
+        var total_dur: i64 = 0
+        var total_req: i64 = -1
+        var total_tok: i64 = -1
+        var total_est_req: i64 = -1
+        var total_est_tok: i64 = -1
+        for k in self.records.keys():
+            val r = self.records[k]
+            count = count + 1
+            total_sess = total_sess + r.measured_sessions
+            total_dur = total_dur + r.measured_active_duration_ms
+            total_req = _add_optional_counter(total_req, r.measured_requests)
+            if r.measured_input_tokens >= 0 or r.measured_output_tokens >= 0:
+                val tin = if r.measured_input_tokens >= 0: r.measured_input_tokens else: 0
+                val tout = if r.measured_output_tokens >= 0: r.measured_output_tokens else: 0
+                total_tok = _add_optional_counter(total_tok, tin + tout)
+            total_est_req = _add_optional_counter(total_est_req, r.estimated_requests)
+            total_est_tok = _add_optional_counter(total_est_tok, r.estimated_tokens)
+        Ok(AccountUsageAggregateV1(
+            account_count: count,
+            total_measured_sessions: total_sess,
+            total_measured_active_duration_ms: total_dur,
+            total_measured_requests: total_req,
+            total_measured_tokens: total_tok,
+            total_estimated_requests: total_est_req,
+            total_estimated_tokens: total_est_tok
+        ))
+
+    fn format_account_usage(self, sub_id: text) -> text:
+        val r = self.account_record(sub_id)
+        val allow_src = _usage_source_name(r.allowance.source)
+        val reset_txt = _format_optional_i64(r.allowance.reset_at_ms)
+        val refresh_txt = _format_optional_i64(r.allowance.last_refresh_ms)
+        var out = (
+            "usage[" + sub_id + "]" +
+            " measured_sessions=" + r.measured_sessions.to_text() +
+            " measured_duration_ms=" + r.measured_active_duration_ms.to_text() +
+            " measured_requests=" + _format_optional_i64(r.measured_requests) +
+            " measured_in_tokens=" + _format_optional_i64(r.measured_input_tokens) +
+            " measured_out_tokens=" + _format_optional_i64(r.measured_output_tokens) +
+            " estimated_requests=" + _format_optional_i64(r.estimated_requests) +
+            " estimated_tokens=" + _format_optional_i64(r.estimated_tokens) +
+            " allowance_source=" + allow_src +
+            " remaining=" + r.allowance.remaining_allowance +
+            " reset_at_ms=" + reset_txt +
+            " last_refresh_ms=" + refresh_txt
+        )
+        if r.allowance.unavailable_reason != "":
+            out = out + " unavailable_reason=" + r.allowance.unavailable_reason
+        out
+
+export UsageSourceV1, AccountUsageEventV1, AccountAllowanceSnapshotV1,
+    AccountUsageRecordV1, AccountUsageAggregateV1, CaretAccountUsageStoreV1

@@ -1,0 +1,625 @@
+#![allow(primitive_api)] # Model catalog exposes timestamps, HTTP status codes, and boolean flags
+# Caret Per-User Model Catalog (Local-First, Secret-Free)
+#
+# Tracks installed local models (`slang_local`), configured loopback HTTP engines
+# (`openai_compat`, `ollama`), and explicitly permitted LAN servers. Never
+# discovers by probing the subnet, never auto-forwards local prompts to a cloud
+# service, never switches providers/accounts on error or cancellation, and
+# enforces container loopback/offline safety checks.
+
+use std.io_runtime.{env_get, file_read_result}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write, file_write}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use app.llm_caret.openai_compat.{
+    CompatRequest,
+    build_compat_request,
+    complete_compat_exchange,
+    parse_compat_models_response,
+    parse_ollama_tags_response
+}
+
+pub enum ModelBackendKindV1:
+    SlangLocal
+    OpenAiCompat
+    Ollama
+    ExternalCli
+
+pub struct ModelCatalogEntryV1:
+    alias: text
+    backend: ModelBackendKindV1
+    endpoint_or_path: text
+    model_id: text
+    supported_features: [text]
+    trust_ref: text
+    intended_host: text = "local"
+    enabled: bool = true
+    lan_permitted: bool = false
+    last_checked_ms: i64 = -1
+    last_status: text = "unchecked"
+
+pub struct ModelTestResultV1:
+    alias: text
+    ok: bool
+    cancelled: bool
+    content: text
+    error: text
+    checked_at_ms: i64
+
+fn model_backend_name_v1(kind: ModelBackendKindV1) -> text:
+    match kind:
+        case ModelBackendKindV1.SlangLocal: "slang_local"
+        case ModelBackendKindV1.OpenAiCompat: "openai_compat"
+        case ModelBackendKindV1.Ollama: "ollama"
+        case ModelBackendKindV1.ExternalCli: "external_cli"
+
+fn model_backend_from_name_v1(name: text) -> Result<ModelBackendKindV1, text>:
+    match name.trim().lower():
+        case "slang_local": Ok(ModelBackendKindV1.SlangLocal)
+        case "slang": Ok(ModelBackendKindV1.SlangLocal)
+        case "openai_compat": Ok(ModelBackendKindV1.OpenAiCompat)
+        case "vllm": Ok(ModelBackendKindV1.OpenAiCompat)
+        case "ollama": Ok(ModelBackendKindV1.Ollama)
+        case "external_cli": Ok(ModelBackendKindV1.ExternalCli)
+        case "cli": Ok(ModelBackendKindV1.ExternalCli)
+        case _: Err("model-catalog-unknown-backend:" + name)
+
+fn _mc_is_safe_ascii(value: text) -> bool:
+    for byte in value.bytes():
+        if byte < 32 or byte > 126:
+            return false
+    true
+
+fn _mc_is_valid_alias(alias: text) -> bool:
+    if alias.byte_len() < 1 or alias.byte_len() > 64:
+        return false
+    if alias.starts_with(".") or alias.contains(".."):
+        return false
+    for byte in alias.bytes():
+        val is_num = byte >= 48 and byte <= 57
+        val is_upper = byte >= 65 and byte <= 90
+        val is_lower = byte >= 97 and byte <= 122
+        val is_punct = byte == 45 or byte == 95 or byte == 46
+        if not (is_num or is_upper or is_lower or is_punct):
+            return false
+    true
+
+fn _mc_looks_like_raw_secret(value: text) -> bool:
+    val v = value.trim().lower()
+    (v.contains("sk-") or v.contains("ghp_") or v.contains("gho_") or
+        v.contains("github_pat_") or v.contains("aiza") or v.contains("xox") or
+        v.contains("bearer ") or v.contains("-----begin ") or
+        v.contains("api_key=") or v.contains("apikey=") or v.contains("password="))
+
+fn _mc_url_host(url: text) -> text:
+    val lower = url.trim().lower()
+    var rest = lower
+    if rest.starts_with("http://"):
+        rest = rest.substring(7, rest.byte_len())
+    elif rest.starts_with("https://"):
+        rest = rest.substring(8, rest.byte_len())
+    else:
+        return ""
+    val slash_idx = rest.index_of("/")
+    val authority = if slash_idx >= 0: rest.substring(0, slash_idx) else: rest
+    if authority.starts_with("["):
+        val end_bracket = authority.index_of("]")
+        if end_bracket >= 0:
+            return authority.substring(0, end_bracket + 1)
+        return authority
+    val colon_idx = authority.index_of(":")
+    if colon_idx >= 0:
+        return authority.substring(0, colon_idx)
+    authority
+
+pub fn model_endpoint_is_loopback_v1(url: text) -> bool:
+    val lower = url.trim().lower()
+    if not lower.starts_with("http://") and not lower.starts_with("https://"):
+        return false
+    val host = _mc_url_host(lower)
+    host == "127.0.0.1" or host == "localhost" or host == "[::1]"
+
+pub fn model_endpoint_is_subnet_probe_v1(endpoint: text) -> bool:
+    val e = endpoint.trim().lower()
+    if e.contains("*") or e.contains("/24") or e.contains("/16") or e.contains("/8"):
+        return true
+    val host = _mc_url_host(e)
+    host == "0.0.0.0" or host == "255.255.255.255" or e == "0.0.0.0" or e == "255.255.255.255"
+
+fn _mc_is_cloud_hostname(host: text) -> bool:
+    (host.ends_with("openai.com") or host.ends_with("anthropic.com") or
+        host.ends_with("googleapis.com") or host.ends_with("deepseek.com") or
+        host.ends_with("moonshot.cn") or host.ends_with("z.ai") or
+        host.ends_with("bigmodel.cn"))
+
+pub fn validate_model_entry_v1(entry: ModelCatalogEntryV1) -> Result<bool, text>:
+    if not _mc_is_valid_alias(entry.alias):
+        return Err("model-catalog-invalid-alias:" + entry.alias)
+    if entry.endpoint_or_path.trim() == "" or not _mc_is_safe_ascii(entry.endpoint_or_path):
+        return Err("model-catalog-invalid-endpoint")
+    if entry.model_id.trim() == "" or not _mc_is_safe_ascii(entry.model_id):
+        return Err("model-catalog-invalid-model-id")
+    if not _mc_is_safe_ascii(entry.trust_ref) or not _mc_is_safe_ascii(entry.intended_host):
+        return Err("model-catalog-invalid-metadata")
+    if (_mc_looks_like_raw_secret(entry.endpoint_or_path) or
+            _mc_looks_like_raw_secret(entry.model_id) or
+            _mc_looks_like_raw_secret(entry.trust_ref)):
+        return Err("model-catalog-secret-value-forbidden")
+    if model_endpoint_is_subnet_probe_v1(entry.endpoint_or_path):
+        return Err("model-catalog-subnet-probe-forbidden")
+
+    match entry.backend:
+        case ModelBackendKindV1.OpenAiCompat:
+            val lower = entry.endpoint_or_path.trim().lower()
+            if not lower.starts_with("http://") and not lower.starts_with("https://"):
+                return Err("model-catalog-http-url-required")
+            val host = _mc_url_host(lower)
+            if _mc_is_cloud_hostname(host):
+                return Err("model-catalog-cloud-autoforward-forbidden:" + host)
+            if not model_endpoint_is_loopback_v1(lower):
+                if not entry.lan_permitted:
+                    return Err("model-catalog-lan-not-permitted:" + host)
+                if entry.trust_ref.trim() == "":
+                    return Err("model-catalog-trust-ref-required:" + host)
+        case ModelBackendKindV1.Ollama:
+            val lower = entry.endpoint_or_path.trim().lower()
+            if not lower.starts_with("http://") and not lower.starts_with("https://"):
+                return Err("model-catalog-http-url-required")
+            val host = _mc_url_host(lower)
+            if _mc_is_cloud_hostname(host):
+                return Err("model-catalog-cloud-autoforward-forbidden:" + host)
+            if not model_endpoint_is_loopback_v1(lower):
+                if not entry.lan_permitted:
+                    return Err("model-catalog-lan-not-permitted:" + host)
+                if entry.trust_ref.trim() == "":
+                    return Err("model-catalog-trust-ref-required:" + host)
+        case ModelBackendKindV1.SlangLocal:
+            if entry.endpoint_or_path.contains(".."):
+                return Err("model-catalog-invalid-local-path")
+        case ModelBackendKindV1.ExternalCli:
+            ()
+    Ok(true)
+
+pub fn validate_model_for_container_v1(entry: ModelCatalogEntryV1, container_network: text) -> Result<bool, text>:
+    val net = container_network.trim().lower()
+    if net == "none":
+        match entry.backend:
+            case ModelBackendKindV1.SlangLocal:
+                return Ok(true)
+            case _:
+                return Err("model-container-offline-requires-local-model:" + entry.alias)
+    match entry.backend:
+        case ModelBackendKindV1.OpenAiCompat:
+            if model_endpoint_is_loopback_v1(entry.endpoint_or_path) and entry.intended_host != "container":
+                return Err("model-container-loopback-points-to-container:" + entry.alias)
+        case ModelBackendKindV1.Ollama:
+            if model_endpoint_is_loopback_v1(entry.endpoint_or_path) and entry.intended_host != "container":
+                return Err("model-container-loopback-points-to-container:" + entry.alias)
+        case _:
+            ()
+    Ok(true)
+
+fn _mc_parent_dir_of(path: text) -> text:
+    val norm = path.replace("\\", "/")
+    var last_slash: i64 = -1
+    var i: i64 = 0
+    while i < norm.byte_len():
+        if norm.substring(i, i + 1) == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash <= 0:
+        return ""
+    norm.slice(0, last_slash)
+
+fn _mc_escape_cell(value: text) -> Result<text, text>:
+    if value.byte_len() > 512 or not _mc_is_safe_ascii(value):
+        return Err("model-catalog-sdn-value-out-of-bounds")
+    var out = value.replace("\\", "\\\\")
+    out = out.replace("\"", "\\\"")
+    Ok(out)
+
+fn _mc_split_cells(line: text) -> Result<[text], text>:
+    if not _mc_is_safe_ascii(line):
+        return Err("model-catalog-sdn-non-ascii")
+    var cells: [text] = []
+    var i: i64 = 0
+    val n = line.byte_len()
+    while i < n:
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i >= n:
+            break
+        if line.substring(i, i + 1) != "\"":
+            return Err("model-catalog-sdn-expected-quote")
+        i = i + 1
+        var out = ""
+        var closed = false
+        while i < n:
+            val ch = line.substring(i, i + 1)
+            if ch == "\\":
+                if i + 2 > n:
+                    return Err("model-catalog-sdn-malformed-escape")
+                val code = line.substring(i + 1, i + 2)
+                if code == "\"" or code == "\\":
+                    out = out + code
+                else:
+                    return Err("model-catalog-sdn-malformed-escape")
+                i = i + 2
+            elif ch == "\"":
+                closed = true
+                i = i + 1
+                break
+            else:
+                out = out + ch
+                i = i + 1
+        if not closed:
+            return Err("model-catalog-sdn-unclosed-quote")
+        cells.push(out)
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i < n:
+            if line.substring(i, i + 1) != ",":
+                return Err("model-catalog-sdn-expected-comma")
+            i = i + 1
+    Ok(cells)
+
+fn _mc_parse_bool(raw: text) -> Result<bool, text>:
+    if raw == "true":
+        return Ok(true)
+    if raw == "false":
+        return Ok(false)
+    Err("model-catalog-invalid-bool:" + raw)
+
+fn _mc_encode_sdn(selected_alias: text, entries: [ModelCatalogEntryV1]) -> Result<text, text>:
+    var out = "model_catalog_v1 |kind, alias, backend, endpoint, model_id, features, trust_ref, host, enabled, lan_permitted, last_checked_ms, last_status|\n"
+    val esc_sel = _mc_escape_cell(selected_alias)?
+    out = out + "    \"meta\", \"" + esc_sel + "\", \"selected\", \"\", \"\", \"\", \"\", \"\", \"false\", \"false\", \"-1\", \"\"\n"
+    for e in entries:
+        val esc_alias = _mc_escape_cell(e.alias)?
+        val esc_backend = _mc_escape_cell(model_backend_name_v1(e.backend))?
+        val esc_ep = _mc_escape_cell(e.endpoint_or_path)?
+        val esc_mid = _mc_escape_cell(e.model_id)?
+        val esc_feat = _mc_escape_cell(e.supported_features.join(";"))?
+        val esc_trust = _mc_escape_cell(e.trust_ref)?
+        val esc_host = _mc_escape_cell(e.intended_host)?
+        val en_txt = if e.enabled: "true" else: "false"
+        val lan_txt = if e.lan_permitted: "true" else: "false"
+        val esc_st = _mc_escape_cell(e.last_status)?
+        out = out + "    \"entry\", \"" + esc_alias + "\", \"" + esc_backend + "\", \"" + esc_ep +
+            "\", \"" + esc_mid + "\", \"" + esc_feat + "\", \"" + esc_trust + "\", \"" + esc_host +
+            "\", \"" + en_txt + "\", \"" + lan_txt + "\", \"" + e.last_checked_ms.to_text() +
+            "\", \"" + esc_st + "\"\n"
+    Ok(out)
+
+struct _DecodedModelCatalogV1:
+    selected_alias: text
+    entries: [ModelCatalogEntryV1]
+
+fn _mc_parse_i64_checked(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("model-catalog-invalid-int:" + raw)
+    var i: i64 = 0
+    var neg = false
+    if s.byte_at(0) == 45: # '-'
+        if s.byte_len() == 1:
+            return Err("model-catalog-invalid-int:" + raw)
+        neg = true
+        i = 1
+    var acc: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return Err("model-catalog-invalid-int:" + raw)
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Ok(if neg: 0 - acc else: acc)
+
+fn _mc_decode_sdn(source: text) -> Result<_DecodedModelCatalogV1, text>:
+    if source.byte_len() > 262144:
+        return Err("model-catalog-sdn-size-bound")
+    val lines = source.split("\n")
+    val header = "model_catalog_v1 |kind, alias, backend, endpoint, model_id, features, trust_ref, host, enabled, lan_permitted, last_checked_ms, last_status|"
+    if lines.len() == 0 or lines[0] != header:
+        return Err("model-catalog-sdn-header-invalid")
+    var selected_alias = ""
+    var entries: [ModelCatalogEntryV1] = []
+    var i: i64 = 1
+    while i < lines.len():
+        val line = lines[i]
+        if line.trim() == "":
+            i = i + 1
+            continue
+        if not line.starts_with("    "):
+            return Err("model-catalog-sdn-indent-invalid")
+        val cells = _mc_split_cells(line.trim())?
+        if cells.len() != 12:
+            return Err("model-catalog-sdn-row-invalid")
+        val kind = cells[0]
+        if kind == "meta":
+            selected_alias = cells[1]
+        elif kind == "entry":
+            val backend = model_backend_from_name_v1(cells[2])?
+            var features: [text] = []
+            if cells[5].trim() != "":
+                for f in cells[5].split(";"):
+                    if f.trim() != "":
+                        features.push(f.trim())
+            val enabled = _mc_parse_bool(cells[8])?
+            val lan_permitted = _mc_parse_bool(cells[9])?
+            val last_checked = match _mc_parse_i64_checked(cells[10]):
+                case Ok(v): v
+                case Err(e): return Err(e)
+            val entry = ModelCatalogEntryV1(
+                alias: cells[1],
+                backend: backend,
+                endpoint_or_path: cells[3],
+                model_id: cells[4],
+                supported_features: features,
+                trust_ref: cells[6],
+                intended_host: cells[7],
+                enabled: enabled,
+                lan_permitted: lan_permitted,
+                last_checked_ms: last_checked,
+                last_status: cells[11]
+            )
+            val _ok = validate_model_entry_v1(entry)?
+            entries.push(entry)
+        else:
+            return Err("model-catalog-sdn-unknown-kind:" + kind)
+        i = i + 1
+    Ok(_DecodedModelCatalogV1(
+        selected_alias: selected_alias,
+        entries: entries
+    ))
+
+pub class ModelCatalogStoreV1:
+    store_path: text
+    selected_alias: text
+    entries: [ModelCatalogEntryV1]
+
+    static fn new(store_path: text) -> ModelCatalogStoreV1:
+        ModelCatalogStoreV1(
+            store_path: store_path,
+            selected_alias: "",
+            entries: []
+        )
+
+    static fn resolve_default_path(override_path: text) -> Result<text, text>:
+        if override_path.trim() != "":
+            return Ok(override_path.trim())
+        val from_env = env_get("CARET_MODEL_CATALOG_PATH") ?? ""
+        if from_env.trim() != "":
+            return Ok(from_env.trim())
+        var home = env_get("HOME") ?? ""
+        if home == "":
+            home = env_get("USERPROFILE") ?? ""
+        if home != "":
+            return Ok(home + "/.caret/model_catalog.sdn")
+        Err("model-catalog-private-home-unavailable: set HOME/USERPROFILE or CARET_MODEL_CATALOG_PATH")
+
+    static fn load_or_new(store_path: text) -> Result<ModelCatalogStoreV1, text>:
+        if store_path.trim() == "":
+            return Err("model-catalog-empty-path")
+        if is_dir(store_path):
+            return Err("model-catalog-unreadable-is-dir:" + store_path)
+        if not file_exists(store_path):
+            return Ok(ModelCatalogStoreV1.new(store_path))
+        val raw = match file_read_result(store_path):
+            case Ok(text_val): text_val
+            case Err(err): return Err("model-catalog-unreadable:" + store_path + ":" + err)
+        if raw.trim() == "":
+            return Err("model-catalog-empty-corrupt:" + store_path)
+        val decoded = _mc_decode_sdn(raw)?
+        Ok(ModelCatalogStoreV1(
+            store_path: store_path,
+            selected_alias: decoded.selected_alias,
+            entries: decoded.entries
+        ))
+
+    fn clone_snapshot(self) -> ModelCatalogStoreV1:
+        var copy: [ModelCatalogEntryV1] = []
+        for e in self.entries:
+            copy.push(e)
+        ModelCatalogStoreV1(
+            store_path: self.store_path,
+            selected_alias: self.selected_alias,
+            entries: copy
+        )
+
+    fn save(self) -> Result<bool, text>:
+        if self.store_path.trim() == "":
+            return Err("model-catalog-empty-path")
+        if is_dir(self.store_path):
+            return Err("model-catalog-write-target-is-dir:" + self.store_path)
+        val parent = _mc_parent_dir_of(self.store_path)
+        if parent != "":
+            if not dir_create_all(parent):
+                return Err("model-catalog-dir-create-failed:" + parent)
+        val encoded = _mc_encode_sdn(self.selected_alias, self.entries)?
+        val wrote = if file_atomic_write(self.store_path, encoded):
+            true
+        else:
+            file_write(self.store_path, encoded)
+        if not wrote:
+            return Err("model-catalog-write-failed:" + self.store_path)
+        val _perm = set_permissions(self.store_path, 0o600)
+        Ok(true)
+
+    fn _find_index(self, alias: text) -> i64:
+        var i: i64 = 0
+        while i < self.entries.len():
+            if self.entries[i].alias == alias:
+                return i
+            i = i + 1
+        -1
+
+    fn find_entry(self, alias: text) -> ModelCatalogEntryV1?:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return None
+        Some(self.entries[idx])
+
+    fn list_entries(self) -> [ModelCatalogEntryV1]:
+        self.entries
+
+    me add_entry(entry: ModelCatalogEntryV1) -> Result<bool, text>:
+        if self.entries.len() >= 128:
+            return Err("model-catalog-too-many-entries")
+        val _ok = validate_model_entry_v1(entry)?
+        if self._find_index(entry.alias) >= 0:
+            return Err("model-catalog-duplicate-alias:" + entry.alias)
+        self.entries.push(entry)
+        Ok(true)
+
+    me edit_entry(alias: text, updated: ModelCatalogEntryV1) -> Result<bool, text>:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return Err("model-catalog-not-found:" + alias)
+        val _ok = validate_model_entry_v1(updated)?
+        if updated.alias != alias and self._find_index(updated.alias) >= 0:
+            return Err("model-catalog-duplicate-alias:" + updated.alias)
+        self.entries[idx] = updated
+        if self.selected_alias == alias and updated.alias != alias:
+            self.selected_alias = updated.alias
+        Ok(true)
+
+    me set_enabled(alias: text, enabled: bool) -> Result<bool, text>:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return Err("model-catalog-not-found:" + alias)
+        var e = self.entries[idx]
+        e.enabled = enabled
+        self.entries[idx] = e
+        Ok(true)
+
+    me select_alias(alias: text) -> Result<ModelCatalogEntryV1, text>:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return Err("model-catalog-not-found:" + alias)
+        val e = self.entries[idx]
+        if not e.enabled:
+            return Err("model-catalog-disabled:" + alias)
+        self.selected_alias = alias
+        Ok(e)
+
+    me refresh_local_slang(alias: text, now_ms: i64) -> Result<ModelCatalogEntryV1, text>:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return Err("model-catalog-not-found:" + alias)
+        var e = self.entries[idx]
+        if e.backend != ModelBackendKindV1.SlangLocal:
+            return Err("model-catalog-not-slang-local:" + alias)
+        e.last_checked_ms = now_ms
+        if file_exists(e.endpoint_or_path) or is_dir(e.endpoint_or_path):
+            e.last_status = "ready"
+            self.entries[idx] = e
+            return Ok(e)
+        e.last_status = "missing-model-file"
+        self.entries[idx] = e
+        Err("model-catalog-missing-model-file:" + e.endpoint_or_path)
+
+    me refresh_from_http_response(
+        alias: text,
+        http_status: i64,
+        body: text,
+        transport_err: text,
+        now_ms: i64
+    ) -> Result<[text], text>:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return Err("model-catalog-not-found:" + alias)
+        var e = self.entries[idx]
+        e.last_checked_ms = now_ms
+        if transport_err.trim() != "":
+            if e.backend == ModelBackendKindV1.Ollama:
+                # Keep the catalog entry intact when Ollama is sleeping.
+                e.last_status = "sleeping"
+                self.entries[idx] = e
+                return Err("ollama-sleeping:" + transport_err.trim())
+            e.last_status = "unavailable:" + transport_err.trim()
+            self.entries[idx] = e
+            return Err("model-catalog-server-unavailable:" + transport_err.trim())
+        if http_status < 200 or http_status >= 300:
+            e.last_status = "http-error:" + http_status.to_text()
+            self.entries[idx] = e
+            return Err("model-catalog-http-error:" + http_status.to_text())
+        match e.backend:
+            case ModelBackendKindV1.OpenAiCompat:
+                match parse_compat_models_response(body):
+                    case Ok(models):
+                        e.last_status = "ready"
+                        self.entries[idx] = e
+                        return Ok(models)
+                    case Err(err):
+                        e.last_status = "parse-error:" + err
+                        self.entries[idx] = e
+                        return Err("model-catalog-parse-error:" + err)
+            case ModelBackendKindV1.Ollama:
+                match parse_ollama_tags_response(body):
+                    case Ok(models):
+                        e.last_status = "ready"
+                        self.entries[idx] = e
+                        return Ok(models)
+                    case Err(err):
+                        e.last_status = "parse-error:" + err
+                        self.entries[idx] = e
+                        return Err("model-catalog-parse-error:" + err)
+            case _:
+                self.entries[idx] = e
+                return Err("model-catalog-http-refresh-unsupported:" + alias)
+
+    me test_entry_with_transport(
+        alias: text,
+        prompt: text,
+        cancelled: bool,
+        transport_fn: fn(CompatRequest) -> (i64, text, text),
+        now_ms: i64
+    ) -> ModelTestResultV1:
+        val idx = self._find_index(alias)
+        if idx < 0:
+            return ModelTestResultV1(alias: alias, ok: false, cancelled: false, content: "", error: "model-catalog-not-found:" + alias, checked_at_ms: now_ms)
+        var e = self.entries[idx]
+        if not e.enabled:
+            return ModelTestResultV1(alias: alias, ok: false, cancelled: false, content: "", error: "model-catalog-disabled:" + alias, checked_at_ms: now_ms)
+        if cancelled:
+            e.last_checked_ms = now_ms
+            e.last_status = "cancelled"
+            self.entries[idx] = e
+            return ModelTestResultV1(alias: alias, ok: false, cancelled: true, content: "", error: "cancelled", checked_at_ms: now_ms)
+        match e.backend:
+            case ModelBackendKindV1.SlangLocal:
+                e.last_checked_ms = now_ms
+                if file_exists(e.endpoint_or_path) or is_dir(e.endpoint_or_path):
+                    e.last_status = "ready"
+                    self.entries[idx] = e
+                    return ModelTestResultV1(alias: alias, ok: true, cancelled: false, content: "local-model-present:" + e.endpoint_or_path, error: "", checked_at_ms: now_ms)
+                e.last_status = "missing-model-file"
+                self.entries[idx] = e
+                return ModelTestResultV1(alias: alias, ok: false, cancelled: false, content: "", error: "model-catalog-missing-model-file:" + e.endpoint_or_path, checked_at_ms: now_ms)
+            case ModelBackendKindV1.ExternalCli:
+                e.last_checked_ms = now_ms
+                e.last_status = "cli-configured"
+                self.entries[idx] = e
+                return ModelTestResultV1(alias: alias, ok: true, cancelled: false, content: "external-cli:" + e.model_id, error: "", checked_at_ms: now_ms)
+            case _:
+                val escaped_prompt = prompt.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+                val messages_json = "[{\"role\":\"user\",\"content\":\"" + escaped_prompt + "\"}]"
+                val req = build_compat_request(e.endpoint_or_path, "", e.model_id, messages_json, 32, 0.0)
+                val res = transport_fn(req)
+                val resp = complete_compat_exchange(res.1, res.2)
+                e.last_checked_ms = now_ms
+                if resp.is_error:
+                    if e.backend == ModelBackendKindV1.Ollama:
+                        e.last_status = "sleeping"
+                    else:
+                        e.last_status = "error:" + resp.error
+                    self.entries[idx] = e
+                    return ModelTestResultV1(alias: alias, ok: false, cancelled: false, content: "", error: resp.error, checked_at_ms: now_ms)
+                e.last_status = "ready"
+                self.entries[idx] = e
+                ModelTestResultV1(alias: alias, ok: true, cancelled: false, content: resp.content, error: "", checked_at_ms: now_ms)
+
+export ModelBackendKindV1, ModelCatalogEntryV1, ModelTestResultV1, ModelCatalogStoreV1,
+    model_backend_name_v1, model_backend_from_name_v1, model_endpoint_is_loopback_v1,
+    model_endpoint_is_subnet_probe_v1, validate_model_entry_v1, validate_model_for_container_v1

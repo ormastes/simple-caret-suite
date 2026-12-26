@@ -1,0 +1,324 @@
+#![allow(primitive_api)] # Memory-only pairing & approval inbox exposes timestamps, generations, and flags
+# CS Server Memory-Only Pairing & Login Approval Inbox (CS-03, CS-04, CS-05, CS-13)
+#
+# Security guarantees:
+#   - Strictly memory-only: NEVER persisted to disk, NEVER written to logs/events.
+#   - Pairing codes are single-use and stored as SHA-256 digests only.
+#   - Shared event/list views omit `private_handoff_uri` and `private_user_code`.
+#   - Claiming a login approval is single-winner (paired non-revoked device,
+#     matching owner, unexpired, unconsumed); second device, wrong owner,
+#     replay, or expiry fails closed.
+#   - Logout/generation bump invalidates pending attempts so stale results
+#     cannot undo logout. Only host verification can mark an attempt `verified`.
+
+use std.common.crypto.sha256.{sha256_text}
+use app.llm_caret.json_helpers.{jo2, jo4, jo6, jp, js}
+
+pub struct CsPairingCodeV1:
+    code_sha256: text
+    owner_id: text
+    expires_at_ms: i64
+    used: bool = false
+
+pub struct CsPairedDeviceV1:
+    device_id: text
+    owner_id: text
+    label: text
+    paired_at_ms: i64
+    revoked: bool = false
+
+pub struct CsLoginAttemptV1:
+    attempt_id: text
+    approval_id: text
+    owner_id: text
+    sub_id: text
+    profile_label: text
+    host_id: text
+    profile_generation: i64
+    state: text
+    claimed_by_device: text = ""
+    expires_at_ms: i64
+    private_handoff_uri: text = ""
+    private_user_code: text = ""
+    handoff_consumed: bool = false
+
+pub class CsApprovalInboxV1:
+    pairing_codes: [CsPairingCodeV1]
+    devices: [CsPairedDeviceV1]
+    attempts: [CsLoginAttemptV1]
+
+    static fn new() -> CsApprovalInboxV1:
+        CsApprovalInboxV1(pairing_codes: [], devices: [], attempts: [])
+
+    me issue_pairing_code(owner_id: text, raw_code: text, expires_at_ms: i64) -> Result<bool, text>:
+        if owner_id.trim() == "" or raw_code.trim() == "":
+            return Err("pairing-invalid-owner-or-code")
+        if self.pairing_codes.len() >= 64:
+            return Err("conflict: capacity exceeded")
+        val digest = sha256_text(raw_code.trim())
+        self.pairing_codes.push(CsPairingCodeV1(
+            code_sha256: digest,
+            owner_id: owner_id.trim(),
+            expires_at_ms: expires_at_ms,
+            used: false
+        ))
+        Ok(true)
+
+    me pair_device(raw_code: text, device_id: text, label: text, now_ms: i64) -> Result<CsPairedDeviceV1, text>:
+        val code = raw_code.trim()
+        val dev = device_id.trim()
+        if code == "" or dev == "":
+            return Err("pairing-empty-code-or-device")
+        val digest = sha256_text(code)
+        var i: i64 = 0
+        while i < self.pairing_codes.len():
+            var pc = self.pairing_codes[i]
+            if pc.code_sha256 == digest:
+                if pc.used:
+                    return Err("pairing-code-already-used")
+                if now_ms > pc.expires_at_ms:
+                    return Err("pairing-code-expired")
+                pc.used = true
+                self.pairing_codes[i] = pc
+                val paired = CsPairedDeviceV1(
+                    device_id: dev,
+                    owner_id: pc.owner_id,
+                    label: if label.trim() == "": dev else: label.trim(),
+                    paired_at_ms: now_ms,
+                    revoked: false
+                )
+                var next_devs: [CsPairedDeviceV1] = []
+                var replaced = false
+                for d in self.devices:
+                    if d.device_id == dev:
+                        next_devs.push(paired)
+                        replaced = true
+                    else:
+                        next_devs.push(d)
+                if not replaced:
+                    if self.devices.len() >= 128:
+                        return Err("conflict: capacity exceeded")
+                    next_devs.push(paired)
+                self.devices = next_devs
+                return Ok(paired)
+            i = i + 1
+        Err("pairing-code-invalid")
+
+    me revoke_device(device_id: text) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.devices.len():
+            if self.devices[i].device_id == device_id:
+                var d = self.devices[i]
+                d.revoked = true
+                self.devices[i] = d
+                return Ok(true)
+            i = i + 1
+        Err("device-not-found:" + device_id)
+
+    fn find_active_device(self, device_id: text, owner_id: text) -> CsPairedDeviceV1?:
+        for d in self.devices:
+            if d.device_id == device_id and d.owner_id == owner_id and not d.revoked:
+                return Some(d)
+        None
+
+    me create_login_attempt(
+        attempt_id: text,
+        approval_id: text,
+        owner_id: text,
+        sub_id: text,
+        profile_label: text,
+        host_id: text,
+        profile_generation: i64,
+        expires_at_ms: i64,
+        private_uri: text,
+        private_user_code: text
+    ) -> Result<CsLoginAttemptV1, text>:
+        if attempt_id.trim() == "" or approval_id.trim() == "" or owner_id.trim() == "" or sub_id.trim() == "":
+            return Err("login-attempt-invalid-fields")
+        if self.attempts.len() >= 256:
+            return Err("conflict: capacity exceeded")
+        for existing in self.attempts:
+            if existing.sub_id == sub_id and existing.state == "waiting_for_user":
+                return Err("login-attempt-already-pending:" + sub_id)
+        val att = CsLoginAttemptV1(
+            attempt_id: attempt_id.trim(),
+            approval_id: approval_id.trim(),
+            owner_id: owner_id.trim(),
+            sub_id: sub_id.trim(),
+            profile_label: if profile_label.trim() == "": sub_id.trim() else: profile_label.trim(),
+            host_id: if host_id.trim() == "": "local" else: host_id.trim(),
+            profile_generation: profile_generation,
+            state: "waiting_for_user",
+            claimed_by_device: "",
+            expires_at_ms: expires_at_ms,
+            private_handoff_uri: private_uri,
+            private_user_code: private_user_code,
+            handoff_consumed: false
+        )
+        self.attempts.push(att)
+        Ok(att)
+
+    fn find_attempt_by_approval(self, approval_id: text) -> CsLoginAttemptV1?:
+        for a in self.attempts:
+            if a.approval_id == approval_id:
+                return Some(a)
+        None
+
+    # Strictly redacted public event summary: NEVER includes private_handoff_uri
+    # or private_user_code (CS-13).
+    fn public_event_json(self, approval_id: text) -> Result<text, text>:
+        val att = match self.find_attempt_by_approval(approval_id):
+            case Some(a): a
+            case None: return Err("approval-not-found:" + approval_id)
+        Ok(jo6(
+            jp("event", js("login.user_action_required")),
+            jp("operation_id", js(att.attempt_id)),
+            jp("approval_id", js(att.approval_id)),
+            jp("profile_label", js(att.profile_label)),
+            jp("host_id", js(att.host_id)),
+            jp("expires_at_ms", att.expires_at_ms.to_text())
+        ))
+
+    fn list_public_json(self, owner_id: text, is_admin: bool) -> [text]:
+        var out: [text] = []
+        for a in self.attempts:
+            if not is_admin and a.owner_id != owner_id:
+                continue
+            out.push(jo6(
+                jp("operation_id", js(a.attempt_id)),
+                jp("approval_id", js(a.approval_id)),
+                jp("profile_label", js(a.profile_label)),
+                jp("host_id", js(a.host_id)),
+                jp("state", js(a.state)),
+                jp("expires_at_ms", a.expires_at_ms.to_text())
+            ))
+        out
+
+    # Single-winner private handoff claim (CS-04).
+    me claim_approval(approval_id: text, owner_id: text, device_id: text, now_ms: i64) -> Result<text, text>:
+        if not self.find_active_device(device_id, owner_id).?:
+            return Err("forbidden:device-not-paired-or-revoked")
+        var i: i64 = 0
+        while i < self.attempts.len():
+            var a = self.attempts[i]
+            if a.approval_id == approval_id:
+                if a.owner_id != owner_id:
+                    return Err("forbidden:wrong-owner")
+                if now_ms > a.expires_at_ms:
+                    a.state = "expired"
+                    a.private_handoff_uri = ""
+                    a.private_user_code = ""
+                    self.attempts[i] = a
+                    return Err("conflict:approval-expired")
+                if a.state != "waiting_for_user":
+                    return Err("conflict:approval-not-waiting:" + a.state)
+                if a.claimed_by_device != "" or a.handoff_consumed:
+                    return Err("conflict:approval-already-claimed")
+                val uri = a.private_handoff_uri
+                val ucode = a.private_user_code
+                a.claimed_by_device = device_id
+                a.handoff_consumed = true
+                a.state = "verifying"
+                a.private_handoff_uri = ""
+                a.private_user_code = ""
+                self.attempts[i] = a
+                return Ok(jo4(
+                    jp("approval_id", js(a.approval_id)),
+                    jp("operation_id", js(a.attempt_id)),
+                    jp("verification_uri", js(uri)),
+                    jp("user_code", js(ucode))
+                ))
+            i = i + 1
+        Err("not-found:approval-not-found:" + approval_id)
+
+    me deny_approval(approval_id: text, owner_id: text) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.attempts.len():
+            var a = self.attempts[i]
+            if a.approval_id == approval_id:
+                if a.owner_id != owner_id:
+                    return Err("forbidden:wrong-owner")
+                if a.state == "verified" or a.state == "denied" or a.state == "cancelled":
+                    return Err("conflict:approval-already-terminal:" + a.state)
+                a.state = "denied"
+                a.private_handoff_uri = ""
+                a.private_user_code = ""
+                a.handoff_consumed = true
+                self.attempts[i] = a
+                return Ok(true)
+            i = i + 1
+        Err("not-found:approval-not-found:" + approval_id)
+
+    me cancel_approval(approval_id: text, owner_id: text) -> Result<bool, text>:
+        var i: i64 = 0
+        while i < self.attempts.len():
+            var a = self.attempts[i]
+            if a.approval_id == approval_id:
+                if a.owner_id != owner_id:
+                    return Err("forbidden:wrong-owner")
+                if a.state == "verified":
+                    return Err("conflict:approval-already-verified")
+                a.state = "cancelled"
+                a.private_handoff_uri = ""
+                a.private_user_code = ""
+                a.handoff_consumed = true
+                self.attempts[i] = a
+                return Ok(true)
+            i = i + 1
+        Err("not-found:approval-not-found:" + approval_id)
+
+    # Invalidate pending attempts for older generations on logout/disconnect (CS-05).
+    me invalidate_generation(sub_id: text, min_generation: i64):
+        var i: i64 = 0
+        while i < self.attempts.len():
+            var a = self.attempts[i]
+            if a.sub_id == sub_id and a.profile_generation < min_generation:
+                if a.state == "waiting_for_user" or a.state == "verifying" or a.state == "created":
+                    a.state = "cancelled"
+                    a.private_handoff_uri = ""
+                    a.private_user_code = ""
+                    a.handoff_consumed = true
+                    self.attempts[i] = a
+            i = i + 1
+
+    # Host-adapter-only completion (CS-03, CS-05).
+    me complete_host_verification(attempt_id: text, expected_generation: i64, verified_ok: bool, now_ms: i64) -> Result<CsLoginAttemptV1, text>:
+        var i: i64 = 0
+        while i < self.attempts.len():
+            var a = self.attempts[i]
+            if a.attempt_id == attempt_id:
+                if a.profile_generation != expected_generation:
+                    return Err("conflict:stale-profile-generation")
+                if now_ms > a.expires_at_ms:
+                    a.state = "expired"
+                    self.attempts[i] = a
+                    return Err("conflict:attempt-expired")
+                if a.state == "cancelled" or a.state == "denied":
+                    return Err("conflict:attempt-terminal:" + a.state)
+                a.state = if verified_ok: "verified" else: "denied"
+                a.private_handoff_uri = ""
+                a.private_user_code = ""
+                a.handoff_consumed = true
+                self.attempts[i] = a
+                return Ok(a)
+            i = i + 1
+        Err("not-found:attempt-not-found:" + attempt_id)
+
+    me complete_pending_for_sub(sub_id: text, expected_generation: i64, verified_ok: bool, now_ms: i64):
+        var i: i64 = 0
+        while i < self.attempts.len():
+            var a = self.attempts[i]
+            if (a.sub_id == sub_id and
+                    a.profile_generation == expected_generation and
+                    (a.state == "waiting_for_user" or a.state == "verifying" or a.state == "created")):
+                if now_ms > a.expires_at_ms:
+                    a.state = "expired"
+                else:
+                    a.state = if verified_ok: "verified" else: "denied"
+                a.private_handoff_uri = ""
+                a.private_user_code = ""
+                a.handoff_consumed = true
+                self.attempts[i] = a
+            i = i + 1
+
+export CsPairingCodeV1, CsPairedDeviceV1, CsLoginAttemptV1, CsApprovalInboxV1

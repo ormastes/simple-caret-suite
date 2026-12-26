@@ -6,6 +6,7 @@ package:
   repository: https://github.com/ormastes/simple-caret-suite
   members:
     - simple-caret
+    - simple-cs-server
     - simple-scv
     - simple-orchestrator
     - simple-devhub

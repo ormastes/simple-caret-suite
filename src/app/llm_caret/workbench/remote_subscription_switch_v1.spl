@@ -93,6 +93,12 @@ pub class RemoteHostSubscriptionTableV1:
     static fn new() -> RemoteHostSubscriptionTableV1:
         RemoteHostSubscriptionTableV1(bindings: [])
 
+    fn clone_snapshot(self) -> RemoteHostSubscriptionTableV1:
+        var copied: [RemoteSubscriptionBindingV1] = []
+        for b in self.bindings:
+            copied.push(b)
+        RemoteHostSubscriptionTableV1(bindings: copied)
+
     fn _find_binding_index(self, host_id: text, provider: ProviderCliProviderV1, sub_id: text) -> i64:
         var i: i64 = 0
         while i < self.bindings.len():

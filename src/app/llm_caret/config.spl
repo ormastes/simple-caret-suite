@@ -22,6 +22,10 @@ var CLAUDE_CLI_PATH = "claude"
 var CLAUDE_CLI_MODEL = "sonnet"
 var CLAUDE_CLI_EXTRA_ARGS = ""
 
+# AGY CLI config
+var AGY_CLI_PATH = "agy"
+var AGY_CLI_MODEL = ""
+
 # OpenCode CLI config
 var CODEX_CLI_PATH = "codex"
 var CODEX_CLI_MODEL = ""
@@ -152,6 +156,12 @@ fn config_claude_cli_path() -> text:
 
 fn config_claude_cli_model() -> text:
     CLAUDE_CLI_MODEL
+
+fn config_agy_cli_path() -> text:
+    AGY_CLI_PATH
+
+fn config_agy_cli_model() -> text:
+    AGY_CLI_MODEL
 
 fn config_codex_cli_path() -> text:
     CODEX_CLI_PATH
@@ -411,6 +421,11 @@ fn _apply_config(section: text, key: text, value: text):
             CLAUDE_CLI_MODEL = value
         elif key == "extra_args":
             CLAUDE_CLI_EXTRA_ARGS = value
+    elif section == "agy_cli":
+        if key == "cli_path":
+            AGY_CLI_PATH = value
+        elif key == "model":
+            AGY_CLI_MODEL = value
     elif section == "opencode_cli":
         if key == "cli_path":
             CODEX_CLI_PATH = value
@@ -553,6 +568,8 @@ fn reset_config():
     CLAUDE_CLI_PATH = "claude"
     CLAUDE_CLI_MODEL = "sonnet"
     CLAUDE_CLI_EXTRA_ARGS = ""
+    AGY_CLI_PATH = "agy"
+    AGY_CLI_MODEL = ""
     CODEX_CLI_PATH = "codex"
     CODEX_CLI_MODEL = ""
     OPENCODE_CLI_PATH = "opencode"

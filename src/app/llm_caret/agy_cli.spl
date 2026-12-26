@@ -1,0 +1,186 @@
+#![allow(primitive_api)] # CLI adapter mirrors codex_cli.spl with token counts, exit codes, and PIDs
+# LLM Caret - Local `agy` CLI Adapter (with Subscription Isolation)
+#
+# Routes non-interactive prompts through the local `agy` CLI (`-p/--print`)
+# using verified Caret subscription isolation (`HOME`, `XDG_CONFIG_HOME`,
+# optional `GOOGLE_APPLICATION_CREDENTIALS`) without copying or storing raw
+# credential secrets.
+
+use app.io.mod.{process_run, process_run_timeout, process_spawn_async, process_is_running, process_kill}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    subscription_env_plan_v1
+}
+use app.llm_caret.auth.subscription_store_v1.{
+    CaretSubscriptionStoreV1,
+    verify_effective_account_v1
+}
+
+struct AgyCliResponse:
+    content: text
+    model: text
+    session_id: text
+    stop_reason: text
+    input_tokens: i64
+    output_tokens: i64
+    error: text
+    is_error: bool
+    raw: text
+    subscription_id: text
+
+struct AgyProcessResult:
+    status: text
+    reason: text
+    pid: i64
+
+struct AgyInvocation:
+    path: text
+    args: [text]
+    env_pairs: [text]
+
+fn _agy_error_response(error: text, model: text, session_id: text, subscription_id: text, raw: text) -> AgyCliResponse:
+    AgyCliResponse(
+        content: "",
+        model: model,
+        session_id: session_id,
+        stop_reason: "error",
+        input_tokens: 0,
+        output_tokens: 0,
+        error: error,
+        is_error: true,
+        raw: raw,
+        subscription_id: subscription_id
+    )
+
+pub fn build_agy_args(prompt: text, model: text, session_id: text, extra_args: [text]) -> [text]:
+    var args: [text] = ["-p", prompt, "--output-format", "text", "--disable-slash-commands"]
+    if model != "":
+        args.push("--model")
+        args.push(model)
+    if session_id != "":
+        args.push("--conversation")
+        args.push(session_id)
+    for arg in extra_args:
+        if arg != "":
+            args.push(arg)
+    args
+
+pub fn build_agy_invocation(cli_path: text, prompt: text, model: text, session_id: text, extra_args: [text]) -> AgyInvocation:
+    val path = if cli_path == "": "agy" else: cli_path
+    AgyInvocation(path: path, args: build_agy_args(prompt, model, session_id, extra_args), env_pairs: [])
+
+pub fn build_agy_subscription_invocation(
+    cli_path: text,
+    prompt: text,
+    model: text,
+    session_id: text,
+    extra_args: [text],
+    profile: SubscriptionProfileV1,
+    store: CaretSubscriptionStoreV1,
+    expected_host: text = "local"
+) -> Result<AgyInvocation, text>:
+    if profile.provider != ProviderCliProviderV1.Agy:
+        return Err("agy-subscription-provider-mismatch:" + profile.sub_id)
+    val _verified = verify_effective_account_v1(profile.sub_id, "agy", expected_host, store)?
+    val plan = subscription_env_plan_v1(profile, false, "")?
+    var env_pairs: [text] = []
+    for ev in plan.env_vars:
+        env_pairs.push(ev.name + "=" + ev.value)
+    env_pairs.push("CARET_SUBSCRIPTION_ID=" + profile.sub_id)
+    val path = if cli_path == "": plan.program else: cli_path
+    val use_path = if path == "": "agy" else: path
+    Ok(AgyInvocation(
+        path: use_path,
+        args: build_agy_args(prompt, model, session_id, extra_args),
+        env_pairs: env_pairs
+    ))
+
+pub fn parse_agy_response(raw: text, model: text, session_id: text, subscription_id: text = "") -> AgyCliResponse:
+    val trimmed = raw.trim()
+    if trimmed == "":
+        return _agy_error_response("empty response", model, session_id, subscription_id, raw)
+    AgyCliResponse(
+        content: trimmed,
+        model: model,
+        session_id: session_id,
+        stop_reason: "stop",
+        input_tokens: 0,
+        output_tokens: 0,
+        error: "",
+        is_error: false,
+        raw: raw,
+        subscription_id: subscription_id
+    )
+
+pub fn complete_agy_process(model: text, session_id: text, subscription_id: text, stdout: text, stderr: text, exit_code: i64) -> AgyCliResponse:
+    if exit_code != 0:
+        var err = "agy CLI exited with code " + exit_code.to_text()
+        if stderr.trim() != "":
+            err = err + ": " + stderr.trim()
+        return _agy_error_response(err, model, session_id, subscription_id, stdout)
+    parse_agy_response(stdout, model, session_id, subscription_id)
+
+pub fn agy_cli_host_runner(exe: text, args: [text], env_pairs: [text]) -> (text, text, i64):
+    if env_pairs.len() == 0:
+        val res0 = process_run_timeout(exe, args, 60000)
+        return (res0.0 ?? "", res0.1 ?? "", res0.2 as i64)
+    val res1 = process_run_timeout("env", env_pairs + [exe] + args, 60000)
+    (res1.0 ?? "", res1.1 ?? "", res1.2 as i64)
+
+pub fn agy_cli_send_with_runner(
+    invocation: AgyInvocation,
+    model: text,
+    session_id: text,
+    subscription_id: text,
+    runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> AgyCliResponse:
+    val result = runner(invocation.path, invocation.args, invocation.env_pairs)
+    complete_agy_process(model, session_id, subscription_id, result.0, result.1, result.2)
+
+pub fn agy_cli_send(cli_path: text, prompt: text, model: text, session_id: text, extra_args: [text]) -> AgyCliResponse:
+    val invocation = build_agy_invocation(cli_path, prompt, model, session_id, extra_args)
+    val result = process_run(invocation.path, invocation.args)
+    complete_agy_process(model, session_id, "", result.0 ?? "", result.1 ?? "", result.2 as i64)
+
+pub fn agy_cli_send_with_subscription(
+    cli_path: text,
+    prompt: text,
+    model: text,
+    session_id: text,
+    extra_args: [text],
+    profile: SubscriptionProfileV1,
+    store: CaretSubscriptionStoreV1,
+    expected_host: text = "local"
+) -> Result<AgyCliResponse, text>:
+    val invocation = build_agy_subscription_invocation(
+        cli_path, prompt, model, session_id, extra_args, profile, store, expected_host
+    )?
+    Ok(agy_cli_send_with_runner(invocation, model, session_id, profile.sub_id, agy_cli_host_runner))
+
+pub fn agy_cli_spawn(cli_path: text, prompt: text, model: text, session_id: text, extra_args: [text]) -> AgyProcessResult:
+    val invocation = build_agy_invocation(cli_path, prompt, model, session_id, extra_args)
+    val pid = process_spawn_async(invocation.path, invocation.args)
+    if pid <= 0:
+        return AgyProcessResult(status: "error", reason: "spawn_failed", pid: pid)
+    AgyProcessResult(status: "started", reason: "process_spawned", pid: pid)
+
+pub fn agy_cli_running_status(pid: i64) -> text:
+    if pid <= 0:
+        return "not_running"
+    if process_is_running(pid):
+        return "running"
+    "not_running"
+
+pub fn agy_cli_kill(pid: i64) -> AgyProcessResult:
+    if pid <= 0:
+        return AgyProcessResult(status: "not_stopped", reason: "invalid_pid", pid: pid)
+    if process_kill(pid):
+        return AgyProcessResult(status: "stopped", reason: "process_killed", pid: pid)
+    AgyProcessResult(status: "error", reason: "process_kill_failed", pid: pid)
+
+export AgyCliResponse, AgyProcessResult, AgyInvocation
+export build_agy_args, build_agy_invocation, build_agy_subscription_invocation
+export parse_agy_response, complete_agy_process, agy_cli_host_runner
+export agy_cli_send_with_runner, agy_cli_send, agy_cli_send_with_subscription
+export agy_cli_spawn, agy_cli_running_status, agy_cli_kill

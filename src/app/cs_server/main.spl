@@ -1,0 +1,44 @@
+# Caret Suite (CS) Server CLI Entrypoint
+#
+# Usage:
+#   CS_ADMIN_TOKEN=... simple run src/app/cs_server/main.spl -- \
+#       --plaintext-development --state-dir=<dir> [--host=127.0.0.1] \
+#       [--port=8317] [--admin-token-env=CS_ADMIN_TOKEN] [--allow-fixture-auth]
+
+use std.io_runtime.{get_args, env_get}
+use app.llm_caret.loopback_http_v1.{loopback_parse_i64}
+use app.cs_server.http_server_v1.{cs_server_start_v1}
+
+fn _flag_val(args: [text], prefix: text, fallback: text) -> text:
+    for a in args:
+        if a.starts_with(prefix):
+            return a.slice(prefix.byte_len(), a.byte_len())
+    fallback
+
+fn main() -> i64:
+    val args = get_args()
+    var plaintext = false
+    var allow_fixture_auth = false
+    for a in args:
+        if a == "--plaintext-development":
+            plaintext = true
+        elif a == "--allow-fixture-auth":
+            allow_fixture_auth = true
+    if not plaintext:
+        print "Error: pass --plaintext-development explicitly for loopback HTTP serving"
+        return 2
+    val host = _flag_val(args, "--host=", "127.0.0.1")
+    val port_raw = loopback_parse_i64(_flag_val(args, "--port=", "8317"))
+    val port = if port_raw > 0: port_raw else: 8317
+    val state_dir = _flag_val(args, "--state-dir=", "")
+    if state_dir == "":
+        print "Error: pass --state-dir=<dir> for private CS server SDN stores"
+        return 2
+    val token_env = _flag_val(args, "--admin-token-env=", "CS_ADMIN_TOKEN")
+    val admin_token = if token_env != "": env_get(token_env) ?? "" else: ""
+    print "cs_server listening on http://{host}:{port} state_dir={state_dir} fixture_auth={allow_fixture_auth}"
+    match cs_server_start_v1(host, port, state_dir, admin_token, allow_fixture_auth):
+        Ok(_): 0
+        Err(e):
+            print "Error: " + e
+            1
