@@ -890,9 +890,11 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
             case Ok(reply): reply.trim()
     val action = if sub == "stop": "shutdown"
         elif sub == "hosts": "list-hosts"
+        elif sub == "auto-advance-gen": "auto-advance-generation"
         else: sub
     if not ["status", "probe-self", "list-hosts", "probe-host", "register-worker",
-            "drain-worker", "revoke-worker", "launch-plan", "inspect-uid",
+            "drain-worker", "revoke-worker", "auto-roster", "auto-drain",
+            "auto-revoke", "auto-advance-generation", "launch-plan", "inspect-uid",
             "launch", "inspect", "send", "crashed", "relaunch", "close",
             "cleanup", "cleanup-old", "shutdown"].contains(action):
         return "unknown /orchestrator subcommand '" + sub + "': try /orchestrator help"
@@ -905,7 +907,8 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     var target = ""
     var args: [text] = []
     if ["inspect", "close", "cleanup", "relaunch", "send",
-            "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action):
+            "probe-host", "drain-worker", "revoke-worker", "inspect-uid",
+            "auto-roster", "auto-drain", "auto-revoke"].contains(action):
         if tail.len() > 0:
             target = tail[0]
             var j = 1
@@ -943,12 +946,14 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         if plan_src.is_err():
             return "launch-plan file unreadable: " + args[0]
         args = [plan_src.unwrap()]
-    if ["close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) and target == "":
+    if ["close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid", "auto-drain", "auto-revoke"].contains(action) and target == "":
         return "/orchestrator " + sub + " needs an agent, host, or request id"
     if action == "launch" and args.len() == 0:
         return "/orchestrator launch needs a harness spec (e.g. agy --container macos-seatbelt --worktree)"
     match orchestrator_caret_client_call_v1(runtime_dir, config_arg, action, target, args):
         case Err(reason):
+            if action == "list-hosts" and (reason == "orchestrator-caret-server-not-running" or reason == "orchestrator-caret-connect-failed"):
+                return "Local (ready) — orchestrator not running; local sessions available"
             # A server that already died never answers: reap it if it was ours.
             if action == "shutdown":
                 _cs_orch_reap_spawned_v1(session, 200)

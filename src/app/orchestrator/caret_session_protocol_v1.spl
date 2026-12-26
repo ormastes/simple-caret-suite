@@ -226,7 +226,8 @@ pub fn orchestrator_caret_client_command_v1(args: [text]) -> OrchestratorValidat
     # register-worker takes it only in the positional form (<id> <addr> <token> ...),
     # never for the single inventory-SDN argument.
     val positional_register = action == "register-worker" and args.len() >= idx + 3 and not args[idx].contains("caret-worker-inventory-v1")
-    if ["inspect", "close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) or positional_register:
+    if ["inspect", "close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid",
+            "auto-roster", "auto-drain", "auto-revoke", "auto-link-loss"].contains(action) or positional_register:
         if idx < args.len():
             target = args[idx]
             idx = idx + 1

@@ -1,0 +1,197 @@
+# Lean standalone TCP server entrypoint for orchestrator automatic worker registration.
+#
+# Avoids importing `sosix.host` / `server_command_v1` / `host_identity_store_linux_v1`
+# so it runs cleanly under both pure-Simple runtimes and the local Rust seed interpreter.
+# Delegates all `auto-*` requests directly to `worker_auto_service_handle_v1`,
+# the exact same handler used by `caret-serve`.
+
+use std.nogc_sync_mut.sffi.cli_args.cli_get_args
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write, file_remove}
+use std.nogc_sync_mut.io.dir_ops.dir_create_all
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_unix_micros, sosix_time_now_monotonic_ms}
+use std.nogc_sync_mut.io.crypto_sffi.random_hex
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.config_core.server_policy_types_v1.{ServerMachinePolicyV1, default_server_machine_policy_v1}
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.server_policy_load_effective_v1
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.{
+    WorkerAutoRegistryV1, worker_auto_registry_new_v1,
+    worker_auto_registry_load_v1, worker_auto_registry_save_v1}
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_arr_v1}
+use app.orchestrator.worker_auto_channel_v1.{
+    worker_auto_service_handle_v1, worker_auto_read_frame_v1,
+    worker_auto_write_frame_v1}
+
+fn _was_now_unix_ms() -> i64:
+    val ms = sosix_time_now_unix_micros() / 1000
+    if ms > 0: ms else: 1
+
+fn _was_now_mono_ms() -> i64:
+    val ms = sosix_time_now_monotonic_ms()
+    if ms > 0: ms else: 1
+
+fn _was_reply_sdn(fields: Dict<text, SdnValue>) -> text:
+    var out = fields
+    out["version"] = SdnValue.Int(1)
+    out["kind"] = SdnValue.String("orchestrator-caret-reply")
+    sdn_encode_canonical(SdnValue.Dict(out)) + "\n"
+
+fn _was_error_reply(code: text) -> text:
+    _was_reply_sdn({
+        "ok": SdnValue.Bool(false),
+        "status": SdnValue.String("error"),
+        "code": SdnValue.String(code)
+    })
+
+fn main() -> i64:
+    val raw = cli_get_args()
+    var args: [text] = []
+    var index = 1
+    if raw.len() > 2 and raw[1] == "run" and raw[2].ends_with(".spl"):
+        index = 3
+    elif raw.len() > 1 and (raw[0] == "run" or raw[1].ends_with(".spl")):
+        index = 2
+    while index < raw.len():
+        args.push(raw[index])
+        index = index + 1
+
+    var runtime_dir = ""
+    var controller_id = ""
+    var policy_file = ""
+    var registry_file = ""
+    var listen_addr = "127.0.0.1:0"
+
+    var i = 0
+    while i < args.len():
+        val flag = args[i]
+        if flag == "--runtime-dir" and i + 1 < args.len():
+            runtime_dir = args[i + 1]
+            i = i + 2
+        elif flag == "--controller-id" and i + 1 < args.len():
+            controller_id = args[i + 1]
+            i = i + 2
+        elif flag == "--policy-file" and i + 1 < args.len():
+            policy_file = args[i + 1]
+            i = i + 2
+        elif flag == "--registry-file" and i + 1 < args.len():
+            registry_file = args[i + 1]
+            i = i + 2
+        elif flag == "--listen-addr" and i + 1 < args.len():
+            listen_addr = args[i + 1]
+            i = i + 2
+        else:
+            return 2
+
+    if runtime_dir == "" or controller_id == "":
+        return 2
+
+    val policy: ServerMachinePolicyV1 = if policy_file != "":
+        match server_policy_load_effective_v1(policy_file, ""):
+            case Ok(p): p
+            case Err(_): return 1
+    else:
+        default_server_machine_policy_v1()
+
+    var reg: WorkerAutoRegistryV1 = if registry_file != "":
+        if file_exists(registry_file):
+            match worker_auto_registry_load_v1(registry_file):
+                case Ok(r): r
+                case Err(_): return 1
+        else:
+            match worker_auto_registry_new_v1(controller_id, 1):
+                case Err(_): return 1
+                case Ok(new_r):
+                    match worker_auto_registry_save_v1(registry_file, new_r):
+                        case Ok(_): new_r
+                        case Err(_): return 1
+    else:
+        match worker_auto_registry_new_v1(controller_id, 1):
+            case Ok(r): r
+            case Err(_): return 1
+
+    dir_create_all(runtime_dir)
+    val listener = match TcpListener.bind(listen_addr):
+        case Ok(l): l
+        case Err(_): return 1
+
+    val bound_addr = match listener.local_addr():
+        case Ok(a): a
+        case Err(_):
+            val _cl = listener.close()
+            return 1
+
+    val token_opt = random_hex(24)
+    if not token_opt.?:
+        val _cl = listener.close()
+        return 1
+    val expected_token = token_opt ?? ""
+
+    val info_path = runtime_dir + "/server.sdn"
+    val info_sdn = sdn_encode_canonical(SdnValue.Dict({
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-server"),
+        "listenAddr": SdnValue.String(bound_addr),
+        "token": SdnValue.String(expected_token),
+        "controllerId": SdnValue.String(controller_id),
+        "registryPath": SdnValue.String(registry_file)
+    })) + "\n"
+    if not file_write(info_path, info_sdn):
+        val _cl = listener.close()
+        return 1
+
+    var stopping = false
+    while not stopping:
+        match listener.accept_timeout(500):
+            case Err(_): continue
+            case Ok(stream):
+                val _rt = stream.set_read_timeout(Some(10000))
+                val _wt = stream.set_write_timeout(Some(10000))
+                var reply_text = ""
+                match worker_auto_read_frame_v1(stream):
+                    case Err(read_err):
+                        reply_text = _was_error_reply(read_err)
+                    case Ok(req_raw):
+                        match orchestrator_caret_parse_dict_v1(req_raw):
+                            case Err(parse_err):
+                                reply_text = _was_error_reply(parse_err)
+                            case Ok(req_d):
+                                val req_tok = orchestrator_caret_str_v1(req_d, "token")
+                                val req_ctrl = orchestrator_caret_str_v1(req_d, "controllerId")
+                                if req_tok != expected_token or req_ctrl != controller_id:
+                                    reply_text = _was_error_reply("auth-failed")
+                                else:
+                                    val action = orchestrator_caret_str_v1(req_d, "action")
+                                    val target = orchestrator_caret_str_v1(req_d, "target")
+                                    val req_args = orchestrator_caret_arr_v1(req_d, "args")
+                                    if action == "status":
+                                        reply_text = _was_reply_sdn({
+                                            "ok": SdnValue.Bool(true),
+                                            "status": SdnValue.String("running"),
+                                            "controllerId": SdnValue.String(controller_id),
+                                            "controllerGeneration": SdnValue.Int(reg.controller_generation),
+                                            "listenAddr": SdnValue.String(bound_addr)
+                                        })
+                                    elif action == "shutdown":
+                                        reply_text = _was_reply_sdn({
+                                            "ok": SdnValue.Bool(true),
+                                            "status": SdnValue.String("shutdown")
+                                        })
+                                        stopping = true
+                                    elif action.starts_with("auto-"):
+                                        val (next_reg, svc_reply) = worker_auto_service_handle_v1(
+                                            policy, registry_file, reg, action, target, req_args,
+                                            "linux", "x86_64", "podman-rootless",
+                                            _was_now_unix_ms(), _was_now_mono_ms())
+                                        reg = next_reg
+                                        reply_text = svc_reply
+                                    else:
+                                        reply_text = _was_error_reply("action-unsupported:" + action)
+                val _w = worker_auto_write_frame_v1(stream, reply_text)
+                val _cs = stream.close()
+
+    val _cl = listener.close()
+    val _rm = file_remove(info_path)
+    0
