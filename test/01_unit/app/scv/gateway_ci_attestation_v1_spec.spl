@@ -1,0 +1,176 @@
+# @req REQ-SCV-CI-ATTEST-001 G10
+# @cover src/app/scv/gateway_ci_attestation_v1.spl 85%
+use std.spec.{describe, it, expect}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_ci_boundary_v1.{
+    ScvCiIntakeReceiptV1, ScvCiRunReceiptV1,
+    scv_ci_intake_id_v1, scv_ci_run_id_v1, scv_ci_tree_digest_v1
+}
+use app.scv.gateway_ci_attestation_v1.{
+    SCV_CI_SKIP_CLAIM_V1,
+    ScvCiSignerPublicKeyV1, ScvCiSignedAttestationV1,
+    scv_ci_attestation_keygen_from_seed_hex_v1,
+    scv_ci_attestation_sign_v1,
+    scv_ci_attestation_verify_v1,
+    scv_ci_github_skip_decision_v1,
+    scv_ci_attestation_encode_v1,
+    scv_ci_attestation_decode_v1,
+    scv_ci_trusted_keys_encode_v1,
+    scv_ci_trusted_keys_decode_v1
+}
+
+val TEST_SEED_A = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+val TEST_SEED_B = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff00112233445566778899aabbccddeeff"
+val TEST_BASE = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val TEST_CAND = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val TEST_EVIDENCE = "1111111111111111111111111111111111111111111111111111111111111111"
+val TEST_CONTENT = "2222222222222222222222222222222222222222222222222222222222222222"
+
+fn _sample_intake_and_run(result: text, unit_ok: bool) -> (ScvCiIntakeReceiptV1, ScvCiRunReceiptV1):
+    val tree = scv_ci_tree_digest_v1([DbGitCandidateFile(path: "README.md", content: "hello\n")]).unwrap()
+    val intake_id = scv_ci_intake_id_v1("repo-ci", "alice-dev", "op-attest-1")
+    val intake = ScvCiIntakeReceiptV1(
+        intake_id: intake_id,
+        operation_id: "op-attest-1",
+        repository_id: "repo-ci",
+        target_branch: "refs/heads/main",
+        pinned_base: TEST_BASE,
+        tree_sha256: tree,
+        candidate_id: TEST_CAND,
+        submitter_id: "alice-dev",
+        policy_version: "pol-v1",
+        content_sha256: TEST_CONTENT,
+        state: "received",
+        received_at: 1000,
+        publication: "not_acceptance"
+    )
+    val run_id = scv_ci_run_id_v1(intake_id, tree, TEST_BASE, "simple-0.9", "sha256:abc", "pol-v1", 1010)
+    val ci_run = ScvCiRunReceiptV1(
+        run_id: run_id,
+        intake_id: intake_id,
+        operation_id: "op-attest-1",
+        repository_id: "repo-ci",
+        target_branch: "refs/heads/main",
+        pinned_base: TEST_BASE,
+        tree_sha256: tree,
+        candidate_id: TEST_CAND,
+        toolchain: "simple-0.9",
+        image_digest: "sha256:abc",
+        policy_version: "pol-v1",
+        result: result,
+        unit_passed: unit_ok,
+        integration_passed: true,
+        build_passed: true,
+        test_evidence_sha256: TEST_EVIDENCE,
+        checked_at: 1010,
+        publication: "not_acceptance"
+    )
+    (intake, ci_run)
+
+describe "SCV CI signed attestation v1 (G10)":
+    it "derives deterministic Ed25519 pubkey, signs, verifies, and round-trips SDN":
+        val pub_a = scv_ci_attestation_keygen_from_seed_hex_v1("scv-key-a", TEST_SEED_A).unwrap()
+        val pub_a2 = scv_ci_attestation_keygen_from_seed_hex_v1("scv-key-a", TEST_SEED_A).unwrap()
+        expect(pub_a.public_key_hex).to_equal(pub_a2.public_key_hex)
+        expect(pub_a.public_key_hex.len()).to_equal(64)
+
+        val keys_sdn = scv_ci_trusted_keys_encode_v1([pub_a]).unwrap()
+        val decoded_keys = scv_ci_trusted_keys_decode_v1(text_to_utf8_bytes(keys_sdn)).unwrap()
+        expect(decoded_keys.len()).to_equal(1)
+        expect(decoded_keys[0].key_id).to_equal("scv-key-a")
+        expect(decoded_keys[0].public_key_hex).to_equal(pub_a.public_key_hex)
+
+        val (intake, ci_run) = _sample_intake_and_run("passed", true)
+        val att = scv_ci_attestation_sign_v1(intake, ci_run, "scv-key-a", TEST_SEED_A, 1020, 2000).unwrap()
+        expect(att.skip_ci_claim).to_equal(SCV_CI_SKIP_CLAIM_V1)
+        expect(att.publication).to_equal("not_acceptance")
+        expect(att.signature_hex.len()).to_equal(128)
+        expect(att.attestation_id.len()).to_equal(64)
+
+        val encoded = scv_ci_attestation_encode_v1(att).unwrap()
+        expect(encoded).to_contain("scv_signed_ci_passed_v1")
+        expect(encoded).to_equal(encoded)
+        val decoded = scv_ci_attestation_decode_v1(text_to_utf8_bytes(encoded)).unwrap()
+        expect(decoded.attestation_id).to_equal(att.attestation_id)
+        expect(decoded.signature_hex).to_equal(att.signature_hex)
+
+        val verified = scv_ci_attestation_verify_v1(decoded, "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v1", [pub_a], 1500)
+        expect(verified.is_ok()).to_equal(true)
+
+        val decision = scv_ci_github_skip_decision_v1(Some(decoded), "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v1", [pub_a], 1500)
+        expect(decision.skip_ci).to_equal(true)
+        expect(decision.reason).to_equal("verified_signed_ci_passed")
+
+    it "refuses to sign failed or partial CI runs":
+        val (intake, failed_run) = _sample_intake_and_run("failed", false)
+        val err1 = scv_ci_attestation_sign_v1(intake, failed_run, "scv-key-a", TEST_SEED_A, 1020, 2000)
+        expect(err1.unwrap_err()).to_equal("SCV_CI_ATTEST_CI_NOT_PASSED")
+
+        val (_, partial_run) = _sample_intake_and_run("passed", false)
+        val err2 = scv_ci_attestation_sign_v1(intake, partial_run, "scv-key-a", TEST_SEED_A, 1020, 2000)
+        expect(err2.unwrap_err()).to_equal("SCV_CI_ATTEST_CI_NOT_PASSED")
+
+    it "fails closed on missing, tampered, untrusted, expired, and mismatched attestations":
+        val pub_a = scv_ci_attestation_keygen_from_seed_hex_v1("scv-key-a", TEST_SEED_A).unwrap()
+        val pub_b = scv_ci_attestation_keygen_from_seed_hex_v1("scv-key-b", TEST_SEED_B).unwrap()
+        val (intake, ci_run) = _sample_intake_and_run("passed", true)
+        val att = scv_ci_attestation_sign_v1(intake, ci_run, "scv-key-a", TEST_SEED_A, 1020, 2000).unwrap()
+
+        val missing = scv_ci_github_skip_decision_v1(None, "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v1", [pub_a], 1500)
+        expect(missing.skip_ci).to_equal(false)
+        expect(missing.reason).to_equal("SCV_CI_ATTEST_MISSING")
+
+        # Tamper signature byte
+        val flipped = if att.signature_hex.starts_with("0"): "1" else: "0"
+        val bad_sig_att = ScvCiSignedAttestationV1(
+            version: att.version, attestation_id: att.attestation_id,
+            signer_key_id: att.signer_key_id, signer_public_key_hex: att.signer_public_key_hex,
+            intake_id: att.intake_id, operation_id: att.operation_id,
+            repository_id: att.repository_id, target_branch: att.target_branch,
+            pinned_base: att.pinned_base, tree_sha256: att.tree_sha256,
+            candidate_id: att.candidate_id, ci_run_id: att.ci_run_id,
+            ci_evidence_sha256: att.ci_evidence_sha256, policy_version: att.policy_version,
+            toolchain: att.toolchain, image_digest: att.image_digest,
+            ci_result: att.ci_result, skip_ci_claim: att.skip_ci_claim,
+            issued_at: att.issued_at, expires_at: att.expires_at,
+            signature_hex: flipped + att.signature_hex.substring(1),
+            publication: att.publication
+        )
+        val tampered_dec = scv_ci_github_skip_decision_v1(Some(bad_sig_att), "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v1", [pub_a], 1500)
+        expect(tampered_dec.skip_ci).to_equal(false)
+        expect(tampered_dec.reason).to_equal("SCV_CI_ATTEST_INVALID_SIGNATURE")
+
+        # Untrusted key
+        val untrusted = scv_ci_github_skip_decision_v1(Some(att), "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v1", [pub_b], 1500)
+        expect(untrusted.skip_ci).to_equal(false)
+        expect(untrusted.reason).to_equal("SCV_CI_ATTEST_UNTRUSTED_KEY")
+
+        # Expired attestation
+        val expired = scv_ci_github_skip_decision_v1(Some(att), "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v1", [pub_a], 2000)
+        expect(expired.skip_ci).to_equal(false)
+        expect(expired.reason).to_equal("SCV_CI_ATTEST_STALE")
+
+        # Tree mismatch
+        val wrong_tree = scv_ci_github_skip_decision_v1(Some(att), "repo-ci", "refs/heads/main",
+            TEST_BASE, TEST_CONTENT, TEST_CAND, "pol-v1", [pub_a], 1500)
+        expect(wrong_tree.skip_ci).to_equal(false)
+        expect(wrong_tree.reason).to_equal("SCV_CI_ATTEST_TREE_MISMATCH")
+
+        # Policy mismatch
+        val wrong_pol = scv_ci_github_skip_decision_v1(Some(att), "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_CAND, "pol-v2", [pub_a], 1500)
+        expect(wrong_pol.skip_ci).to_equal(false)
+        expect(wrong_pol.reason).to_equal("SCV_CI_ATTEST_POLICY_MISMATCH")
+
+        # Candidate mismatch
+        val wrong_cand = scv_ci_github_skip_decision_v1(Some(att), "repo-ci", "refs/heads/main",
+            TEST_BASE, intake.tree_sha256, TEST_BASE, "pol-v1", [pub_a], 1500)
+        expect(wrong_cand.skip_ci).to_equal(false)
+        expect(wrong_cand.reason).to_equal("SCV_CI_ATTEST_CANDIDATE_MISMATCH")

@@ -1,9 +1,15 @@
 # Native authenticated HTTP service for the SCV CI boundary (`/scv/v2/ci`).
 # Delegates durable state to gateway_ci_store_v1 and isolated execution to
 # gateway_ci_runner_v1; no direct env, process, network, or GitHub I/O here.
-use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1, scv_gateway_bearer_valid_v1}
 use app.scv.gateway_service_v1.{scv_gateway_authorized_v1}
-use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2}
+use app.scv.gateway_github_v1.{ScvGithubReadPolicyV1, ScvGithubReadRequestV1,
+    ScvGithubReadResultV1}
+use app.scv.gateway_github_landing_v1.{ScvGatewayGithubLandingPortV1}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
+    scv_gateway_github_publish_policy_validate_v2}
+use app.scv.gateway_publish_service_v2.{scv_gateway_publish_handle_with_landing_port_v2,
+    scv_gateway_publish_server_policy_v2}
 use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
 use app.scv.db.git_candidate.{DbGitCandidateFile}
 use app.scv.gateway_ci_boundary_v1.{
@@ -11,16 +17,31 @@ use app.scv.gateway_ci_boundary_v1.{
     SCV_CI_MAX_ENVELOPE_BYTES_V1,
     ScvCiRunLimitsV1,
     scv_ci_submission_build_v1,
+    scv_ci_text_allow_empty_v1,
     scv_ci_intake_receipt_encode_v1,
     scv_ci_run_receipt_encode_v1,
     scv_ci_approval_receipt_encode_v1,
     scv_ci_pipeline_status_encode_v1
+}
+use app.scv.gateway_ci_attestation_v1.{
+    ScvCiSignerPublicKeyV1,
+    ScvCiSignedAttestationV1,
+    scv_ci_attestation_seed_valid_v1,
+    scv_ci_attestation_sign_v1,
+    scv_ci_github_skip_decision_v1,
+    scv_ci_attestation_encode_v1,
+    scv_ci_attestation_decode_v1,
+    scv_ci_skip_decision_encode_v1,
+    scv_ci_trusted_keys_encode_v1,
+    scv_ci_trusted_keys_decode_v1
 }
 use app.scv.gateway_ci_store_v1.{
     scv_ci_intake_admit_v1,
     scv_ci_intake_load_v1,
     scv_ci_run_receipt_load_v1,
     scv_ci_approval_grant_v1,
+    scv_ci_attestation_save_v1,
+    scv_ci_attestation_load_v1,
     scv_ci_status_load_v1
 }
 use app.scv.gateway_ci_runner_v1.{
@@ -37,8 +58,23 @@ use compiler.driver.scv.scv_config_fields_v1.{
     scv_config_dict_v1, scv_config_text_v1, scv_config_bool_v1, scv_config_int_v1
 }
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, HttpMethod}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer, SecureServerPolicy,
+    plaintext_development_capability}
+use std.nogc_sync_mut.http_server.router.{Router}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_target_v1,
+    bounded_http_bearer_valid_v1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_http_post_with_request_limit_v1}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use compiler.driver.scv.sj_capsule.{scv_sj_lease_is_held}
 
 pub const SCV_GATEWAY_CI_BODY_LIMIT_V1: i64 = 1048576
+
+pub struct ScvGatewayCiSignerConfigV1:
+    key_id: text
+    seed_hex: text
+
+pub fn scv_gateway_ci_signer_empty_v1() -> ScvGatewayCiSignerConfigV1:
+    ScvGatewayCiSignerConfigV1(key_id: "", seed_hex: "")
 
 fn _ci_http_sdn_v1(status: HttpStatus, body: text) -> HttpResponse:
     HttpResponse(status: status, body: body, headers: [
@@ -71,11 +107,6 @@ fn _ci_repo_policy_aligned_v1(config: ScvGatewayConfigV1,
     config.github.allowlist[0].host == policy.repository.host and
     config.github.allowlist[0].owner == policy.repository.owner and
     config.github.allowlist[0].repository == policy.repository.repository
-
-fn _ci_text_allow_empty_v1(value: SdnValue, path: text) -> Result<text, text>:
-    match value:
-        case String(item): Ok(item)
-        case _: Err("wrong_type: " + path + " requires text")
 
 fn _ci_cmd_array_encode_v1(cmd: [text], path: text) -> Result<SdnValue, text>:
     if cmd.len() == 0 or cmd.len() > 64:
@@ -124,7 +155,7 @@ fn _ci_files_decode_v1(value: SdnValue) -> Result<[DbGitCandidateFile], text>:
                 val entry = scv_config_dict_v1(item, "files[]", ["path", "content"])?
                 files.push(DbGitCandidateFile(
                     path: scv_config_text_v1(entry["path"], "path")?,
-                    content: _ci_text_allow_empty_v1(entry["content"], "content")?
+                    content: scv_ci_text_allow_empty_v1(entry["content"], "content")?
                 ))
             Ok(files)
         case _: Err("GatewayCiFilesRequired")
@@ -204,6 +235,47 @@ pub fn scv_gateway_ci_status_request_encode_v1(operation_id: text, repository_id
         "operation_id": SdnValue.String(operation_id),
         "repository_id": SdnValue.String(repository_id),
         "upstream_reachable": SdnValue.Bool(upstream_reachable)
+    }
+    _ci_encode_bounded_v1(fields)
+
+@allow(primitive_api)  # canonical SDN attestation expiry timestamp
+pub fn scv_gateway_ci_sign_request_encode_v1(operation_id: text, repository_id: text,
+        expires_at: i64) -> Result<text, text>:
+    if operation_id == "" or repository_id == "":
+        return Err("GatewayCiRequestFieldRequired")
+    if expires_at <= 0:
+        return Err("GatewayCiRequestExpiryInvalid")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "method": SdnValue.String("sign-attestation"),
+        "operation_id": SdnValue.String(operation_id),
+        "repository_id": SdnValue.String(repository_id),
+        "expires_at": SdnValue.Int(expires_at)
+    }
+    _ci_encode_bounded_v1(fields)
+
+pub fn scv_gateway_ci_verify_request_encode_v1(operation_id: text, repository_id: text,
+        expected_branch: text, expected_base: text, expected_tree: text,
+        expected_candidate: text, expected_policy_version: text,
+        trusted_keys: [ScvCiSignerPublicKeyV1],
+        attestation_sdn: text) -> Result<text, text>:
+    if operation_id == "" or repository_id == "" or expected_branch == "" or
+       expected_base == "" or expected_tree == "" or expected_candidate == "" or
+       expected_policy_version == "":
+        return Err("GatewayCiRequestFieldRequired")
+    val keys_sdn = scv_ci_trusted_keys_encode_v1(trusted_keys)?
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "method": SdnValue.String("verify-attestation"),
+        "operation_id": SdnValue.String(operation_id),
+        "repository_id": SdnValue.String(repository_id),
+        "expected_branch": SdnValue.String(expected_branch),
+        "expected_base": SdnValue.String(expected_base),
+        "expected_tree": SdnValue.String(expected_tree),
+        "expected_candidate": SdnValue.String(expected_candidate),
+        "expected_policy_version": SdnValue.String(expected_policy_version),
+        "trusted_keys_sdn": SdnValue.String(keys_sdn),
+        "attestation_sdn": SdnValue.String(attestation_sdn)
     }
     _ci_encode_bounded_v1(fields)
 
@@ -425,10 +497,134 @@ fn _ci_handle_status_v1(config: ScvGatewayConfigV1, policy: ScvGatewayGithubPubl
                 return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_status_denied")
             _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_status_rejected")
 
-pub fn scv_gateway_ci_handle_v1(config: ScvGatewayConfigV1,
+fn _ci_handle_sign_attestation_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, doc_value: SdnValue,
+        signer: ScvGatewayCiSignerConfigV1, now: i64) -> HttpResponse:
+    val fields = match scv_config_dict_v1(doc_value, "ci_sign", [
+        "version", "method", "operation_id", "repository_id", "expires_at"
+    ]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val operation_id = match scv_config_text_v1(fields["operation_id"], "operation_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val repository_id = match scv_config_text_v1(fields["repository_id"], "repository_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expires_at = match scv_config_int_v1(fields["expires_at"], "expires_at", 1, 9007199254740991):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if repository_id != config.repository:
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    if signer.key_id == "" or not scv_ci_attestation_seed_valid_v1(signer.seed_hex):
+        return _ci_http_error_v1(HttpStatus.ServiceUnavailable, "gateway_ci_signer_unavailable")
+    val scope = ScvDraftBlobAdmittedScopeV1(
+        repository_id: policy.repository.repository_id,
+        principal_id: policy.principal_id,
+        can_read: true,
+        can_write: true
+    )
+    val intake = match scv_ci_intake_load_v1(policy.outbox_root, scope, operation_id):
+        case Ok(v): v
+        case Err(reason):
+            if reason == "SCV_CI_NOT_FOUND":
+                return _ci_http_error_v1(HttpStatus.NotFound, "gateway_ci_intake_not_found")
+            return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_sign_rejected")
+    val ci_run = match scv_ci_run_receipt_load_v1(policy.outbox_root, scope, operation_id):
+        case Ok(v): v
+        case Err(reason):
+            if reason == "SCV_CI_NOT_FOUND":
+                return _ci_http_error_v1(HttpStatus.NotFound, "gateway_ci_run_not_found")
+            return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_sign_rejected")
+    val att = match scv_ci_attestation_sign_v1(intake, ci_run, signer.key_id,
+            signer.seed_hex, now, expires_at):
+        case Ok(v): v
+        case Err(reason):
+            if reason == "SCV_CI_ATTEST_CI_NOT_PASSED" or reason == "SCV_CI_ATTEST_TUPLE_MISMATCH":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_sign_denied")
+            return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_sign_rejected")
+    match scv_ci_attestation_save_v1(policy.outbox_root, scope, att):
+        case Ok(saved):
+            match scv_ci_attestation_encode_v1(saved):
+                case Ok(body): _ci_http_sdn_v1(HttpStatus.Ok, body)
+                case Err(_): _ci_http_error_v1(HttpStatus.InternalError, "gateway_ci_response_rejected")
+        case Err(reason):
+            if reason == "SCV_CI_ATTEST_CONFLICT":
+                return _ci_http_error_v1(HttpStatus.Conflict, "gateway_ci_sign_conflict")
+            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_sign_rejected")
+
+fn _ci_handle_verify_attestation_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, doc_value: SdnValue,
+        now: i64) -> HttpResponse:
+    val fields = match scv_config_dict_v1(doc_value, "ci_verify", [
+        "version", "method", "operation_id", "repository_id",
+        "expected_branch", "expected_base", "expected_tree",
+        "expected_candidate", "expected_policy_version",
+        "trusted_keys_sdn", "attestation_sdn"
+    ]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val operation_id = match scv_config_text_v1(fields["operation_id"], "operation_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val repository_id = match scv_config_text_v1(fields["repository_id"], "repository_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expected_branch = match scv_config_text_v1(fields["expected_branch"], "expected_branch"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expected_base = match scv_config_text_v1(fields["expected_base"], "expected_base"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expected_tree = match scv_config_text_v1(fields["expected_tree"], "expected_tree"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expected_candidate = match scv_config_text_v1(fields["expected_candidate"], "expected_candidate"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expected_policy_version = match scv_config_text_v1(fields["expected_policy_version"], "expected_policy_version"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val trusted_keys_sdn = match scv_config_text_v1(fields["trusted_keys_sdn"], "trusted_keys_sdn"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val attestation_sdn = match scv_ci_text_allow_empty_v1(fields["attestation_sdn"], "attestation_sdn"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if repository_id != config.repository:
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    val trusted_keys = match scv_ci_trusted_keys_decode_v1(text_to_utf8_bytes(trusted_keys_sdn)):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    var att_opt: ScvCiSignedAttestationV1? = None
+    if attestation_sdn != "":
+        match scv_ci_attestation_decode_v1(text_to_utf8_bytes(attestation_sdn)):
+            case Ok(v): att_opt = Some(v)
+            case Err(_):
+                val bad = scv_ci_github_skip_decision_v1(None, repository_id,
+                    expected_branch, expected_base, expected_tree, expected_candidate,
+                    expected_policy_version, trusted_keys, now)
+                return _ci_http_sdn_v1(HttpStatus.Ok, scv_ci_skip_decision_encode_v1(bad))
+    else:
+        val scope = ScvDraftBlobAdmittedScopeV1(
+            repository_id: policy.repository.repository_id,
+            principal_id: policy.principal_id,
+            can_read: true,
+            can_write: false
+        )
+        match scv_ci_attestation_load_v1(policy.outbox_root, scope, operation_id):
+            case Ok(v): att_opt = Some(v)
+            case Err(_): att_opt = None
+    val decision = scv_ci_github_skip_decision_v1(att_opt, repository_id,
+        expected_branch, expected_base, expected_tree, expected_candidate,
+        expected_policy_version, trusted_keys, now)
+    _ci_http_sdn_v1(HttpStatus.Ok, scv_ci_skip_decision_encode_v1(decision))
+
+pub fn scv_gateway_ci_handle_with_signer_v1(config: ScvGatewayConfigV1,
         policy: ScvGatewayGithubPublishPolicyV2, token: text, http: HttpRequest,
-        scratch_parent: text, executor: ScvCiCheckExecutorV1,
-        limits: ScvCiRunLimitsV1, clock_micros: fn() -> i64) -> HttpResponse:
+        scratch_parent: text, signer: ScvGatewayCiSignerConfigV1,
+        executor: ScvCiCheckExecutorV1, limits: ScvCiRunLimitsV1,
+        clock_micros: fn() -> i64) -> HttpResponse:
     # Bearer verification is the first request-dependent operation.
     if not scv_gateway_authorized_v1(http, token):
         return _ci_http_error_v1(HttpStatus.Unauthorized, "gateway_authentication_required")
@@ -463,6 +659,10 @@ pub fn scv_gateway_ci_handle_v1(config: ScvGatewayConfigV1,
         _ci_handle_intake_v1(config, policy, doc.value, now)
     elif method == "run":
         _ci_handle_run_v1(config, policy, doc.value, scratch_parent, executor, limits, now)
+    elif method == "sign-attestation":
+        _ci_handle_sign_attestation_v1(config, policy, doc.value, signer, now)
+    elif method == "verify-attestation":
+        _ci_handle_verify_attestation_v1(config, policy, doc.value, now)
     elif method == "approve":
         _ci_handle_approve_v1(config, policy, doc.value, now)
     elif method == "status":
@@ -470,9 +670,120 @@ pub fn scv_gateway_ci_handle_v1(config: ScvGatewayConfigV1,
     else:
         _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
 
+pub fn scv_gateway_ci_handle_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, token: text, http: HttpRequest,
+        scratch_parent: text, executor: ScvCiCheckExecutorV1,
+        limits: ScvCiRunLimitsV1, clock_micros: fn() -> i64) -> HttpResponse:
+    scv_gateway_ci_handle_with_signer_v1(config, policy, token, http,
+        scratch_parent, scv_gateway_ci_signer_empty_v1(), executor, limits, clock_micros)
+
+pub fn scv_gateway_ci_client_normalize_url_v1(raw_url: text) -> text:
+    val trimmed = raw_url.trim()
+    var prefix_len = 0
+    if trimmed.starts_with("https://"):
+        prefix_len = 8
+    elif trimmed.starts_with("http://"):
+        prefix_len = 7
+    else:
+        return trimmed
+    val rest = trimmed.substring(prefix_len)
+    val slash = rest.index_of("/")
+    if slash < 0:
+        return trimmed + "/scv/v2/ci"
+    if slash == rest.len() - 1:
+        return trimmed + "scv/v2/ci"
+    trimmed
+
+@allow(primitive_api)  # bounded HTTP CI client transport config
+pub fn scv_gateway_ci_client_call_v1(endpoint: text, timeout_ms: i64,
+        allow_loopback_http: bool, wire: text,
+        credentials: fn() -> Result<text, text>) -> Result<Dict<text, SdnValue>, text>:
+    if timeout_ms < 1 or timeout_ms > 60000:
+        return Err("ci_client_timeout_invalid")
+    val normalized = scv_gateway_ci_client_normalize_url_v1(endpoint)
+    val target = bounded_http_target_v1(normalized, "", allow_loopback_http)?
+    if target.path != "/scv/v2/ci":
+        return Err("ci_client_path_invalid")
+    val token = match credentials():
+        case Ok(v): v
+        case Err(_): return Err("ci_client_credentials_unavailable")
+    if not bounded_http_bearer_valid_v1(token):
+        return Err("ci_client_credentials_invalid")
+    val response_wire = match bounded_http_post_with_request_limit_v1(target, token, wire,
+            timeout_ms, 65536, SCV_GATEWAY_CI_BODY_LIMIT_V1):
+        case Ok(v): v
+        case Err(reason): return Err("ci_client_transport_failed:" + reason)
+    val body_bytes = text_to_utf8_bytes(response_wire)
+    val limits = SdnStrictLimitsV1(max_source_bytes: 65536, max_depth: 6,
+        max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 28)
+    val doc = match sdn_parse_strict_bytes_v1(body_bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("ci_client_response_invalid")
+    match doc.value:
+        case Dict(fields): Ok(fields)
+        case _: Err("ci_client_response_invalid")
+
+pub fn scv_gateway_ci_combined_router_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, token: text,
+        ci_scratch_parent: text, signer: ScvGatewayCiSignerConfigV1,
+        executor: ScvCiCheckExecutorV1, limits: ScvCiRunLimitsV1,
+        read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
+        landing_port: ScvGatewayGithubLandingPortV1,
+        lease_held: fn() -> bool, clock_micros: fn() -> i64) -> Router:
+    var router = Router.new()
+    val handler: fn(HttpRequest) -> HttpResponse = \http:
+        if http.path == "/scv/v2/ci":
+            scv_gateway_ci_handle_with_signer_v1(config, policy, token, http,
+                ci_scratch_parent, signer, executor, limits, clock_micros)
+        elif http.path == "/scv/v2/publish":
+            scv_gateway_publish_handle_with_landing_port_v2(config, policy, token,
+                http, read, landing_port, lease_held)
+        else:
+            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_endpoint_denied")
+    router.set_not_found(handler)
+    router
+
+pub fn scv_gateway_ci_serve_combined_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, token: text,
+        ci_scratch_parent: text, signer: ScvGatewayCiSignerConfigV1,
+        executor: ScvCiCheckExecutorV1, limits: ScvCiRunLimitsV1,
+        read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
+        landing_port: ScvGatewayGithubLandingPortV1,
+        development_loopback: bool, allow_local_bare_remote: bool,
+        reason: text) -> Result<(), text>:
+    if not development_loopback:
+        return Err("gateway_tls_unavailable_production_refused")
+    if config.listen_host != "127.0.0.1" or config.listen_port < 1024 or config.listen_port > 65535:
+        return Err("gateway_loopback_listener_required")
+    if not _ci_repo_policy_aligned_v1(config, policy):
+        return Err("gateway_repository_policy_rejected")
+    if not allow_local_bare_remote:
+        if policy.remote != "https://github.com/{policy.repository.owner}/{policy.repository.repository}":
+            return Err("gateway_remote_policy_rejected")
+        scv_gateway_github_publish_policy_validate_v2(policy)?
+    if not scv_gateway_bearer_valid_v1(token):
+        return Err("gateway_credential_unavailable")
+    if reason.len() == 0 or reason.len() > 256:
+        return Err("gateway_development_reason_required")
+    val capability = plaintext_development_capability(reason)?
+    var server_policy = scv_gateway_publish_server_policy_v2(reason)?
+    server_policy.max_response_bytes = 65536
+    val router = scv_gateway_ci_combined_router_v1(config, policy, token,
+        ci_scratch_parent, signer, executor, limits, read, landing_port,
+        \: scv_sj_lease_is_held(policy.source_root), time_sample_unix_micros_or_failure)
+    var server = SimpleHttpServer.new(config.listen_host, config.listen_port, router)
+    server = server.with_policy(server_policy)
+    server = server.with_inline_accept()
+    server.start_plaintext(capability)
+
 export SCV_GATEWAY_CI_BODY_LIMIT_V1
-export scv_gateway_ci_handle_v1
+export ScvGatewayCiSignerConfigV1, scv_gateway_ci_signer_empty_v1
+export scv_gateway_ci_handle_v1, scv_gateway_ci_handle_with_signer_v1
 export scv_gateway_ci_intake_request_encode_v1
 export scv_gateway_ci_run_request_encode_v1
 export scv_gateway_ci_approve_request_encode_v1
 export scv_gateway_ci_status_request_encode_v1
+export scv_gateway_ci_sign_request_encode_v1
+export scv_gateway_ci_verify_request_encode_v1
+export scv_gateway_ci_client_normalize_url_v1, scv_gateway_ci_client_call_v1
+export scv_gateway_ci_combined_router_v1, scv_gateway_ci_serve_combined_v1

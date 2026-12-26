@@ -1,0 +1,446 @@
+# Pure cryptographic CI attestation signing and verification for SCV (G10).
+# Uses RFC 8032 pure-Simple Ed25519 with domain separation and SHA-256 IDs.
+# Private seed bytes never enter SDN, logs, errors, or persisted receipts.
+use app.scv.gateway_ci_boundary_v1.{
+    ScvCiIntakeReceiptV1, ScvCiRunReceiptV1,
+    scv_ci_id_valid_v1, scv_ci_hex_valid_v1, scv_ci_branch_valid_v1
+}
+use std.common.binary_inspect.{bytes_to_hex, hex_to_bytes}
+use std.common.crypto.constant_time.{constant_time_compare}
+use std.common.crypto.ed25519.{
+    ed25519_pubkey, pure_ed25519_sign_from_seed_v1, pure_ed25519_verify
+}
+use std.common.crypto.secure_memory.{secure_zero_u8_slots}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.driver.scv.scv_config_fields_v1.{
+    scv_config_dict_v1, scv_config_text_v1, scv_config_int_v1
+}
+
+pub const SCV_CI_ATTESTATION_DOMAIN_V1: text = "SCV_CI_ATTESTATION_SIGNATURE_V1\n"
+pub const SCV_CI_SKIP_CLAIM_V1: text = "scv_signed_ci_passed_v1"
+
+pub struct ScvCiSignerPublicKeyV1:
+    key_id: text
+    public_key_hex: text
+
+@allow(primitive_api)  # canonical SDN signed CI attestation timestamps
+pub struct ScvCiSignedAttestationV1:
+    version: i64
+    attestation_id: text
+    signer_key_id: text
+    signer_public_key_hex: text
+    intake_id: text
+    operation_id: text
+    repository_id: text
+    target_branch: text
+    pinned_base: text
+    tree_sha256: text
+    candidate_id: text
+    ci_run_id: text
+    ci_evidence_sha256: text
+    policy_version: text
+    toolchain: text
+    image_digest: text
+    ci_result: text
+    skip_ci_claim: text
+    issued_at: i64
+    expires_at: i64
+    signature_hex: text
+    publication: text
+
+pub struct ScvCiSkipDecisionV1:
+    skip_ci: bool
+    reason: text
+    attestation_id: text
+    signer_key_id: text
+
+fn _ci_attest_hex_to_u8_v1(hex_str: text, expected_bytes: i64) -> Result<[u8], text>:
+    if not scv_ci_hex_valid_v1(hex_str, expected_bytes * 2):
+        return Err("SCV_CI_ATTEST_HEX_INVALID")
+    val decoded = hex_to_bytes(hex_str)
+    if decoded.len() as i64 != expected_bytes:
+        return Err("SCV_CI_ATTEST_HEX_INVALID")
+    var out: [u8] = []
+    for b in decoded:
+        out.push(b as u8)
+    Ok(out)
+
+fn _ci_attest_safe_non_empty_v1(value: text, max_len: i64) -> bool:
+    if value == "" or value.byte_len() > max_len:
+        return false
+    for code in value.bytes():
+        if code < 32u8 or code == 127u8:
+            return false
+    true
+
+pub fn scv_ci_attestation_seed_valid_v1(seed_hex: text) -> bool:
+    scv_ci_hex_valid_v1(seed_hex, 64)
+
+pub fn scv_ci_attestation_keygen_from_seed_hex_v1(key_id: text,
+        seed_hex: text) -> Result<ScvCiSignerPublicKeyV1, text>:
+    if not scv_ci_id_valid_v1(key_id):
+        return Err("SCV_CI_ATTEST_KEY_ID_INVALID")
+    var seed_bytes = _ci_attest_hex_to_u8_v1(seed_hex, 32)?
+    val pub_bytes = ed25519_pubkey(seed_bytes)
+    val _seed_wipe = secure_zero_u8_slots(seed_bytes)
+    if pub_bytes.len() != 32:
+        return Err("SCV_CI_ATTEST_KEYGEN_FAILED")
+    Ok(ScvCiSignerPublicKeyV1(
+        key_id: key_id,
+        public_key_hex: bytes_to_hex(pub_bytes)
+    ))
+
+pub fn scv_ci_attestation_signing_bytes_v1(att: ScvCiSignedAttestationV1) -> [u8]:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(att.version),
+        "record_type": SdnValue.String("scv_ci_signed_attestation_payload"),
+        "signer_key_id": SdnValue.String(att.signer_key_id),
+        "signer_public_key_hex": SdnValue.String(att.signer_public_key_hex),
+        "intake_id": SdnValue.String(att.intake_id),
+        "operation_id": SdnValue.String(att.operation_id),
+        "repository_id": SdnValue.String(att.repository_id),
+        "target_branch": SdnValue.String(att.target_branch),
+        "pinned_base": SdnValue.String(att.pinned_base),
+        "tree_sha256": SdnValue.String(att.tree_sha256),
+        "candidate_id": SdnValue.String(att.candidate_id),
+        "ci_run_id": SdnValue.String(att.ci_run_id),
+        "ci_evidence_sha256": SdnValue.String(att.ci_evidence_sha256),
+        "policy_version": SdnValue.String(att.policy_version),
+        "toolchain": SdnValue.String(att.toolchain),
+        "image_digest": SdnValue.String(att.image_digest),
+        "ci_result": SdnValue.String(att.ci_result),
+        "skip_ci_claim": SdnValue.String(att.skip_ci_claim),
+        "issued_at": SdnValue.Int(att.issued_at),
+        "expires_at": SdnValue.Int(att.expires_at),
+        "publication": SdnValue.String(att.publication)
+    }
+    text_to_utf8_bytes(SCV_CI_ATTESTATION_DOMAIN_V1 + sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_attestation_id_v1(att: ScvCiSignedAttestationV1) -> text:
+    sha256_u8_hex(scv_ci_attestation_signing_bytes_v1(att))
+
+@allow(primitive_api)  # signing timestamps are Unix epoch seconds
+pub fn scv_ci_attestation_sign_v1(intake: ScvCiIntakeReceiptV1,
+        ci_run: ScvCiRunReceiptV1, signer_key_id: text, signer_seed_hex: text,
+        issued_at: i64, expires_at: i64) -> Result<ScvCiSignedAttestationV1, text>:
+    if not scv_ci_id_valid_v1(signer_key_id):
+        return Err("SCV_CI_ATTEST_KEY_ID_INVALID")
+    if intake.state != "received":
+        return Err("SCV_CI_ATTEST_INTAKE_INVALID")
+    if ci_run.result != "passed" or not ci_run.unit_passed or
+       not ci_run.integration_passed or not ci_run.build_passed:
+        return Err("SCV_CI_ATTEST_CI_NOT_PASSED")
+    if ci_run.intake_id != intake.intake_id or
+       ci_run.operation_id != intake.operation_id or
+       ci_run.repository_id != intake.repository_id or
+       ci_run.target_branch != intake.target_branch or
+       ci_run.pinned_base != intake.pinned_base or
+       ci_run.tree_sha256 != intake.tree_sha256 or
+       ci_run.candidate_id != intake.candidate_id or
+       ci_run.policy_version != intake.policy_version or
+       not scv_ci_hex_valid_v1(ci_run.test_evidence_sha256, 64):
+        return Err("SCV_CI_ATTEST_TUPLE_MISMATCH")
+    if not _ci_attest_safe_non_empty_v1(ci_run.toolchain, 256) or
+       not _ci_attest_safe_non_empty_v1(ci_run.image_digest, 256):
+        return Err("SCV_CI_ATTEST_CI_NOT_PASSED")
+    if issued_at < ci_run.checked_at or issued_at < intake.received_at:
+        return Err("SCV_CI_ATTEST_CLOCK")
+    if expires_at <= issued_at:
+        return Err("SCV_CI_ATTEST_CLOCK")
+    var seed_bytes = _ci_attest_hex_to_u8_v1(signer_seed_hex, 32)?
+    val pub_bytes = ed25519_pubkey(seed_bytes)
+    if pub_bytes.len() != 32:
+        val _seed_wipe = secure_zero_u8_slots(seed_bytes)
+        return Err("SCV_CI_ATTEST_KEYGEN_FAILED")
+    val pub_hex = bytes_to_hex(pub_bytes)
+    var att = ScvCiSignedAttestationV1(
+        version: 1,
+        attestation_id: "",
+        signer_key_id: signer_key_id,
+        signer_public_key_hex: pub_hex,
+        intake_id: intake.intake_id,
+        operation_id: intake.operation_id,
+        repository_id: intake.repository_id,
+        target_branch: intake.target_branch,
+        pinned_base: intake.pinned_base,
+        tree_sha256: intake.tree_sha256,
+        candidate_id: intake.candidate_id,
+        ci_run_id: ci_run.run_id,
+        ci_evidence_sha256: ci_run.test_evidence_sha256,
+        policy_version: intake.policy_version,
+        toolchain: ci_run.toolchain,
+        image_digest: ci_run.image_digest,
+        ci_result: "passed",
+        skip_ci_claim: SCV_CI_SKIP_CLAIM_V1,
+        issued_at: issued_at,
+        expires_at: expires_at,
+        signature_hex: "",
+        publication: "not_acceptance"
+    )
+    val payload = scv_ci_attestation_signing_bytes_v1(att)
+    val signed = pure_ed25519_sign_from_seed_v1(seed_bytes, payload)
+    val _seed_wipe = secure_zero_u8_slots(seed_bytes)
+    if signed.public_key.len() != 32 or signed.signature.len() != 64:
+        return Err("SCV_CI_ATTEST_SIGN_FAILED")
+    if bytes_to_hex(signed.public_key) != pub_hex:
+        return Err("SCV_CI_ATTEST_SIGN_FAILED")
+    att.attestation_id = sha256_u8_hex(payload)
+    att.signature_hex = bytes_to_hex(signed.signature)
+    Ok(att)
+
+@allow(primitive_api)  # verification clock is Unix epoch seconds
+pub fn scv_ci_attestation_verify_v1(att: ScvCiSignedAttestationV1,
+        expected_repo: text, expected_branch: text, expected_base: text,
+        expected_tree: text, expected_candidate: text,
+        expected_policy_version: text,
+        trusted_keys: [ScvCiSignerPublicKeyV1], now: i64) -> Result<bool, text>:
+    if att.version != 1 or att.publication != "not_acceptance":
+        return Err("SCV_CI_ATTEST_FORMAT_INVALID")
+    if att.ci_result != "passed" or att.skip_ci_claim != SCV_CI_SKIP_CLAIM_V1:
+        return Err("SCV_CI_ATTEST_CI_NOT_PASSED")
+    if not scv_ci_id_valid_v1(att.signer_key_id) or
+       not scv_ci_id_valid_v1(att.operation_id) or
+       not scv_ci_id_valid_v1(att.repository_id) or
+       not scv_ci_id_valid_v1(att.policy_version) or
+       not scv_ci_branch_valid_v1(att.target_branch) or
+       not scv_ci_hex_valid_v1(att.intake_id, 64) or
+       not scv_ci_hex_valid_v1(att.ci_run_id, 64) or
+       not scv_ci_hex_valid_v1(att.ci_evidence_sha256, 64) or
+       not scv_ci_hex_valid_v1(att.tree_sha256, 64) or
+       not scv_ci_hex_valid_v1(att.pinned_base, 40) or
+       not scv_ci_hex_valid_v1(att.candidate_id, 40) or
+       not _ci_attest_safe_non_empty_v1(att.toolchain, 256) or
+       not _ci_attest_safe_non_empty_v1(att.image_digest, 256):
+        return Err("SCV_CI_ATTEST_FORMAT_INVALID")
+    if att.repository_id != expected_repo:
+        return Err("SCV_CI_ATTEST_REPO_MISMATCH")
+    if att.target_branch != expected_branch:
+        return Err("SCV_CI_ATTEST_BRANCH_MISMATCH")
+    if att.pinned_base != expected_base:
+        return Err("SCV_CI_ATTEST_BASE_MISMATCH")
+    if att.tree_sha256 != expected_tree:
+        return Err("SCV_CI_ATTEST_TREE_MISMATCH")
+    if att.candidate_id != expected_candidate:
+        return Err("SCV_CI_ATTEST_CANDIDATE_MISMATCH")
+    if att.policy_version != expected_policy_version:
+        return Err("SCV_CI_ATTEST_POLICY_MISMATCH")
+    if now < 0 or att.issued_at < 0 or att.expires_at <= att.issued_at or
+       now < att.issued_at or now >= att.expires_at:
+        return Err("SCV_CI_ATTEST_STALE")
+    var matched_key_hex = ""
+    for tk in trusted_keys:
+        if tk.key_id == att.signer_key_id:
+            if not scv_ci_hex_valid_v1(tk.public_key_hex, 64):
+                return Err("SCV_CI_ATTEST_UNTRUSTED_KEY")
+            if matched_key_hex != "" and matched_key_hex != tk.public_key_hex:
+                return Err("SCV_CI_ATTEST_UNTRUSTED_KEY")
+            matched_key_hex = tk.public_key_hex
+    if matched_key_hex == "":
+        return Err("SCV_CI_ATTEST_UNTRUSTED_KEY")
+    if not constant_time_compare(matched_key_hex, att.signer_public_key_hex):
+        return Err("SCV_CI_ATTEST_UNTRUSTED_KEY")
+    val payload = scv_ci_attestation_signing_bytes_v1(att)
+    val expected_id = sha256_u8_hex(payload)
+    if not constant_time_compare(expected_id, att.attestation_id):
+        return Err("SCV_CI_ATTEST_INVALID_SIGNATURE")
+    val pub_bytes = match _ci_attest_hex_to_u8_v1(matched_key_hex, 32):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_ATTEST_INVALID_SIGNATURE")
+    val sig_bytes = match _ci_attest_hex_to_u8_v1(att.signature_hex, 64):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_ATTEST_INVALID_SIGNATURE")
+    if not pure_ed25519_verify(pub_bytes, payload, sig_bytes):
+        return Err("SCV_CI_ATTEST_INVALID_SIGNATURE")
+    Ok(true)
+
+@allow(primitive_api)  # verification clock is Unix epoch seconds
+pub fn scv_ci_github_skip_decision_v1(att_opt: ScvCiSignedAttestationV1?,
+        expected_repo: text, expected_branch: text, expected_base: text,
+        expected_tree: text, expected_candidate: text,
+        expected_policy_version: text,
+        trusted_keys: [ScvCiSignerPublicKeyV1], now: i64) -> ScvCiSkipDecisionV1:
+    match att_opt:
+        case None:
+            ScvCiSkipDecisionV1(
+                skip_ci: false,
+                reason: "SCV_CI_ATTEST_MISSING",
+                attestation_id: "",
+                signer_key_id: ""
+            )
+        case Some(att):
+            match scv_ci_attestation_verify_v1(att, expected_repo, expected_branch,
+                    expected_base, expected_tree, expected_candidate,
+                    expected_policy_version, trusted_keys, now):
+                case Ok(_):
+                    ScvCiSkipDecisionV1(
+                        skip_ci: true,
+                        reason: "verified_signed_ci_passed",
+                        attestation_id: att.attestation_id,
+                        signer_key_id: att.signer_key_id
+                    )
+                case Err(code):
+                    ScvCiSkipDecisionV1(
+                        skip_ci: false,
+                        reason: code,
+                        attestation_id: att.attestation_id,
+                        signer_key_id: att.signer_key_id
+                    )
+
+pub fn scv_ci_attestation_encode_v1(att: ScvCiSignedAttestationV1) -> Result<text, text>:
+    if att.version != 1 or att.publication != "not_acceptance" or
+       not scv_ci_hex_valid_v1(att.attestation_id, 64) or
+       not scv_ci_hex_valid_v1(att.signer_public_key_hex, 64) or
+       not scv_ci_hex_valid_v1(att.signature_hex, 128) or
+       att.issued_at < 0 or att.expires_at <= att.issued_at:
+        return Err("SCV_CI_ATTEST_FORMAT_INVALID")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(att.version),
+        "record_type": SdnValue.String("scv_ci_signed_attestation"),
+        "attestation_id": SdnValue.String(att.attestation_id),
+        "signer_key_id": SdnValue.String(att.signer_key_id),
+        "signer_public_key_hex": SdnValue.String(att.signer_public_key_hex),
+        "intake_id": SdnValue.String(att.intake_id),
+        "operation_id": SdnValue.String(att.operation_id),
+        "repository_id": SdnValue.String(att.repository_id),
+        "target_branch": SdnValue.String(att.target_branch),
+        "pinned_base": SdnValue.String(att.pinned_base),
+        "tree_sha256": SdnValue.String(att.tree_sha256),
+        "candidate_id": SdnValue.String(att.candidate_id),
+        "ci_run_id": SdnValue.String(att.ci_run_id),
+        "ci_evidence_sha256": SdnValue.String(att.ci_evidence_sha256),
+        "policy_version": SdnValue.String(att.policy_version),
+        "toolchain": SdnValue.String(att.toolchain),
+        "image_digest": SdnValue.String(att.image_digest),
+        "ci_result": SdnValue.String(att.ci_result),
+        "skip_ci_claim": SdnValue.String(att.skip_ci_claim),
+        "issued_at": SdnValue.Int(att.issued_at),
+        "expires_at": SdnValue.Int(att.expires_at),
+        "signature_hex": SdnValue.String(att.signature_hex),
+        "publication": SdnValue.String(att.publication)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_attestation_decode_v1(bytes: [u8]) -> Result<ScvCiSignedAttestationV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
+        max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 28)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "signed_attestation", [
+        "version", "record_type", "attestation_id", "signer_key_id",
+        "signer_public_key_hex", "intake_id", "operation_id", "repository_id",
+        "target_branch", "pinned_base", "tree_sha256", "candidate_id",
+        "ci_run_id", "ci_evidence_sha256", "policy_version", "toolchain",
+        "image_digest", "ci_result", "skip_ci_claim", "issued_at",
+        "expires_at", "signature_hex", "publication"
+    ])?
+    val version = scv_config_int_v1(fields["version"], "version", 1, 1)?
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_signed_attestation":
+        return Err("SCV_CI_ATTEST_ENCODING")
+    val att = ScvCiSignedAttestationV1(
+        version: version,
+        attestation_id: scv_config_text_v1(fields["attestation_id"], "attestation_id")?,
+        signer_key_id: scv_config_text_v1(fields["signer_key_id"], "signer_key_id")?,
+        signer_public_key_hex: scv_config_text_v1(fields["signer_public_key_hex"], "signer_public_key_hex")?,
+        intake_id: scv_config_text_v1(fields["intake_id"], "intake_id")?,
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        target_branch: scv_config_text_v1(fields["target_branch"], "target_branch")?,
+        pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
+        tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
+        candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
+        ci_run_id: scv_config_text_v1(fields["ci_run_id"], "ci_run_id")?,
+        ci_evidence_sha256: scv_config_text_v1(fields["ci_evidence_sha256"], "ci_evidence_sha256")?,
+        policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
+        toolchain: scv_config_text_v1(fields["toolchain"], "toolchain")?,
+        image_digest: scv_config_text_v1(fields["image_digest"], "image_digest")?,
+        ci_result: scv_config_text_v1(fields["ci_result"], "ci_result")?,
+        skip_ci_claim: scv_config_text_v1(fields["skip_ci_claim"], "skip_ci_claim")?,
+        issued_at: scv_config_int_v1(fields["issued_at"], "issued_at", 0, 9007199254740991)?,
+        expires_at: scv_config_int_v1(fields["expires_at"], "expires_at", 0, 9007199254740991)?,
+        signature_hex: scv_config_text_v1(fields["signature_hex"], "signature_hex")?,
+        publication: scv_config_text_v1(fields["publication"], "publication")?
+    )
+    if att.publication != "not_acceptance" or
+       not scv_ci_hex_valid_v1(att.attestation_id, 64) or
+       not scv_ci_hex_valid_v1(att.signer_public_key_hex, 64) or
+       not scv_ci_hex_valid_v1(att.signature_hex, 128) or
+       att.expires_at <= att.issued_at:
+        return Err("SCV_CI_ATTEST_FORMAT_INVALID")
+    Ok(att)
+
+pub fn scv_ci_skip_decision_encode_v1(dec: ScvCiSkipDecisionV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_skip_decision"),
+        "skip_ci": SdnValue.Bool(dec.skip_ci),
+        "reason": SdnValue.String(dec.reason),
+        "attestation_id": SdnValue.String(dec.attestation_id),
+        "signer_key_id": SdnValue.String(dec.signer_key_id),
+        "publication": SdnValue.String("not_acceptance")
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields))
+
+pub fn scv_ci_trusted_keys_encode_v1(keys: [ScvCiSignerPublicKeyV1]) -> Result<text, text>:
+    if keys.len() > 64:
+        return Err("SCV_CI_ATTEST_KEY_LIMIT")
+    var items: [SdnValue] = []
+    var seen: [text] = []
+    for k in keys:
+        if not scv_ci_id_valid_v1(k.key_id) or not scv_ci_hex_valid_v1(k.public_key_hex, 64):
+            return Err("SCV_CI_ATTEST_UNTRUSTED_KEY")
+        if seen.contains(k.key_id):
+            return Err("SCV_CI_ATTEST_KEY_DUPLICATE")
+        seen.push(k.key_id)
+        items.push(SdnValue.Dict({
+            "key_id": SdnValue.String(k.key_id),
+            "public_key_hex": SdnValue.String(k.public_key_hex)
+        }))
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_trusted_keys"),
+        "keys": SdnValue.Array(items)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_trusted_keys_decode_v1(bytes: [u8]) -> Result<[ScvCiSignerPublicKeyV1], text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 5,
+        max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 8)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "trusted_keys", ["version", "record_type", "keys"])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ATTEST_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_trusted_keys":
+        return Err("SCV_CI_ATTEST_ENCODING")
+    var out: [ScvCiSignerPublicKeyV1] = []
+    var seen: [text] = []
+    match fields["keys"]:
+        case Array(items):
+            if items.len() > 64:
+                return Err("SCV_CI_ATTEST_KEY_LIMIT")
+            for item in items:
+                val entry = scv_config_dict_v1(item, "keys[]", ["key_id", "public_key_hex"])?
+                val key_id = scv_config_text_v1(entry["key_id"], "key_id")?
+                val pub_hex = scv_config_text_v1(entry["public_key_hex"], "public_key_hex")?
+                if not scv_ci_id_valid_v1(key_id) or not scv_ci_hex_valid_v1(pub_hex, 64):
+                    return Err("SCV_CI_ATTEST_UNTRUSTED_KEY")
+                if seen.contains(key_id):
+                    return Err("SCV_CI_ATTEST_KEY_DUPLICATE")
+                seen.push(key_id)
+                out.push(ScvCiSignerPublicKeyV1(key_id: key_id, public_key_hex: pub_hex))
+        case _: return Err("SCV_CI_ATTEST_ENCODING")
+    Ok(out)
+
+export SCV_CI_ATTESTATION_DOMAIN_V1, SCV_CI_SKIP_CLAIM_V1
+export ScvCiSignerPublicKeyV1, ScvCiSignedAttestationV1, ScvCiSkipDecisionV1
+export scv_ci_attestation_seed_valid_v1
+export scv_ci_attestation_keygen_from_seed_hex_v1
+export scv_ci_attestation_signing_bytes_v1, scv_ci_attestation_id_v1
+export scv_ci_attestation_sign_v1, scv_ci_attestation_verify_v1
+export scv_ci_github_skip_decision_v1
+export scv_ci_attestation_encode_v1, scv_ci_attestation_decode_v1
+export scv_ci_skip_decision_encode_v1
+export scv_ci_trusted_keys_encode_v1, scv_ci_trusted_keys_decode_v1
