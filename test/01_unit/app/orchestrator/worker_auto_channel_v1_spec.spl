@@ -11,6 +11,7 @@ use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
 use std.nogc_sync_mut.io.sysinfo_ops.getpid
 use std.nogc_sync_mut.sosix.time.sosix_time_now_unix_micros
 use app.orchestrator.worker_auto_channel_v1.*
+use app.orchestrator.caret_pane_mux_v1.pane_mux_registry_new_v1
 use app.orchestrator.caret_session_codec_v1.{
     orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
     orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
@@ -165,3 +166,38 @@ describe "orchestrator worker_auto_channel_v1 and Local hosts fallback":
         expect(cs_src).to_contain("auto-drain")
         expect(cs_src).to_contain("auto-revoke")
         expect(cs_src).to_contain("auto-advance-generation")
+
+    it "renders hardened non-root systemd unit and rejects root user":
+        val ok_rep = orchestrator_worker_auto_command_v1([
+            "worker-systemd-unit", "worker-b", "xeon-ctrl", "simple-worker",
+            "/opt/simple/bin/worker_auto_agent", "/etc/simple/server-policy.sdn",
+            "/var/lib/simple/id_ed25519", "/var/lib/simple/known_hosts",
+            "/var/lib/simple/worker"])
+        expect(ok_rep.exit_code).to_equal(0)
+        expect(ok_rep.output).to_contain("User=simple-worker")
+        expect(ok_rep.output).to_contain("ProtectSystem=strict")
+        expect(ok_rep.output).to_contain("NoNewPrivileges=yes")
+        expect(ok_rep.output).to_contain("WantedBy=multi-user.target")
+
+        val bad_rep = orchestrator_worker_auto_command_v1([
+            "worker-systemd-unit", "worker-b", "xeon-ctrl", "root",
+            "/opt/simple/bin/worker_auto_agent", "/etc/simple/server-policy.sdn",
+            "/var/lib/simple/id_ed25519", "/var/lib/simple/known_hosts",
+            "/var/lib/simple/worker"])
+        expect(bad_rep.exit_code).to_equal(1)
+        expect(bad_rep.output).to_contain("worker-systemd-user-invalid")
+
+    it "enforces single-writer lease and recovery through worker_auto_pane_handle_v1":
+        val (m1, _) = worker_auto_pane_handle_v1(pane_mux_registry_new_v1(),
+            "pane-attach", "s1", ["worker-b", "p1", "1", "alice", "c1", "80", "24"], 1000)
+        val (m2, _) = worker_auto_pane_handle_v1(m1,
+            "pane-attach", "s1", ["worker-b", "p1", "1", "alice", "c2", "80", "24"], 1000)
+        val (m3, tc_out) = worker_auto_pane_handle_v1(m2,
+            "pane-take-control", "s1", ["1", "alice", "c1", "l1", "60000", "false"], 1000)
+        val tc_d = orchestrator_caret_parse_dict_v1(tc_out).unwrap()
+        val ep = orchestrator_caret_int_v1(tc_d, "epoch", 0).to_text()
+        val (_, deny_out) = worker_auto_pane_handle_v1(m3,
+            "pane-input", "s1", ["1", "c2", "l2", ep, "1", "x"], 1000)
+        expect(deny_out).to_contain("pane-input-unauthorized")
+        val (_, rec_out) = worker_auto_pane_handle_v1(m3, "pane-recover", "s1", ["2"], 2000)
+        expect(orchestrator_caret_int_v1(orchestrator_caret_parse_dict_v1(rec_out).unwrap(), "generation", 0)).to_equal(2)

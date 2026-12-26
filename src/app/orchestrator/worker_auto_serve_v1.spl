@@ -23,7 +23,9 @@ use app.orchestrator.caret_session_codec_v1.{
     orchestrator_caret_arr_v1}
 use app.orchestrator.worker_auto_channel_v1.{
     worker_auto_service_handle_v1, worker_auto_read_frame_v1,
-    worker_auto_write_frame_v1}
+    worker_auto_write_frame_v1, worker_auto_launch_store_new_v1,
+    worker_auto_launch_service_handle_v1, worker_auto_pane_handle_v1}
+use app.orchestrator.caret_pane_mux_v1.pane_mux_registry_new_v1
 
 fn _was_now_unix_ms() -> i64:
     val ms = sosix_time_now_unix_micros() / 1000
@@ -63,6 +65,7 @@ fn main() -> i64:
     var policy_file = ""
     var registry_file = ""
     var listen_addr = "127.0.0.1:0"
+    var direct_local_disabled = false
 
     var i = 0
     while i < args.len():
@@ -82,6 +85,9 @@ fn main() -> i64:
         elif flag == "--listen-addr" and i + 1 < args.len():
             listen_addr = args[i + 1]
             i = i + 2
+        elif flag == "--disable-direct-local":
+            direct_local_disabled = true
+            i = i + 1
         else:
             return 2
 
@@ -142,6 +148,8 @@ fn main() -> i64:
         val _cl = listener.close()
         return 1
 
+    var launch_store = worker_auto_launch_store_new_v1()
+    var mux = pane_mux_registry_new_v1()
     var stopping = false
     while not stopping:
         match listener.accept_timeout(500):
@@ -172,6 +180,7 @@ fn main() -> i64:
                                             "status": SdnValue.String("running"),
                                             "controllerId": SdnValue.String(controller_id),
                                             "controllerGeneration": SdnValue.Int(reg.controller_generation),
+                                            "directLocalDisabled": SdnValue.Bool(direct_local_disabled),
                                             "listenAddr": SdnValue.String(bound_addr)
                                         })
                                     elif action == "shutdown":
@@ -180,6 +189,12 @@ fn main() -> i64:
                                             "status": SdnValue.String("shutdown")
                                         })
                                         stopping = true
+                                    elif action.starts_with("auto-launch-"):
+                                        val (next_store, launch_reply) = worker_auto_launch_service_handle_v1(
+                                            reg, launch_store, direct_local_disabled,
+                                            action, target, req_args, _was_now_mono_ms())
+                                        launch_store = next_store
+                                        reply_text = launch_reply
                                     elif action.starts_with("auto-"):
                                         val (next_reg, svc_reply) = worker_auto_service_handle_v1(
                                             policy, registry_file, reg, action, target, req_args,
@@ -187,6 +202,11 @@ fn main() -> i64:
                                             _was_now_unix_ms(), _was_now_mono_ms())
                                         reg = next_reg
                                         reply_text = svc_reply
+                                    elif action.starts_with("pane-"):
+                                        val (next_mux, pane_reply) = worker_auto_pane_handle_v1(
+                                            mux, action, target, req_args, _was_now_mono_ms())
+                                        mux = next_mux
+                                        reply_text = pane_reply
                                     else:
                                         reply_text = _was_error_reply("action-unsupported:" + action)
                 val _w = worker_auto_write_frame_v1(stream, reply_text)

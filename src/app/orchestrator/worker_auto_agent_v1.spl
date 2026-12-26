@@ -1,0 +1,252 @@
+# Standalone outbound worker agent entrypoint for orchestrator auto-registration.
+#
+# Uses lean leaf imports only so it runs cleanly under both pure-Simple runtimes
+# and the local Rust seed interpreter. Reads controller address/token from
+# `--server-sdn` (never passing tokens on argv), checks `worker-auto-join`
+# machine policy BEFORE any network connect, enrolls or rejoins under the same
+# worker identity, heartbeats on a bounded interval, and sends nonce-matched
+# link-loss notification on clean `--stop-file` shutdown.
+
+use std.nogc_sync_mut.sffi.cli_args.cli_get_args
+use std.nogc_sync_mut.io.crypto_sffi.random_hex
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read, file_write}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms, sosix_sleep_ms}
+use std.common.crypto.sha256.sha256_text
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.config_core.server_policy_types_v1.{ServerMachinePolicyV1, default_server_machine_policy_v1}
+use std.common.contracts.orchestration.worker_auto_registration_v1.WorkerCapabilitiesV1
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.server_policy_load_effective_v1
+use std.nogc_sync_mut.orchestration.worker_auto_registry_v1.{
+    WorkerAutoRegistryV1, worker_agent_state_new_v1}
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
+use app.orchestrator.worker_auto_channel_v1.{
+    worker_agent_rpc_register_v1, worker_agent_rpc_heartbeat_v1,
+    worker_agent_rpc_disconnect_v1}
+
+fn _waa_now_mono_ms() -> i64:
+    val ms = sosix_time_now_monotonic_ms()
+    if ms > 0: ms else: 1
+
+fn _waa_write_state(path: text, ok: bool, phase: text, status: text, code: text,
+        worker_id: text, boot_id: text, nonce: text, gen_num: i64,
+        connected: bool, hb_seq: i64):
+    if path == "":
+        return
+    val doc: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("worker-agent-state"),
+        "ok": SdnValue.Bool(ok),
+        "phase": SdnValue.String(phase),
+        "status": SdnValue.String(status),
+        "code": SdnValue.String(code),
+        "workerId": SdnValue.String(worker_id),
+        "bootId": SdnValue.String(boot_id),
+        "sessionNonce": SdnValue.String(nonce),
+        "controllerGeneration": SdnValue.Int(gen_num),
+        "connected": SdnValue.Bool(connected),
+        "heartbeatSeq": SdnValue.Int(hb_seq)
+    }
+    val _w = file_write(path, sdn_encode_canonical(SdnValue.Dict(doc)) + "\n")
+
+fn main() -> i64:
+    val raw = cli_get_args()
+    var args: [text] = []
+    var index = 1
+    if raw.len() > 2 and raw[1] == "run" and raw[2].ends_with(".spl"):
+        index = 3
+    elif raw.len() > 1 and (raw[0] == "run" or raw[1].ends_with(".spl")):
+        index = 2
+    while index < raw.len():
+        args.push(raw[index])
+        index = index + 1
+
+    var server_sdn_path = ""
+    var controller_addr = ""
+    var token = ""
+    var controller_id = ""
+    var controller_gen: i64 = 1
+    var worker_id = ""
+    var boot_id = ""
+    var host_key_fp = ""
+    var grant_id = ""
+    var policy_file = ""
+    var state_file = ""
+    var stop_file = ""
+    var heartbeat_ms: i64 = 250
+    var max_heartbeats: i64 = 0
+    var os_name = "linux"
+    var arch = "x86_64"
+    var runtime_class = "podman-rootless"
+    var cpu_millis: i64 = 8000
+    var mem_mib: i64 = 32768
+    var max_launches: i64 = 4
+
+    var i = 0
+    while i < args.len():
+        val flag = args[i]
+        if flag == "--server-sdn" and i + 1 < args.len():
+            server_sdn_path = args[i + 1]
+            i = i + 2
+        elif flag == "--controller-addr" and i + 1 < args.len():
+            controller_addr = args[i + 1]
+            i = i + 2
+        elif flag == "--token" and i + 1 < args.len():
+            token = args[i + 1]
+            i = i + 2
+        elif flag == "--controller-id" and i + 1 < args.len():
+            controller_id = args[i + 1]
+            i = i + 2
+        elif flag == "--controller-generation" and i + 1 < args.len():
+            controller_gen = args[i + 1].to_int() ?? 1
+            i = i + 2
+        elif flag == "--worker-id" and i + 1 < args.len():
+            worker_id = args[i + 1]
+            i = i + 2
+        elif flag == "--boot-id" and i + 1 < args.len():
+            boot_id = args[i + 1]
+            i = i + 2
+        elif flag == "--host-key-fp" and i + 1 < args.len():
+            host_key_fp = args[i + 1]
+            i = i + 2
+        elif flag == "--grant-id" and i + 1 < args.len():
+            grant_id = args[i + 1]
+            i = i + 2
+        elif flag == "--policy-file" and i + 1 < args.len():
+            policy_file = args[i + 1]
+            i = i + 2
+        elif flag == "--state-file" and i + 1 < args.len():
+            state_file = args[i + 1]
+            i = i + 2
+        elif flag == "--stop-file" and i + 1 < args.len():
+            stop_file = args[i + 1]
+            i = i + 2
+        elif flag == "--heartbeat-ms" and i + 1 < args.len():
+            val parsed_hb = args[i + 1].to_int() ?? 250
+            heartbeat_ms = if parsed_hb < 50: 50 else: parsed_hb
+            i = i + 2
+        elif flag == "--max-heartbeats" and i + 1 < args.len():
+            max_heartbeats = args[i + 1].to_int() ?? 0
+            i = i + 2
+        elif flag == "--os" and i + 1 < args.len():
+            os_name = args[i + 1]
+            i = i + 2
+        elif flag == "--arch" and i + 1 < args.len():
+            arch = args[i + 1]
+            i = i + 2
+        elif flag == "--runtime-class" and i + 1 < args.len():
+            runtime_class = args[i + 1]
+            i = i + 2
+        elif flag == "--cpu-millis" and i + 1 < args.len():
+            cpu_millis = args[i + 1].to_int() ?? 8000
+            i = i + 2
+        elif flag == "--mem-mib" and i + 1 < args.len():
+            mem_mib = args[i + 1].to_int() ?? 32768
+            i = i + 2
+        elif flag == "--max-launches" and i + 1 < args.len():
+            max_launches = args[i + 1].to_int() ?? 4
+            i = i + 2
+        else:
+            return 2
+
+    if server_sdn_path != "":
+        if not file_exists(server_sdn_path):
+            _waa_write_state(state_file, false, "config-failed", "", "server-sdn-missing",
+                worker_id, boot_id, "", controller_gen, false, 0)
+            return 1
+        val raw_srv = file_read(server_sdn_path)
+        match orchestrator_caret_parse_dict_v1(raw_srv):
+            case Err(e):
+                _waa_write_state(state_file, false, "config-failed", "", e,
+                    worker_id, boot_id, "", controller_gen, false, 0)
+                return 1
+            case Ok(sd):
+                if controller_addr == "":
+                    controller_addr = orchestrator_caret_str_v1(sd, "listenAddr")
+                if token == "":
+                    token = orchestrator_caret_str_v1(sd, "token")
+                if controller_id == "":
+                    controller_id = orchestrator_caret_str_v1(sd, "controllerId")
+
+    if worker_id == "" or boot_id == "" or controller_id == "" or host_key_fp == "":
+        _waa_write_state(state_file, false, "config-failed", "", "worker-agent-args-invalid",
+            worker_id, boot_id, "", controller_gen, false, 0)
+        return 2
+
+    val policy: ServerMachinePolicyV1 = if policy_file != "":
+        match server_policy_load_effective_v1(policy_file, ""):
+            case Ok(p): p
+            case Err(e):
+                _waa_write_state(state_file, false, "policy-failed", "", e,
+                    worker_id, boot_id, "", controller_gen, false, 0)
+                return 1
+    else:
+        default_server_machine_policy_v1()
+
+    var agent = match worker_agent_state_new_v1(worker_id, boot_id, controller_id, controller_gen):
+        case Ok(a): a
+        case Err(e):
+            _waa_write_state(state_file, false, "register-failed", "", e,
+                worker_id, boot_id, "", controller_gen, false, 0)
+            return 1
+
+    val nonce_opt = random_hex(16)
+    val session_nonce = nonce_opt ?? ("nonce-" + boot_id)
+
+    val caps = WorkerCapabilitiesV1(
+        os_name: os_name,
+        arch: arch,
+        runtime_class: runtime_class,
+        cpu_capacity_millis: cpu_millis,
+        mem_capacity_mib: mem_mib,
+        gpu_summary: "none",
+        max_concurrent_launches: max_launches,
+        package_version: "1.0.0-rc.1",
+        package_digest: sha256_text("worker-agent-" + worker_id)
+    )
+
+    val start_mono = _waa_now_mono_ms()
+    match worker_agent_rpc_register_v1(agent, policy, controller_addr, token,
+            session_nonce, host_key_fp, grant_id, caps, start_mono):
+        case Err(e):
+            _waa_write_state(state_file, false, "register-failed", "", e,
+                worker_id, boot_id, "", controller_gen, false, 0)
+            return 1
+        case Ok((connected, ack)):
+            agent = connected
+            _waa_write_state(state_file, true, "connected", ack.status, "",
+                worker_id, boot_id, agent.active_session_nonce,
+                ack.controller_generation, true, 0)
+
+    var hb_count: i64 = 0
+    while true:
+        if stop_file != "" and file_exists(stop_file):
+            val _disc = worker_agent_rpc_disconnect_v1(agent, controller_addr, token,
+                _waa_now_mono_ms(), hb_count)
+            _waa_write_state(state_file, true, "disconnected", "disconnected", "",
+                worker_id, boot_id, "", controller_gen, false, hb_count)
+            return 0
+        sosix_sleep_ms(heartbeat_ms)
+        if stop_file != "" and file_exists(stop_file):
+            val _disc = worker_agent_rpc_disconnect_v1(agent, controller_addr, token,
+                _waa_now_mono_ms(), hb_count)
+            _waa_write_state(state_file, true, "disconnected", "disconnected", "",
+                worker_id, boot_id, "", controller_gen, false, hb_count)
+            return 0
+        match worker_agent_rpc_heartbeat_v1(agent, controller_addr, token,
+                0, 0, 0, max_launches, _waa_now_mono_ms()):
+            case Err(e):
+                _waa_write_state(state_file, false, "heartbeat-failed", "", e,
+                    worker_id, boot_id, agent.active_session_nonce,
+                    controller_gen, false, hb_count)
+                return 1
+            case Ok((next_agent, hb)):
+                agent = next_agent
+                hb_count = hb.seq
+                _waa_write_state(state_file, true, "connected", "heartbeat-ok", "",
+                    worker_id, boot_id, agent.active_session_nonce,
+                    controller_gen, true, hb_count)
+        if max_heartbeats > 0 and stop_file == "" and hb_count >= max_heartbeats:
+            return 0
+    0

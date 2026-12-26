@@ -27,6 +27,7 @@ use std.nogc_sync_mut.io.tcp.TcpStream
 use app.orchestrator.caret_session_codec_v1.{
     orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
     orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use app.orchestrator.caret_pane_mux_v1.*
 
 pub struct WorkerChannelGatewayConfigV1:
     controller_id: text
@@ -270,6 +271,21 @@ pub fn orchestrator_worker_auto_command_v1(args: [text]) -> OrchestratorValidati
             "kind": SdnValue.String("worker-ssh-argv"),
             "ok": SdnValue.Bool(true),
             "argv": SdnValue.Array(argv_sdn)
+        })) + "\n")
+
+    if cmd == "worker-systemd-unit":
+        if args.len() != 9:
+            return _wac_error_v1("worker-systemd-unit", "usage: worker-systemd-unit <worker-id> <controller-id> <service-user> <executable-path> <policy-path> <identity-path> <known-hosts-path> <runtime-dir>", 2)
+        val unit_text = match worker_systemd_unit_render_v1(args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8]):
+            case Ok(u): u
+            case Err(e): return _wac_error_v1("worker-systemd-unit", e, 1)
+        return OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict({
+            "version": SdnValue.Int(1),
+            "kind": SdnValue.String("worker-systemd-unit"),
+            "ok": SdnValue.Bool(true),
+            "workerId": SdnValue.String(args[1]),
+            "serviceUser": SdnValue.String(args[3]),
+            "unitText": SdnValue.String(unit_text)
         })) + "\n")
 
     _wac_error_v1("worker-auto-error", "worker-auto-command-unsupported:" + cmd, 2)
@@ -783,9 +799,418 @@ pub fn worker_agent_rpc_disconnect_v1(agent_in: WorkerOutboundAgentStateV1,
             agent_in.worker_id, [agent_in.active_session_nonce])
     worker_agent_on_disconnect_v1(agent_in, now_mono_ms, jitter_seed)
 
-export WorkerChannelGatewayConfigV1
+# --- 5. Hardened Linux systemd unit generator (§6) ---
+
+fn _wac_safe_unit_field_v1(s: text) -> bool:
+    if s == "" or s.contains("\n") or s.contains("\r") or s.contains(" ") or s.contains("\t"):
+        return false
+    true
+
+pub fn worker_systemd_unit_render_v1(worker_id: text, controller_id: text,
+        service_user: text, executable_path: text, policy_path: text,
+        identity_path: text, known_hosts_path: text,
+        runtime_dir: text) -> Result<text, text>:
+    if not builder_identifier_valid_v1(worker_id):
+        return Err("worker-systemd-worker-id-invalid")
+    if not builder_identifier_valid_v1(controller_id):
+        return Err("worker-systemd-controller-id-invalid")
+    if service_user == "" or service_user == "root" or not _wac_safe_unit_field_v1(service_user):
+        return Err("worker-systemd-user-invalid")
+    val paths = [executable_path, policy_path, identity_path, known_hosts_path, runtime_dir]
+    for p in paths:
+        if not host_path_is_absolute(p) or not _wac_safe_unit_field_v1(p):
+            return Err("worker-systemd-path-invalid")
+    val unit = "[Unit]\n" +
+        "Description=Simple Orchestrator Worker Agent (" + worker_id + ")\n" +
+        "After=network-online.target\n" +
+        "Wants=network-online.target\n\n" +
+        "[Service]\n" +
+        "Type=simple\n" +
+        "User=" + service_user + "\n" +
+        "Group=" + service_user + "\n" +
+        "NoNewPrivileges=yes\n" +
+        "PrivateTmp=yes\n" +
+        "ProtectSystem=strict\n" +
+        "ProtectHome=read-only\n" +
+        "ReadWritePaths=" + runtime_dir + "\n" +
+        "Restart=always\n" +
+        "RestartSec=5\n" +
+        "ExecStart=" + executable_path + " --worker-id " + worker_id +
+        " --controller-id " + controller_id +
+        " --policy-file " + policy_path +
+        " --identity " + identity_path +
+        " --known-hosts " + known_hosts_path +
+        " --runtime-dir " + runtime_dir + "\n\n" +
+        "[Install]\n" +
+        "WantedBy=multi-user.target\n"
+    Ok(unit)
+
+# --- 6. Pinned remote launch & execution receipt store (O03-O06) ---
+
+# reason: controller_generation and exit_code are protocol integer fields matching SDN launch receipts.
+@allow(primitive_api)
+pub struct WorkerAutoLaunchRecordV1:
+    operation_uid: text
+    user_id: text
+    subscription_ref: text
+    worker_id: text
+    controller_id: text
+    controller_generation: i64
+    image_digest: text
+    workspace: text
+    status: text
+    host_id: text
+    output: text
+    exit_code: i64
+
+pub struct WorkerAutoLaunchStoreV1:
+    records: Dict<text, WorkerAutoLaunchRecordV1>
+
+pub fn worker_auto_launch_store_new_v1() -> WorkerAutoLaunchStoreV1:
+    WorkerAutoLaunchStoreV1(records: {})
+
+fn _wac_launch_record_reply_v1(rec: WorkerAutoLaunchRecordV1) -> text:
+    _wac_reply_sdn_v1({
+        "ok": SdnValue.Bool(true),
+        "status": SdnValue.String(rec.status),
+        "operationUid": SdnValue.String(rec.operation_uid),
+        "userId": SdnValue.String(rec.user_id),
+        "subscriptionRef": SdnValue.String(rec.subscription_ref),
+        "workerId": SdnValue.String(rec.worker_id),
+        "controllerId": SdnValue.String(rec.controller_id),
+        "controllerGeneration": SdnValue.Int(rec.controller_generation),
+        "imageDigest": SdnValue.String(rec.image_digest),
+        "workspace": SdnValue.String(rec.workspace),
+        "hostId": SdnValue.String(rec.host_id),
+        "output": SdnValue.String(rec.output),
+        "exitCode": SdnValue.Int(rec.exit_code)
+    })
+
+# reason: Takes monotonic millisecond clock to verify worker lease/liveness at dispatch time.
+@allow(primitive_api)
+pub fn worker_auto_launch_service_handle_v1(reg: WorkerAutoRegistryV1,
+        store_in: WorkerAutoLaunchStoreV1, direct_local_disabled: bool,
+        action: text, target: text, args: [text],
+        now_mono_ms: i64) -> (WorkerAutoLaunchStoreV1, text):
+    if action == "auto-launch-prepare":
+        if target == "" or args.len() != 5:
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-invalid-args")}))
+        val user_id = args[0]
+        val sub_ref = args[1]
+        val worker_id = args[2]
+        val image_digest = args[3]
+        val workspace = args[4]
+        if user_id == "" or sub_ref == "" or worker_id == "" or image_digest == "" or workspace == "":
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-invalid-args")}))
+        if store_in.records.contains_key(target):
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-duplicate-uid")}))
+        if worker_id == "local" and direct_local_disabled:
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("direct-local-disabled")}))
+        if not reg.workers.contains_key(worker_id):
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("worker-unknown")}))
+        if not reg.workers[worker_id].authorized_principals.contains(user_id):
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("worker-principal-denied")}))
+        val roster = worker_auto_registry_list_roster_v1(reg, user_id, false,
+            "", "", 0, 0, "", now_mono_ms)
+        var wstate = "Unreachable"
+        for entry in roster.entries:
+            if entry.worker_id == worker_id:
+                wstate = entry.state
+        if wstate != "Ready":
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("worker-not-schedulable:" + wstate)}))
+        val rec = WorkerAutoLaunchRecordV1(
+            operation_uid: target,
+            user_id: user_id,
+            subscription_ref: sub_ref,
+            worker_id: worker_id,
+            controller_id: reg.controller_id,
+            controller_generation: reg.controller_generation,
+            image_digest: image_digest,
+            workspace: workspace,
+            status: "prepared",
+            host_id: "",
+            output: "",
+            exit_code: -1
+        )
+        var next_records = store_in.records
+        next_records[target] = rec
+        val next_store = WorkerAutoLaunchStoreV1(records: next_records)
+        return (next_store, _wac_launch_record_reply_v1(rec))
+
+    if action == "auto-launch-receipt":
+        if target == "" or args.len() != 7:
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-invalid-args")}))
+        if not store_in.records.contains_key(target):
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-unknown")}))
+        val cur = store_in.records[target]
+        val worker_id = args[0]
+        val gen_num = args[1].to_int() ?? 0
+        val host_id = args[2]
+        val image_digest = args[3]
+        val status = args[4]
+        val output = args[5]
+        val exit_code = args[6].to_int() ?? -1
+        if worker_id != cur.worker_id or gen_num != cur.controller_generation or image_digest != cur.image_digest:
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-receipt-mismatch")}))
+        val updated = WorkerAutoLaunchRecordV1(
+            operation_uid: cur.operation_uid,
+            user_id: cur.user_id,
+            subscription_ref: cur.subscription_ref,
+            worker_id: cur.worker_id,
+            controller_id: cur.controller_id,
+            controller_generation: cur.controller_generation,
+            image_digest: cur.image_digest,
+            workspace: cur.workspace,
+            status: status,
+            host_id: host_id,
+            output: output,
+            exit_code: exit_code
+        )
+        var next_records = store_in.records
+        next_records[target] = updated
+        val next_store = WorkerAutoLaunchStoreV1(records: next_records)
+        return (next_store, _wac_launch_record_reply_v1(updated))
+
+    if action == "auto-launch-inspect":
+        if target == "" or not store_in.records.contains_key(target):
+            return (store_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("auto-launch-unknown")}))
+        return (store_in, _wac_launch_record_reply_v1(store_in.records[target]))
+
+    (store_in, _wac_reply_sdn_v1({
+        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+        "code": SdnValue.String("action-unsupported:" + action)}))
+
+# --- 7. Live interactive remote pane mux handler (O07) ---
+
+# reason: Takes monotonic millisecond clock for single-writer lease expiry validation.
+@allow(primitive_api)
+pub fn worker_auto_pane_handle_v1(mux_in: CaretPaneMuxRegistryV1,
+        action: text, target: text, args: [text],
+        now_mono_ms: i64) -> (CaretPaneMuxRegistryV1, text):
+    if action == "pane-attach":
+        if target == "" or args.len() != 7:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-attach-invalid-args")}))
+        val worker_id = args[0]
+        val pane_id = args[1]
+        val generation = args[2].to_int() ?? -1
+        val user_id = args[3]
+        val client_id = args[4]
+        val cols = args[5].to_int() ?? 0
+        val rows = args[6].to_int() ?? 0
+        match pane_mux_attach_v1(mux_in, worker_id, target, pane_id, generation, user_id, client_id, cols, rows):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-attached"),
+                    "sessionId": SdnValue.String(target),
+                    "clientId": SdnValue.String(client_id),
+                    "generation": SdnValue.Int(generation)}))
+
+    if action == "pane-take-control":
+        if target == "" or args.len() != 6:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-take-control-invalid-args")}))
+        val generation = args[0].to_int() ?? -1
+        val user_id = args[1]
+        val client_id = args[2]
+        val lease_id = args[3]
+        val ttl_ms = args[4].to_int() ?? 0
+        val force = args[5] == "true" or args[5] == "1"
+        match pane_mux_take_control_v1(mux_in, target, generation, user_id, client_id, lease_id, now_mono_ms, ttl_ms, force):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok((next_mux, lease)):
+                val writers = pane_mux_active_writer_count_v1(next_mux.sessions[target])
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("writer-granted"),
+                    "leaseId": SdnValue.String(lease.lease_id),
+                    "epoch": SdnValue.Int(lease.epoch),
+                    "generation": SdnValue.Int(lease.generation),
+                    "clientId": SdnValue.String(lease.client_id),
+                    "activeWriters": SdnValue.Int(writers)}))
+
+    if action == "pane-release":
+        if target == "" or args.len() != 2:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-release-invalid-args")}))
+        val client_id = args[0]
+        val epoch = args[1].to_int() ?? -1
+        match pane_mux_release_control_v1(mux_in, target, client_id, epoch):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("writer-released"),
+                    "sessionId": SdnValue.String(target),
+                    "clientId": SdnValue.String(client_id),
+                    "activeWriters": SdnValue.Int(0)}))
+
+    if action == "pane-push":
+        if target == "" or args.len() != 2:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-push-invalid-args")}))
+        match pane_mux_push_output_v1(mux_in, target, args[0], args[1]):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                val seq = next_mux.sessions[target].latest_seq
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-pushed"),
+                    "sessionId": SdnValue.String(target),
+                    "seq": SdnValue.Int(seq)}))
+
+    if action == "pane-output":
+        if target == "" or args.len() != 1:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-output-invalid-args")}))
+        val (next_mux, frames, snap_opt) = pane_mux_read_output_v1(mux_in, target, args[0])
+        var frame_vals: [SdnValue] = []
+        for f in frames:
+            frame_vals.push(SdnValue.String(f.data))
+        var has_snap = false
+        var snap_text = ""
+        match snap_opt:
+            case Some(s):
+                has_snap = true
+                snap_text = s.data
+            case None: pass
+        val cols = if next_mux.sessions.contains_key(target): next_mux.sessions[target].pty_cols else: 0
+        val rows = if next_mux.sessions.contains_key(target): next_mux.sessions[target].pty_rows else: 0
+        return (next_mux, _wac_reply_sdn_v1({
+            "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-output"),
+            "sessionId": SdnValue.String(target),
+            "frames": SdnValue.Array(frame_vals),
+            "hasSnapshot": SdnValue.Bool(has_snap),
+            "snapshot": SdnValue.String(snap_text),
+            "cols": SdnValue.Int(cols),
+            "rows": SdnValue.Int(rows)}))
+
+    if action == "pane-input":
+        if target == "" or args.len() != 6:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-input-invalid-args")}))
+        val generation = args[0].to_int() ?? -1
+        val client_id = args[1]
+        val lease_id = args[2]
+        val epoch = args[3].to_int() ?? -1
+        val input_seq = args[4].to_int() ?? 0
+        val payload = args[5]
+        match pane_mux_apply_input_v1(mux_in, target, generation, client_id, lease_id, epoch, input_seq, payload, now_mono_ms):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok((next_mux, input_status)):
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-input"),
+                    "inputStatus": SdnValue.String(input_status),
+                    "sessionId": SdnValue.String(target)}))
+
+    if action == "pane-resize":
+        if target == "" or args.len() != 6:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-resize-invalid-args")}))
+        val generation = args[0].to_int() ?? -1
+        val client_id = args[1]
+        val lease_id = args[2]
+        val epoch = args[3].to_int() ?? -1
+        val cols = args[4].to_int() ?? 0
+        val rows = args[5].to_int() ?? 0
+        match pane_mux_apply_resize_v1(mux_in, target, generation, client_id, lease_id, epoch, cols, rows, now_mono_ms):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-resized"),
+                    "sessionId": SdnValue.String(target),
+                    "cols": SdnValue.Int(cols),
+                    "rows": SdnValue.Int(rows)}))
+
+    if action == "pane-detach":
+        if target == "" or args.len() != 1:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-detach-invalid-args")}))
+        match pane_mux_detach_v1(mux_in, target, args[0]):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-detached"),
+                    "sessionId": SdnValue.String(target),
+                    "clientId": SdnValue.String(args[0])}))
+
+    if action == "pane-recover":
+        if target == "" or args.len() != 1:
+            return (mux_in, _wac_reply_sdn_v1({
+                "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String("pane-recover-invalid-args")}))
+        val new_gen = args[0].to_int() ?? -1
+        match pane_mux_restart_recover_v1(mux_in, target, new_gen):
+            case Err(e):
+                return (mux_in, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String(e)}))
+            case Ok(next_mux):
+                return (next_mux, _wac_reply_sdn_v1({
+                    "ok": SdnValue.Bool(true), "status": SdnValue.String("pane-recovered"),
+                    "sessionId": SdnValue.String(target),
+                    "generation": SdnValue.Int(new_gen),
+                    "activeWriters": SdnValue.Int(0)}))
+
+    (mux_in, _wac_reply_sdn_v1({
+        "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+        "code": SdnValue.String("action-unsupported:" + action)}))
+
+export WorkerChannelGatewayConfigV1, WorkerAutoLaunchRecordV1, WorkerAutoLaunchStoreV1
 export orchestrator_worker_auto_command_v1
 export worker_channel_gateway_config_decode_v1, worker_channel_gateway_dispatch_v1
 export worker_auto_service_handle_v1
 export worker_auto_rpc_call_v1, worker_auto_write_frame_v1, worker_auto_read_frame_v1
 export worker_agent_rpc_register_v1, worker_agent_rpc_heartbeat_v1, worker_agent_rpc_disconnect_v1
+export worker_systemd_unit_render_v1
+export worker_auto_launch_store_new_v1, worker_auto_launch_service_handle_v1
+export worker_auto_pane_handle_v1
