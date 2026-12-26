@@ -1,0 +1,541 @@
+# @req REQ-SCV-CI-BOUNDARY-001 REQ-SCV-CI-BOUNDARY-002 REQ-SCV-CI-BOUNDARY-003
+# @req G03 G04 G05 G06
+# @cover src/app/scv/gateway_ci_service_v1.spl 80%
+# @cover src/app/scv/gateway_client_v1.spl 80%
+# @cover src/app/scv/gateway_publish_client_v2.spl 80%
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{dir_create, dir_remove_all, directory_fsync}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, HttpMethod}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
+use app.scv.gateway_github_v1.{
+    ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
+    ScvGithubReadRequestV1, ScvGithubReadResultV1
+}
+use app.scv.gateway_github_publish_v2.{
+    ScvGatewayGithubPublishPolicyV2, ScvGatewayGithubPublishRequestV2
+}
+use app.scv.gateway_github_landing_v1.{scv_gateway_github_landing_live_port_v1}
+use app.scv.gateway_publish_service_v2.{
+    scv_gateway_publish_request_encode_v2,
+    scv_gateway_publish_handle_with_queue_clock_v2
+}
+use app.scv.gateway_client_v1.{
+    ScvGatewayClientConfigV1, scv_gateway_client_call_v1
+}
+use app.scv.gateway_publish_client_v2.{
+    ScvGatewayPublishClientConfigV2, scv_gateway_publish_client_call_v2
+}
+use compiler.driver.scv.gateway_protocol_v1.{ScvGatewayRequestV1}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_ci_boundary_v1.{
+    ScvCiRunLimitsV1,
+    scv_ci_submission_build_v1,
+    scv_ci_intake_receipt_decode_v1,
+    scv_ci_run_receipt_decode_v1,
+    scv_ci_approval_receipt_decode_v1,
+    scv_ci_pipeline_status_decode_v1
+}
+use app.scv.gateway_ci_store_v1.{scv_ci_intake_admit_v1}
+use app.scv.gateway_ci_runner_v1.{ScvCiCheckExecutorV1, ScvCiStageOutcomeV1}
+use app.scv.gateway_ci_service_v1.{
+    scv_gateway_ci_handle_v1,
+    scv_gateway_ci_intake_request_encode_v1,
+    scv_gateway_ci_run_request_encode_v1,
+    scv_gateway_ci_approve_request_encode_v1,
+    scv_gateway_ci_status_request_encode_v1
+}
+
+var _ci_http_exec_calls: i64 = 0
+var _g06_cred_calls: i64 = 0
+var _g06_provider_calls: i64 = 0
+
+fn _g06_bad_cred() -> Result<text, text>:
+    _g06_cred_calls = _g06_cred_calls + 1
+    Ok("bad-token\r\nX-Injected: yes")
+
+fn _g06_space_cred() -> Result<text, text>:
+    _g06_cred_calls = _g06_cred_calls + 1
+    Ok("bad token with space")
+
+fn _g06_unavail_cred() -> Result<text, text>:
+    _g06_cred_calls = _g06_cred_calls + 1
+    Err("sentinel-provider-secret-must-redact")
+
+fn _g06_counting_read(pol: ScvGithubReadPolicyV1,
+        req: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
+    _g06_provider_calls = _g06_provider_calls + 1
+    Err("unexpected_provider_call")
+
+struct CiHttpFixture:
+    root: text
+    store: text
+    source: text
+    ci_scratch: text
+    config: ScvGatewayConfigV1
+    policy: ScvGatewayGithubPublishPolicyV2
+    token: text
+    pinned_base: text
+    candidate_id: text
+
+fn _ci_http_fixture(prefix: text) -> CiHttpFixture:
+    val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+    val root = secure_temp_dir_raw(base_tmp, prefix)
+    val store = root + "/outbox"
+    val source = root + "/source"
+    val ci_scratch = root + "/ci-scratch"
+    val scratch = root + "/scratch"
+    for d in [store, source, ci_scratch, scratch]:
+        expect(dir_create(d, true)).to_equal(true)
+        expect(directory_fsync(d)).to_equal(true)
+    expect(directory_fsync(root)).to_equal(true)
+    val repo = ScvGithubRepositoryV1(repository_id: "repo-ci", host: "github.com",
+        owner: "simple-org", repository: "simple-repo", github_repository_id: "9001")
+    val github = ScvGithubReadPolicyV1(allowlist: [repo], timeout_ms: 5000,
+        maximum_response_bytes: 2097152, maximum_blob_bytes: 1048576, maximum_requests: 3u64)
+    val token = "0123456789abcdef0123456789abcdef"
+    val config = ScvGatewayConfigV1(repository: "repo-ci", listen_host: "127.0.0.1",
+        listen_port: 24399, bearer_token_env: "SCV_GATEWAY_TOKEN", github: github)
+    val policy = ScvGatewayGithubPublishPolicyV2(repository: repo, github: github,
+        remote: root + "/authority.git", source_root: source, scratch_parent: scratch,
+        outbox_root: store, principal_id: "alice-dev", base_ref: "refs/heads/main",
+        allow_prepare: true, allow_reconcile: true, allow_topic_publish: true,
+        allow_landing_reconcile: false, allow_landing_observation_write: false,
+        landing_request_budget: 12u64, allow_overlay_base_tree: false,
+        allow_topic_enqueue: true, require_ci_approval: true,
+        ci_policy_version: "pol-v1", release_principal_id: "release-bot",
+        trusted_approvers: ["trusted-lead"])
+    CiHttpFixture(
+        root: root, store: store, source: source, ci_scratch: ci_scratch,
+        config: config, policy: policy, token: token,
+        pinned_base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        candidate_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    )
+
+fn _ci_http_cleanup(fx: CiHttpFixture):
+    expect(dir_remove_all(fx.root)).to_equal(true)
+
+fn _ci_http_limits() -> ScvCiRunLimitsV1:
+    ScvCiRunLimitsV1(timeout_ms: 15000, max_output_bytes: 65536,
+        max_files: 64, max_total_bytes: 1048576,
+        deny_network_egress: true, allow_untrusted_pr: false)
+
+fn _ci_http_exec(exit_code: i64) -> ScvCiCheckExecutorV1:
+    ScvCiCheckExecutorV1(run_stage: \ws, stage, argv, env_pairs, limits:
+        _ci_http_exec_calls = _ci_http_exec_calls + 1
+        Ok(ScvCiStageOutcomeV1(stage: stage, exit_code: exit_code,
+            output_sha256: sha256_text("{stage}:{exit_code}"), timed_out: false))
+    )
+
+fn _ci_http_req(method: HttpMethod, path: text, query: text,
+        headers: [(text, text)], body: text) -> HttpRequest:
+    HttpRequest(method: method, path: path, query: query,
+        version: "HTTP/1.1", headers: headers, body: body,
+        remote_addr: "127.0.0.1", body_bytes: text_to_utf8_bytes(body))
+
+fn _ci_http_auth_headers(token: text) -> [(text, text)]:
+    [("Authorization", "Bearer " + token), ("Content-Type", "application/sdn")]
+
+fn _ci_http_clock_ok() -> i64:
+    1700000100000000
+
+fn _ci_http_clock_bad() -> i64:
+    -1
+
+fn _sample_publish_req_v2(repo_id: text) -> ScvGatewayGithubPublishRequestV2:
+    ScvGatewayGithubPublishRequestV2(
+        repository_id: repo_id,
+        request_id: "req-g06",
+        base_ref: "refs/heads/main",
+        expected_base_head: "1111111111111111111111111111111111111111",
+        candidate_oid: "2222222222222222222222222222222222222222",
+        candidate_commit_bytes: "tree 3333\n\nhint\n",
+        files: [DbGitCandidateFile(path: "src/a.spl", content: "fn a(): 1\n")],
+        rebuild_message_hint: "msg",
+        tree_mode: "complete"
+    )
+
+describe "SCV gateway /scv/v2/ci HTTP boundary":
+    it "rejects unauthorized, wrong method/path/query, bad content-type, unavailable clock, and repo mismatch":
+        val fx = _ci_http_fixture("ci-http-neg-")
+        _ci_http_exec_calls = 0
+        val ok_body = scv_gateway_ci_status_request_encode_v1("op-neg", "repo-ci", false).unwrap()
+
+        step("Auth failure returns 401 before endpoint or body checks")
+        val no_auth = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Get, "/wrong", "x=1", [], ""),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(no_auth.status).to_equal(HttpStatus.Unauthorized)
+        expect(no_auth.body).to_contain("gateway_authentication_required")
+
+        val bad_auth = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "",
+                _ci_http_auth_headers("wrong-token-0123456789abcdef0123"), ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(bad_auth.status).to_equal(HttpStatus.Unauthorized)
+        expect(bad_auth.body).to_contain("gateway_authentication_required")
+
+        val dup_auth = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "",
+                [("Authorization", "Bearer " + fx.token),
+                 ("Authorization", "Bearer " + fx.token),
+                 ("Content-Type", "application/sdn")], ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(dup_auth.status).to_equal(HttpStatus.Unauthorized)
+
+        step("Wrong method, path, and query return 400 gateway_endpoint_denied")
+        val wrong_method = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Get, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(wrong_method.status).to_equal(HttpStatus.BadRequest)
+        expect(wrong_method.body).to_contain("gateway_endpoint_denied")
+
+        val wrong_path = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v1", "", _ci_http_auth_headers(fx.token), ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(wrong_path.status).to_equal(HttpStatus.BadRequest)
+        expect(wrong_path.body).to_contain("gateway_endpoint_denied")
+
+        val with_query = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "foo=bar", _ci_http_auth_headers(fx.token), ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(with_query.status).to_equal(HttpStatus.BadRequest)
+        expect(with_query.body).to_contain("gateway_endpoint_denied")
+
+        step("Missing, wrong, or duplicate Content-Type returns 400 gateway_request_rejected")
+        val no_ct = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", [("Authorization", "Bearer " + fx.token)], ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(no_ct.status).to_equal(HttpStatus.BadRequest)
+        expect(no_ct.body).to_contain("gateway_request_rejected")
+
+        val json_ct = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "",
+                [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/json")], ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(json_ct.status).to_equal(HttpStatus.BadRequest)
+        expect(json_ct.body).to_contain("gateway_request_rejected")
+
+        val dup_ct = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "",
+                [("Authorization", "Bearer " + fx.token),
+                 ("Content-Type", "application/sdn"),
+                 ("Content-Type", "application/sdn")], ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(dup_ct.status).to_equal(HttpStatus.BadRequest)
+        expect(dup_ct.body).to_contain("gateway_request_rejected")
+
+        step("Unavailable clock returns 503 gateway_clock_unavailable")
+        val bad_clock = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_bad)
+        expect(bad_clock.status).to_equal(HttpStatus.ServiceUnavailable)
+        expect(bad_clock.body).to_contain("gateway_clock_unavailable")
+
+        step("Unknown field and missing field are strictly rejected with 400")
+        val unknown_field = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token),
+                "{version: 1, method: \"status\", operation_id: \"op-neg\", repository_id: \"repo-ci\", upstream_reachable: false, extra: 1}"),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(unknown_field.status).to_equal(HttpStatus.BadRequest)
+        expect(unknown_field.body).to_contain("gateway_invalid_request")
+
+        val missing_field = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token),
+                "{version: 1, method: \"status\", operation_id: \"op-neg\", repository_id: \"repo-ci\"}"),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(missing_field.status).to_equal(HttpStatus.BadRequest)
+        expect(missing_field.body).to_contain("gateway_invalid_request")
+
+        step("Wrong repository in request or misaligned config/policy returns 403")
+        val wrong_repo_body = scv_gateway_ci_status_request_encode_v1("op-neg", "other-repo", false).unwrap()
+        val wrong_repo = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), wrong_repo_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(wrong_repo.status).to_equal(HttpStatus.Forbidden)
+        expect(wrong_repo.body).to_contain("gateway_repository_denied")
+
+        var mis_cfg = fx.config
+        mis_cfg.repository = "different-repo"
+        val mis_resp = scv_gateway_ci_handle_v1(mis_cfg, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), ok_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(mis_resp.status).to_equal(HttpStatus.Forbidden)
+        expect(mis_resp.body).to_contain("gateway_repository_denied")
+
+        expect(_ci_http_exec_calls).to_equal(0)
+        _ci_http_cleanup(fx)
+
+    it "handles intake idempotency, changed-bytes 409 conflict, and policy version denial":
+        val fx = _ci_http_fixture("ci-http-intake-")
+        val files1 = [DbGitCandidateFile(path: "src/main.spl", content: "fn main(): 1\n")]
+        val files2 = [DbGitCandidateFile(path: "src/main.spl", content: "fn main(): 2\n")]
+
+        val body1 = scv_gateway_ci_intake_request_encode_v1("op-int-1", "repo-ci",
+            "refs/heads/main", fx.pinned_base, fx.candidate_id, "pol-v1", files1).unwrap()
+        val resp1 = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), body1),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(resp1.status).to_equal(HttpStatus.Ok)
+        val rec1 = scv_ci_intake_receipt_decode_v1(text_to_utf8_bytes(resp1.body)).unwrap()
+        expect(rec1.operation_id).to_equal("op-int-1")
+        expect(rec1.submitter_id).to_equal("alice-dev")
+        expect(rec1.state).to_equal("received")
+        expect(rec1.publication).to_equal("not_acceptance")
+
+        step("Identical retry is idempotent with the same intake_id and content_sha256")
+        val retry = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), body1),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(retry.status).to_equal(HttpStatus.Ok)
+        val rec_retry = scv_ci_intake_receipt_decode_v1(text_to_utf8_bytes(retry.body)).unwrap()
+        expect(rec_retry.intake_id).to_equal(rec1.intake_id)
+        expect(rec_retry.content_sha256).to_equal(rec1.content_sha256)
+
+        step("Changed bytes for the same operation_id return 409 conflict")
+        val body2 = scv_gateway_ci_intake_request_encode_v1("op-int-1", "repo-ci",
+            "refs/heads/main", fx.pinned_base, fx.candidate_id, "pol-v1", files2).unwrap()
+        val conflict = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), body2),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(conflict.status).to_equal(HttpStatus.Conflict)
+        expect(conflict.body).to_contain("gateway_ci_intake_conflict")
+
+        step("Mismatched policy_version returns 403 gateway_ci_intake_denied")
+        val bad_pol = scv_gateway_ci_intake_request_encode_v1("op-int-2", "repo-ci",
+            "refs/heads/main", fx.pinned_base, fx.candidate_id, "pol-wrong", files1).unwrap()
+        val denied = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), bad_pol),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(denied.status).to_equal(HttpStatus.Forbidden)
+        expect(denied.body).to_contain("gateway_ci_intake_denied")
+
+        _ci_http_cleanup(fx)
+
+    it "runs CI (fail and pass), enforces approval gates, and reports 5-stage status":
+        val fx = _ci_http_fixture("ci-http-flow-")
+        val files = [DbGitCandidateFile(path: "src/app.spl", content: "fn app(): 42\n")]
+
+        step("Status before intake reports empty 5-stage projection")
+        val status_body0 = scv_gateway_ci_status_request_encode_v1("op-pass", "repo-ci", true).unwrap()
+        val st0_resp = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), status_body0),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(st0_resp.status).to_equal(HttpStatus.Ok)
+        val st0 = scv_ci_pipeline_status_decode_v1(text_to_utf8_bytes(st0_resp.body)).unwrap()
+        expect(st0.local_saved).to_equal("none")
+        expect(st0.received_by_a).to_equal("none")
+        expect(st0.ci).to_equal("not_run")
+        expect(st0.approved).to_equal("not_approved")
+        expect(st0.github).to_equal("not_submitted")
+        expect(st0.publication).to_equal("not_acceptance")
+
+        step("Failing CI run produces failed receipt and blocks approval with 403")
+        val fail_intake = scv_gateway_ci_intake_request_encode_v1("op-fail", "repo-ci",
+            "refs/heads/main", fx.pinned_base, fx.candidate_id, "pol-v1", files).unwrap()
+        expect(scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), fail_intake),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok).status).to_equal(HttpStatus.Ok)
+
+        val fail_run_body = scv_gateway_ci_run_request_encode_v1("op-fail", "repo-ci",
+            "simple-0.9", "sha256:img-1", ["true"], ["true"], ["true"]).unwrap()
+        val fail_run_resp = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), fail_run_body),
+            fx.ci_scratch, _ci_http_exec(1), _ci_http_limits(), _ci_http_clock_ok)
+        expect(fail_run_resp.status).to_equal(HttpStatus.Ok)
+        val fail_run = scv_ci_run_receipt_decode_v1(text_to_utf8_bytes(fail_run_resp.body)).unwrap()
+        expect(fail_run.result).to_equal("failed")
+        expect(fail_run.unit_passed).to_equal(false)
+
+        val approve_failed_body = scv_gateway_ci_approve_request_encode_v1("op-fail", "repo-ci",
+            "trusted-lead", "trusted_approver", 1700003600).unwrap()
+        val approve_failed = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), approve_failed_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(approve_failed.status).to_equal(HttpStatus.Forbidden)
+        expect(approve_failed.body).to_contain("gateway_ci_approval_denied")
+
+        step("Passing CI run denies untrusted approver and admits trusted approver")
+        val pass_intake = scv_gateway_ci_intake_request_encode_v1("op-pass", "repo-ci",
+            "refs/heads/main", fx.pinned_base, fx.candidate_id, "pol-v1", files).unwrap()
+        expect(scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), pass_intake),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok).status).to_equal(HttpStatus.Ok)
+
+        val pass_run_body = scv_gateway_ci_run_request_encode_v1("op-pass", "repo-ci",
+            "simple-0.9", "sha256:img-1", ["true"], ["true"], ["true"]).unwrap()
+        val pass_run_resp = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), pass_run_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(pass_run_resp.status).to_equal(HttpStatus.Ok)
+        val pass_run = scv_ci_run_receipt_decode_v1(text_to_utf8_bytes(pass_run_resp.body)).unwrap()
+        expect(pass_run.result).to_equal("passed")
+        expect(pass_run.unit_passed).to_equal(true)
+        expect(pass_run.integration_passed).to_equal(true)
+        expect(pass_run.build_passed).to_equal(true)
+
+        val untrusted_body = scv_gateway_ci_approve_request_encode_v1("op-pass", "repo-ci",
+            "evil-approver", "trusted_approver", 1700003600).unwrap()
+        val untrusted_resp = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), untrusted_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(untrusted_resp.status).to_equal(HttpStatus.Forbidden)
+        expect(untrusted_resp.body).to_contain("gateway_ci_approval_denied")
+
+        val trusted_body = scv_gateway_ci_approve_request_encode_v1("op-pass", "repo-ci",
+            "trusted-lead", "trusted_approver", 1700003600).unwrap()
+        val trusted_resp = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), trusted_body),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(trusted_resp.status).to_equal(HttpStatus.Ok)
+        val approval = scv_ci_approval_receipt_decode_v1(text_to_utf8_bytes(trusted_resp.body)).unwrap()
+        expect(approval.approver_id).to_equal("trusted-lead")
+        expect(approval.ci_run_id).to_equal(pass_run.run_id)
+        expect(approval.publication).to_equal("not_acceptance")
+
+        step("Status reflects received, passed, approved, not_submitted, not_acceptance")
+        val st_final_resp = scv_gateway_ci_handle_v1(fx.config, fx.policy, fx.token,
+            _ci_http_req(HttpMethod.Post, "/scv/v2/ci", "", _ci_http_auth_headers(fx.token), status_body0),
+            fx.ci_scratch, _ci_http_exec(0), _ci_http_limits(), _ci_http_clock_ok)
+        expect(st_final_resp.status).to_equal(HttpStatus.Ok)
+        val st_final = scv_ci_pipeline_status_decode_v1(text_to_utf8_bytes(st_final_resp.body)).unwrap()
+        expect(st_final.operation_id).to_equal("op-pass")
+        expect(st_final.repository_id).to_equal("repo-ci")
+        expect(st_final.local_saved).to_equal("none")
+        expect(st_final.received_by_a).to_equal("received")
+        expect(st_final.ci).to_equal("passed")
+        expect(st_final.approved).to_equal("approved")
+        expect(st_final.github).to_equal("not_submitted")
+        expect(st_final.publication).to_equal("not_acceptance")
+
+        _ci_http_cleanup(fx)
+
+describe "G06 denial matrix (zero credential or provider calls on preflight failure)":
+    it "denies wrong repository, insecure remote HTTP, wrong path, and malformed tls-address on v1 client before credentials":
+        val req = ScvGatewayRequestV1(version: 1, id: "g06-1", repository: "repo-ci",
+            method: "read_blob", ref_or_oid: "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+        _g06_cred_calls = 0
+
+        val wrong_repo_cfg = ScvGatewayClientConfigV1(
+            endpoint: "https://scv.server.home.arpa/scv/v1", repository: "other-repo",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.10")
+        expect(scv_gateway_client_call_v1(wrong_repo_cfg, req, _g06_bad_cred).unwrap_err()).to_equal("gateway_request_invalid")
+
+        val insecure_cfg = ScvGatewayClientConfigV1(
+            endpoint: "http://scv.server.home.arpa/scv/v1", repository: "repo-ci",
+            allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
+        expect(scv_gateway_client_call_v1(insecure_cfg, req, _g06_bad_cred).unwrap_err()).to_equal("http_insecure_remote_refused")
+
+        val wrong_path_cfg = ScvGatewayClientConfigV1(
+            endpoint: "https://scv.server.home.arpa/scv/v2/ci", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.10")
+        expect(scv_gateway_client_call_v1(wrong_path_cfg, req, _g06_bad_cred).unwrap_err()).to_equal("gateway_path_invalid")
+
+        val bad_tls_name = ScvGatewayClientConfigV1(
+            endpoint: "https://scv.server.home.arpa/scv/v1", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "scv.server.home.arpa")
+        expect(scv_gateway_client_call_v1(bad_tls_name, req, _g06_bad_cred).unwrap_err()).to_equal("http_endpoint_invalid")
+
+        val bad_tls_octet = ScvGatewayClientConfigV1(
+            endpoint: "https://scv.server.home.arpa/scv/v1", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.999")
+        expect(scv_gateway_client_call_v1(bad_tls_octet, req, _g06_bad_cred).unwrap_err()).to_equal("http_endpoint_invalid")
+
+        val empty_tls = ScvGatewayClientConfigV1(
+            endpoint: "https://scv.server.home.arpa/scv/v1", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "")
+        expect(scv_gateway_client_call_v1(empty_tls, req, _g06_bad_cred).unwrap_err()).to_equal("http_endpoint_invalid")
+
+        expect(_g06_cred_calls).to_equal(0)
+
+    it "denies bad bearer tokens and redacts credential failures on v1 client":
+        val ok_cfg = ScvGatewayClientConfigV1(
+            endpoint: "https://scv.server.home.arpa/scv/v1", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.10")
+        val req = ScvGatewayRequestV1(version: 1, id: "g06-2", repository: "repo-ci",
+            method: "read_blob", ref_or_oid: "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+
+        _g06_cred_calls = 0
+        expect(scv_gateway_client_call_v1(ok_cfg, req, _g06_bad_cred).unwrap_err()).to_equal("gateway_credentials_invalid")
+        expect(_g06_cred_calls).to_equal(1)
+
+        _g06_cred_calls = 0
+        expect(scv_gateway_client_call_v1(ok_cfg, req, _g06_space_cred).unwrap_err()).to_equal("gateway_credentials_invalid")
+        expect(_g06_cred_calls).to_equal(1)
+
+        _g06_cred_calls = 0
+        val err = scv_gateway_client_call_v1(ok_cfg, req, _g06_unavail_cred).unwrap_err()
+        expect(err).to_equal("gateway_credentials_unavailable")
+        expect(err.contains("sentinel-provider-secret")).to_equal(false)
+        expect(_g06_cred_calls).to_equal(1)
+
+    it "denies wrong repository, insecure remote HTTP, wrong path, malformed tls-address, and bad bearer on publish v2 client":
+        val pub_req = _sample_publish_req_v2("repo-ci")
+        _g06_cred_calls = 0
+
+        val wrong_repo = ScvGatewayPublishClientConfigV2(
+            endpoint: "https://scv.server.home.arpa/scv/v2/publish", repository: "other-repo",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.10")
+        expect(scv_gateway_publish_client_call_v2(wrong_repo, "prepare", pub_req, "", _g06_bad_cred).unwrap_err()).to_equal("publish_client_repository_mismatch")
+
+        val insecure_remote = ScvGatewayPublishClientConfigV2(
+            endpoint: "http://scv.server.home.arpa/scv/v2/publish", repository: "repo-ci",
+            allow_loopback_http: true, timeout_ms: 5000, tls_address: "")
+        expect(scv_gateway_publish_client_call_v2(insecure_remote, "prepare", pub_req, "", _g06_bad_cred).unwrap_err()).to_equal("http_insecure_remote_refused")
+
+        val wrong_path = ScvGatewayPublishClientConfigV2(
+            endpoint: "https://scv.server.home.arpa/scv/v1", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.10")
+        expect(scv_gateway_publish_client_call_v2(wrong_path, "prepare", pub_req, "", _g06_bad_cred).unwrap_err()).to_equal("publish_client_path_invalid")
+
+        val bad_tls_host = ScvGatewayPublishClientConfigV2(
+            endpoint: "https://scv.server.home.arpa/scv/v2/publish", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "not-an-ipv4")
+        expect(scv_gateway_publish_client_call_v2(bad_tls_host, "prepare", pub_req, "", _g06_bad_cred).unwrap_err()).to_equal("http_endpoint_invalid")
+
+        val bad_tls_zero = ScvGatewayPublishClientConfigV2(
+            endpoint: "https://scv.server.home.arpa/scv/v2/publish", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "010.0.0.1")
+        expect(scv_gateway_publish_client_call_v2(bad_tls_zero, "prepare", pub_req, "", _g06_bad_cred).unwrap_err()).to_equal("http_endpoint_invalid")
+
+        expect(_g06_cred_calls).to_equal(0)
+
+        val ok_cfg = ScvGatewayPublishClientConfigV2(
+            endpoint: "https://scv.server.home.arpa/scv/v2/publish", repository: "repo-ci",
+            allow_loopback_http: false, timeout_ms: 5000, tls_address: "192.0.2.10")
+        _g06_cred_calls = 0
+        expect(scv_gateway_publish_client_call_v2(ok_cfg, "prepare", pub_req, "", _g06_bad_cred).unwrap_err()).to_equal("publish_client_credentials_invalid")
+        expect(_g06_cred_calls).to_equal(1)
+
+    it "denies wrong principal on CI intake store and publish v2 release identity with zero provider calls":
+        val fx = _ci_http_fixture("ci-g06-principal-")
+        val files = [DbGitCandidateFile(path: "src/p.spl", content: "fn p(): 1\n")]
+        val sub = scv_ci_submission_build_v1("op-princ", "repo-ci",
+            "refs/heads/main", fx.pinned_base, fx.candidate_id,
+            "alice-dev", "pol-v1", files, 1700000100).unwrap()
+        val wrong_scope = ScvDraftBlobAdmittedScopeV1(
+            repository_id: "repo-ci", principal_id: "bob-other",
+            can_read: true, can_write: true)
+        expect(scv_ci_intake_admit_v1(fx.store, wrong_scope, sub, "pol-v1", 1700000100).unwrap_err()).to_equal("SCV_CI_INTAKE_SCOPE_DENIED")
+
+        step("Wrong principal on /scv/v2/publish returns 403 gateway_release_identity_denied with zero provider reads")
+        _g06_provider_calls = 0
+        val pub_req = _sample_publish_req_v2("repo-ci")
+        val digest = sha256_text("dummy-digest-g06")
+        val pub_wire = scv_gateway_publish_request_encode_v2("publish", pub_req, digest).unwrap()
+        val pub_http = _ci_http_req(HttpMethod.Post, "/scv/v2/publish", "",
+            _ci_http_auth_headers(fx.token), pub_wire)
+        val pub_resp = scv_gateway_publish_handle_with_queue_clock_v2(
+            fx.config, fx.policy, fx.token, pub_http,
+            _g06_counting_read, scv_gateway_github_landing_live_port_v1(),
+            \: false, _ci_http_clock_ok)
+        expect(pub_resp.status).to_equal(HttpStatus.Forbidden)
+        expect(pub_resp.body).to_contain("gateway_release_identity_denied")
+        expect(_g06_provider_calls).to_equal(0)
+
+        _ci_http_cleanup(fx)

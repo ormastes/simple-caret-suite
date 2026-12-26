@@ -1,0 +1,478 @@
+# Native authenticated HTTP service for the SCV CI boundary (`/scv/v2/ci`).
+# Delegates durable state to gateway_ci_store_v1 and isolated execution to
+# gateway_ci_runner_v1; no direct env, process, network, or GitHub I/O here.
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
+use app.scv.gateway_service_v1.{scv_gateway_authorized_v1}
+use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_ci_boundary_v1.{
+    SCV_CI_MAX_FILES_V1,
+    SCV_CI_MAX_ENVELOPE_BYTES_V1,
+    ScvCiRunLimitsV1,
+    scv_ci_submission_build_v1,
+    scv_ci_intake_receipt_encode_v1,
+    scv_ci_run_receipt_encode_v1,
+    scv_ci_approval_receipt_encode_v1,
+    scv_ci_pipeline_status_encode_v1
+}
+use app.scv.gateway_ci_store_v1.{
+    scv_ci_intake_admit_v1,
+    scv_ci_intake_load_v1,
+    scv_ci_run_receipt_load_v1,
+    scv_ci_approval_grant_v1,
+    scv_ci_status_load_v1
+}
+use app.scv.gateway_ci_runner_v1.{
+    ScvCiCheckSpecV1,
+    ScvCiCheckExecutorV1,
+    scv_ci_run_intake_v1
+}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use compiler.driver.scv.scv_config_fields_v1.{
+    scv_config_dict_v1, scv_config_text_v1, scv_config_bool_v1, scv_config_int_v1
+}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, HttpMethod}
+
+pub const SCV_GATEWAY_CI_BODY_LIMIT_V1: i64 = 1048576
+
+fn _ci_http_sdn_v1(status: HttpStatus, body: text) -> HttpResponse:
+    HttpResponse(status: status, body: body, headers: [
+        ("Content-Type", "application/sdn"), ("Cache-Control", "no-store")])
+
+fn _ci_http_error_v1(status: HttpStatus, code: text) -> HttpResponse:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "status": SdnValue.String("error"),
+        "error": SdnValue.String(code),
+        "publication": SdnValue.String("not_acceptance")
+    }
+    _ci_http_sdn_v1(status, sdn_encode_canonical(SdnValue.Dict(fields)))
+
+fn _ci_content_type_valid_v1(http: HttpRequest) -> bool:
+    var count = 0
+    var accepted = false
+    for header in http.headers:
+        if header.0.to_lower() == "content-type":
+            count = count + 1
+            accepted = header.1.to_lower() == "application/sdn"
+    count == 1 and accepted
+
+fn _ci_repo_policy_aligned_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2) -> bool:
+    config.repository == policy.repository.repository_id and
+    config.github.allowlist.len() == 1 and policy.github.allowlist.len() == 1 and
+    config.github.allowlist[0].repository_id == policy.github.allowlist[0].repository_id and
+    config.github.allowlist[0].github_repository_id == policy.github.allowlist[0].github_repository_id and
+    config.github.allowlist[0].host == policy.repository.host and
+    config.github.allowlist[0].owner == policy.repository.owner and
+    config.github.allowlist[0].repository == policy.repository.repository
+
+fn _ci_text_allow_empty_v1(value: SdnValue, path: text) -> Result<text, text>:
+    match value:
+        case String(item): Ok(item)
+        case _: Err("wrong_type: " + path + " requires text")
+
+fn _ci_cmd_array_encode_v1(cmd: [text], path: text) -> Result<SdnValue, text>:
+    if cmd.len() == 0 or cmd.len() > 64:
+        return Err("GatewayCiCommandLimit: " + path)
+    var items: [SdnValue] = []
+    for part in cmd:
+        if part == "" or part.contains("\0"):
+            return Err("GatewayCiCommandInvalid: " + path)
+        items.push(SdnValue.String(part))
+    Ok(SdnValue.Array(items))
+
+fn _ci_cmd_array_decode_v1(value: SdnValue, path: text) -> Result<[text], text>:
+    match value:
+        case Array(items):
+            if items.len() == 0 or items.len() > 64:
+                return Err("GatewayCiCommandLimit: " + path)
+            var out: [text] = []
+            for item in items:
+                val part = scv_config_text_v1(item, path)?
+                if part.contains("\0"):
+                    return Err("GatewayCiCommandInvalid: " + path)
+                out.push(part)
+            Ok(out)
+        case _: Err("wrong_type: " + path + " requires array")
+
+fn _ci_files_encode_v1(files: [DbGitCandidateFile]) -> Result<SdnValue, text>:
+    if files.len() == 0 or files.len() as i64 > SCV_CI_MAX_FILES_V1:
+        return Err("GatewayCiFileLimit")
+    var items: [SdnValue] = []
+    for file in files:
+        if file.path == "":
+            return Err("GatewayCiFilePathRequired")
+        items.push(SdnValue.Dict({
+            "path": SdnValue.String(file.path),
+            "content": SdnValue.String(file.content)
+        }))
+    Ok(SdnValue.Array(items))
+
+fn _ci_files_decode_v1(value: SdnValue) -> Result<[DbGitCandidateFile], text>:
+    match value:
+        case Array(items):
+            if items.len() == 0 or items.len() as i64 > SCV_CI_MAX_FILES_V1:
+                return Err("GatewayCiFileLimit")
+            var files: [DbGitCandidateFile] = []
+            for item in items:
+                val entry = scv_config_dict_v1(item, "files[]", ["path", "content"])?
+                files.push(DbGitCandidateFile(
+                    path: scv_config_text_v1(entry["path"], "path")?,
+                    content: _ci_text_allow_empty_v1(entry["content"], "content")?
+                ))
+            Ok(files)
+        case _: Err("GatewayCiFilesRequired")
+
+fn _ci_encode_bounded_v1(fields: Dict<text, SdnValue>) -> Result<text, text>:
+    val encoded = sdn_encode_canonical(SdnValue.Dict(fields))
+    if text_to_utf8_bytes(encoded).len() as i64 > SCV_GATEWAY_CI_BODY_LIMIT_V1 or
+       encoded.byte_len() as i64 > SCV_CI_MAX_ENVELOPE_BYTES_V1:
+        return Err("GatewayCiBodyLimit")
+    Ok(encoded)
+
+# --- Exported canonical SDN request encoders ---
+
+pub fn scv_gateway_ci_intake_request_encode_v1(operation_id: text, repository_id: text,
+        target_branch: text, pinned_base: text, candidate_id: text,
+        policy_version: text, files: [DbGitCandidateFile]) -> Result<text, text>:
+    if operation_id == "" or repository_id == "" or target_branch == "" or
+       pinned_base == "" or candidate_id == "" or policy_version == "":
+        return Err("GatewayCiRequestFieldRequired")
+    val encoded_files = _ci_files_encode_v1(files)?
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "method": SdnValue.String("intake"),
+        "operation_id": SdnValue.String(operation_id),
+        "repository_id": SdnValue.String(repository_id),
+        "target_branch": SdnValue.String(target_branch),
+        "pinned_base": SdnValue.String(pinned_base),
+        "candidate_id": SdnValue.String(candidate_id),
+        "policy_version": SdnValue.String(policy_version),
+        "files": encoded_files
+    }
+    _ci_encode_bounded_v1(fields)
+
+pub fn scv_gateway_ci_run_request_encode_v1(operation_id: text, repository_id: text,
+        toolchain: text, image_digest: text, unit_cmd: [text],
+        integration_cmd: [text], build_cmd: [text]) -> Result<text, text>:
+    if operation_id == "" or repository_id == "" or toolchain == "" or image_digest == "":
+        return Err("GatewayCiRequestFieldRequired")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "method": SdnValue.String("run"),
+        "operation_id": SdnValue.String(operation_id),
+        "repository_id": SdnValue.String(repository_id),
+        "toolchain": SdnValue.String(toolchain),
+        "image_digest": SdnValue.String(image_digest),
+        "unit_cmd": _ci_cmd_array_encode_v1(unit_cmd, "unit_cmd")?,
+        "integration_cmd": _ci_cmd_array_encode_v1(integration_cmd, "integration_cmd")?,
+        "build_cmd": _ci_cmd_array_encode_v1(build_cmd, "build_cmd")?
+    }
+    _ci_encode_bounded_v1(fields)
+
+@allow(primitive_api)  # canonical SDN approval expiry timestamp
+pub fn scv_gateway_ci_approve_request_encode_v1(operation_id: text, repository_id: text,
+        approver_id: text, grant_source: text, expires_at: i64) -> Result<text, text>:
+    if operation_id == "" or repository_id == "" or approver_id == "" or grant_source == "":
+        return Err("GatewayCiRequestFieldRequired")
+    if expires_at < 0:
+        return Err("GatewayCiRequestExpiryInvalid")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "method": SdnValue.String("approve"),
+        "operation_id": SdnValue.String(operation_id),
+        "repository_id": SdnValue.String(repository_id),
+        "approver_id": SdnValue.String(approver_id),
+        "grant_source": SdnValue.String(grant_source),
+        "expires_at": SdnValue.Int(expires_at)
+    }
+    _ci_encode_bounded_v1(fields)
+
+pub fn scv_gateway_ci_status_request_encode_v1(operation_id: text, repository_id: text,
+        upstream_reachable: bool) -> Result<text, text>:
+    if operation_id == "" or repository_id == "":
+        return Err("GatewayCiRequestFieldRequired")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "method": SdnValue.String("status"),
+        "operation_id": SdnValue.String(operation_id),
+        "repository_id": SdnValue.String(repository_id),
+        "upstream_reachable": SdnValue.Bool(upstream_reachable)
+    }
+    _ci_encode_bounded_v1(fields)
+
+# --- Method dispatch handlers ---
+
+fn _ci_handle_intake_v1(config: ScvGatewayConfigV1, policy: ScvGatewayGithubPublishPolicyV2,
+        doc_value: SdnValue, now: i64) -> HttpResponse:
+    val fields = match scv_config_dict_v1(doc_value, "ci_intake", [
+        "version", "method", "operation_id", "repository_id", "target_branch",
+        "pinned_base", "candidate_id", "policy_version", "files"
+    ]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val operation_id = match scv_config_text_v1(fields["operation_id"], "operation_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val repository_id = match scv_config_text_v1(fields["repository_id"], "repository_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val target_branch = match scv_config_text_v1(fields["target_branch"], "target_branch"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val pinned_base = match scv_config_text_v1(fields["pinned_base"], "pinned_base"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val candidate_id = match scv_config_text_v1(fields["candidate_id"], "candidate_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val policy_version = match scv_config_text_v1(fields["policy_version"], "policy_version"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val files = match _ci_files_decode_v1(fields["files"]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if repository_id != config.repository:
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    val sub = match scv_ci_submission_build_v1(operation_id, repository_id,
+            target_branch, pinned_base, candidate_id, policy.principal_id,
+            policy_version, files, now):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_intake_rejected")
+    val scope = ScvDraftBlobAdmittedScopeV1(
+        repository_id: policy.repository.repository_id,
+        principal_id: policy.principal_id,
+        can_read: true,
+        can_write: true
+    )
+    match scv_ci_intake_admit_v1(policy.outbox_root, scope, sub, policy.ci_policy_version, now):
+        case Ok(receipt):
+            match scv_ci_intake_receipt_encode_v1(receipt):
+                case Ok(body): _ci_http_sdn_v1(HttpStatus.Ok, body)
+                case Err(_): _ci_http_error_v1(HttpStatus.InternalError, "gateway_ci_response_rejected")
+        case Err(reason):
+            if reason == "SCV_CI_INTAKE_CONFLICT":
+                return _ci_http_error_v1(HttpStatus.Conflict, "gateway_ci_intake_conflict")
+            if reason == "SCV_CI_INTAKE_POLICY_DENIED" or
+               reason == "SCV_CI_INTAKE_SCOPE_DENIED" or
+               reason == "SCV_CI_SCOPE_DENIED":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_intake_denied")
+            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_intake_rejected")
+
+fn _ci_handle_run_v1(config: ScvGatewayConfigV1, policy: ScvGatewayGithubPublishPolicyV2,
+        doc_value: SdnValue, scratch_parent: text, executor: ScvCiCheckExecutorV1,
+        limits: ScvCiRunLimitsV1, now: i64) -> HttpResponse:
+    val fields = match scv_config_dict_v1(doc_value, "ci_run", [
+        "version", "method", "operation_id", "repository_id",
+        "toolchain", "image_digest", "unit_cmd", "integration_cmd", "build_cmd"
+    ]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val operation_id = match scv_config_text_v1(fields["operation_id"], "operation_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val repository_id = match scv_config_text_v1(fields["repository_id"], "repository_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val toolchain = match scv_config_text_v1(fields["toolchain"], "toolchain"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val image_digest = match scv_config_text_v1(fields["image_digest"], "image_digest"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val unit_cmd = match _ci_cmd_array_decode_v1(fields["unit_cmd"], "unit_cmd"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val integration_cmd = match _ci_cmd_array_decode_v1(fields["integration_cmd"], "integration_cmd"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val build_cmd = match _ci_cmd_array_decode_v1(fields["build_cmd"], "build_cmd"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if repository_id != config.repository:
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    val scope = ScvDraftBlobAdmittedScopeV1(
+        repository_id: policy.repository.repository_id,
+        principal_id: policy.principal_id,
+        can_read: true,
+        can_write: true
+    )
+    val spec = ScvCiCheckSpecV1(
+        toolchain: toolchain,
+        image_digest: image_digest,
+        unit_cmd: unit_cmd,
+        integration_cmd: integration_cmd,
+        build_cmd: build_cmd
+    )
+    match scv_ci_run_intake_v1(policy.outbox_root, scratch_parent, scope,
+            operation_id, spec, limits, executor, now):
+        case Ok(receipt):
+            match scv_ci_run_receipt_encode_v1(receipt):
+                case Ok(body): _ci_http_sdn_v1(HttpStatus.Ok, body)
+                case Err(_): _ci_http_error_v1(HttpStatus.InternalError, "gateway_ci_response_rejected")
+        case Err(reason):
+            if reason == "SCV_CI_NOT_FOUND":
+                return _ci_http_error_v1(HttpStatus.NotFound, "gateway_ci_intake_not_found")
+            if reason == "SCV_CI_RUN_CONFLICT":
+                return _ci_http_error_v1(HttpStatus.Conflict, "gateway_ci_run_conflict")
+            if reason == "SCV_CI_SCOPE_DENIED" or
+               reason == "SCV_CI_INTAKE_SCOPE_DENIED" or
+               reason == "SCV_CI_UNTRUSTED_PR_DENIED" or
+               reason == "SCV_CI_EGRESS_POLICY_DENIED":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_run_denied")
+            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_run_rejected")
+
+fn _ci_handle_approve_v1(config: ScvGatewayConfigV1, policy: ScvGatewayGithubPublishPolicyV2,
+        doc_value: SdnValue, now: i64) -> HttpResponse:
+    val fields = match scv_config_dict_v1(doc_value, "ci_approve", [
+        "version", "method", "operation_id", "repository_id",
+        "approver_id", "grant_source", "expires_at"
+    ]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val operation_id = match scv_config_text_v1(fields["operation_id"], "operation_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val repository_id = match scv_config_text_v1(fields["repository_id"], "repository_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val approver_id = match scv_config_text_v1(fields["approver_id"], "approver_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val grant_source = match scv_config_text_v1(fields["grant_source"], "grant_source"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val expires_at = match scv_config_int_v1(fields["expires_at"], "expires_at", 0, 9007199254740991):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if repository_id != config.repository:
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    val scope = ScvDraftBlobAdmittedScopeV1(
+        repository_id: policy.repository.repository_id,
+        principal_id: policy.principal_id,
+        can_read: true,
+        can_write: true
+    )
+    val intake = match scv_ci_intake_load_v1(policy.outbox_root, scope, operation_id):
+        case Ok(v): v
+        case Err(reason):
+            if reason == "SCV_CI_NOT_FOUND":
+                return _ci_http_error_v1(HttpStatus.NotFound, "gateway_ci_intake_not_found")
+            if reason == "SCV_CI_SCOPE_DENIED" or reason == "SCV_CI_INTAKE_SCOPE_DENIED":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_approval_denied")
+            return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_approval_rejected")
+    val ci_run = match scv_ci_run_receipt_load_v1(policy.outbox_root, scope, operation_id):
+        case Ok(v): v
+        case Err(reason):
+            if reason == "SCV_CI_NOT_FOUND":
+                return _ci_http_error_v1(HttpStatus.NotFound, "gateway_ci_run_not_found")
+            if reason == "SCV_CI_SCOPE_DENIED" or reason == "SCV_CI_INTAKE_SCOPE_DENIED":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_approval_denied")
+            return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_approval_rejected")
+    match scv_ci_approval_grant_v1(policy.outbox_root, scope, intake, ci_run,
+            approver_id, grant_source, now, expires_at, policy.trusted_approvers):
+        case Ok(receipt):
+            match scv_ci_approval_receipt_encode_v1(receipt):
+                case Ok(body): _ci_http_sdn_v1(HttpStatus.Ok, body)
+                case Err(_): _ci_http_error_v1(HttpStatus.InternalError, "gateway_ci_response_rejected")
+        case Err(reason):
+            if reason == "SCV_CI_APPROVAL_CI_NOT_PASSED" or
+               reason == "SCV_CI_APPROVER_UNTRUSTED" or
+               reason == "SCV_CI_APPROVAL_TUPLE_MISMATCH" or
+               reason == "SCV_CI_SCOPE_DENIED" or
+               reason == "SCV_CI_INTAKE_SCOPE_DENIED":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_approval_denied")
+            if reason == "SCV_CI_APPROVAL_CONFLICT":
+                return _ci_http_error_v1(HttpStatus.Conflict, "gateway_ci_approval_conflict")
+            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_approval_rejected")
+
+fn _ci_handle_status_v1(config: ScvGatewayConfigV1, policy: ScvGatewayGithubPublishPolicyV2,
+        doc_value: SdnValue, now: i64) -> HttpResponse:
+    val fields = match scv_config_dict_v1(doc_value, "ci_status", [
+        "version", "method", "operation_id", "repository_id", "upstream_reachable"
+    ]):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val operation_id = match scv_config_text_v1(fields["operation_id"], "operation_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val repository_id = match scv_config_text_v1(fields["repository_id"], "repository_id"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val upstream_reachable = match scv_config_bool_v1(fields["upstream_reachable"], "upstream_reachable"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if repository_id != config.repository:
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    val scope = ScvDraftBlobAdmittedScopeV1(
+        repository_id: policy.repository.repository_id,
+        principal_id: policy.principal_id,
+        can_read: true,
+        can_write: false
+    )
+    match scv_ci_status_load_v1("", policy.outbox_root, policy.source_root,
+            scope, operation_id, upstream_reachable, now):
+        case Ok(status):
+            _ci_http_sdn_v1(HttpStatus.Ok, scv_ci_pipeline_status_encode_v1(status))
+        case Err(reason):
+            if reason == "SCV_CI_SCOPE_DENIED" or reason == "SCV_CI_INTAKE_SCOPE_DENIED":
+                return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_ci_status_denied")
+            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_status_rejected")
+
+pub fn scv_gateway_ci_handle_v1(config: ScvGatewayConfigV1,
+        policy: ScvGatewayGithubPublishPolicyV2, token: text, http: HttpRequest,
+        scratch_parent: text, executor: ScvCiCheckExecutorV1,
+        limits: ScvCiRunLimitsV1, clock_micros: fn() -> i64) -> HttpResponse:
+    # Bearer verification is the first request-dependent operation.
+    if not scv_gateway_authorized_v1(http, token):
+        return _ci_http_error_v1(HttpStatus.Unauthorized, "gateway_authentication_required")
+    if http.method != HttpMethod.Post or http.path != "/scv/v2/ci" or http.query != "":
+        return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_endpoint_denied")
+    val body_bytes = text_to_utf8_bytes(http.body)
+    if body_bytes.len() as i64 > SCV_GATEWAY_CI_BODY_LIMIT_V1 or not _ci_content_type_valid_v1(http):
+        return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_request_rejected")
+    if not _ci_repo_policy_aligned_v1(config, policy):
+        return _ci_http_error_v1(HttpStatus.Forbidden, "gateway_repository_denied")
+    val micros = clock_micros()
+    if micros < 0:
+        return _ci_http_error_v1(HttpStatus.ServiceUnavailable, "gateway_clock_unavailable")
+    val now = micros / 1000000
+    val parse_limits = SdnStrictLimitsV1(max_source_bytes: SCV_CI_MAX_ENVELOPE_BYTES_V1,
+        max_depth: 8, max_nodes: 16384, max_rows: 0, max_cells: 0, max_columns: 24)
+    val doc = match sdn_parse_strict_bytes_v1(body_bytes, parse_limits):
+        case Ok(parsed): parsed
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val header = match doc.value:
+        case Dict(fields): fields
+        case _: return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if not header.contains_key("version") or not header.contains_key("method"):
+        return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    match scv_config_int_v1(header["version"], "version", 1, 1):
+        case Ok(_): pass
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    val method = match scv_config_text_v1(header["method"], "method"):
+        case Ok(v): v
+        case Err(_): return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+    if method == "intake":
+        _ci_handle_intake_v1(config, policy, doc.value, now)
+    elif method == "run":
+        _ci_handle_run_v1(config, policy, doc.value, scratch_parent, executor, limits, now)
+    elif method == "approve":
+        _ci_handle_approve_v1(config, policy, doc.value, now)
+    elif method == "status":
+        _ci_handle_status_v1(config, policy, doc.value, now)
+    else:
+        _ci_http_error_v1(HttpStatus.BadRequest, "gateway_invalid_request")
+
+export SCV_GATEWAY_CI_BODY_LIMIT_V1
+export scv_gateway_ci_handle_v1
+export scv_gateway_ci_intake_request_encode_v1
+export scv_gateway_ci_run_request_encode_v1
+export scv_gateway_ci_approve_request_encode_v1
+export scv_gateway_ci_status_request_encode_v1
