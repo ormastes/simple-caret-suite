@@ -326,7 +326,9 @@ describe "SCV GitHub publication v2 native CLI and host policy":
             base_ref: "refs/heads/main", allow_prepare: true, allow_reconcile: true,
             allow_topic_publish: false, allow_landing_reconcile: false,
             allow_landing_observation_write: false, landing_request_budget: 12u64,
-            allow_overlay_base_tree: false)
+            allow_overlay_base_tree: false,
+            allow_topic_enqueue: false, require_ci_approval: false,
+            ci_policy_version: "", release_principal_id: "", trusted_approvers: [])
         val gateway = ScvGatewayConfigV1(repository: "repo-42", listen_host: "127.0.0.1",
             listen_port: 0, bearer_token_env: "SCV_PUB_CLI_TOKEN_V2", github: github)
 

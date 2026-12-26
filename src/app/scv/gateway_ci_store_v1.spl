@@ -1,0 +1,594 @@
+# Durable local pending store and A-side private CI object/receipt store.
+# Reuses gateway_draft_store_v1 for immutable content-addressed submission
+# objects and atomic no-follow directory/file durability barriers.
+# No network or GitHub I/O occurs here.
+use app.io.mod.{dir_create, dir_remove_all, file_read_regular_no_follow_bounded_bytes,
+    file_write_bytes, file_is_regular_no_follow, file_fsync, directory_fsync}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_contains, path_entry_present}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.scv.db.local_store.{db_local_path_scope, db_store_commit_strict}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1,
+    ScvDraftBlobRequestV1, scv_draft_blob_put_v1, scv_draft_blob_get_v1}
+use app.scv.gateway_publish_queue_v1.{scv_gateway_queue_encode_v1}
+use app.scv.gateway_publish_queue_store_v1.{scv_gateway_queue_store_open_v1, QUEUE_CHANNEL_V1}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_ci_boundary_v1.{
+    SCV_CI_MAX_ENVELOPE_BYTES_V1,
+    ScvCiSubmissionV1, ScvCiLocalPendingV1, ScvCiIntakeReceiptV1,
+    ScvCiRunReceiptV1, ScvCiApprovalReceiptV1, ScvCiPipelineStatusV1,
+    scv_ci_id_valid_v1, scv_ci_hex_valid_v1, scv_ci_intake_id_v1,
+    scv_ci_approval_id_v1, scv_ci_tree_digest_v1, scv_ci_release_gate_verify_v1,
+    scv_ci_submission_envelope_bytes_v1, scv_ci_submission_validate_v1,
+    scv_ci_submission_encode_v1, scv_ci_submission_decode_v1,
+    scv_ci_local_pending_encode_v1, scv_ci_local_pending_decode_v1,
+    scv_ci_intake_receipt_encode_v1, scv_ci_intake_receipt_decode_v1,
+    scv_ci_run_receipt_encode_v1, scv_ci_run_receipt_decode_v1,
+    scv_ci_approval_receipt_encode_v1, scv_ci_approval_receipt_decode_v1,
+    scv_ci_pipeline_status_project_v1
+}
+
+const SCV_CI_RECORD_MAX_BYTES_V1: i64 = 16384
+
+fn _ci_store_root_check_v1(root: text) -> Result<text, text>:
+    if root == "" or root.len() > 4096 or root.ends_with("/"):
+        return Err("SCV_CI_STORE_ROOT")
+    if db_local_path_scope(root, []) != "" or not dir_is_real_no_follow(root):
+        return Err("SCV_CI_STORE_ROOT")
+    match path_final_existing(root):
+        case Ok(identity):
+            if identity.path != root: return Err("SCV_CI_STORE_ROOT")
+            Ok(root)
+        case Err(_): Err("SCV_CI_STORE_ROOT")
+
+fn _ci_store_ensure_dir_v1(root: text, relative: text) -> Result<text, text>:
+    if db_local_path_scope(root, []) != "":
+        return Err("SCV_CI_STORE_SCOPE")
+    var path = root
+    var parent = match path_final_existing(root):
+        case Ok(identity): identity
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    for part in relative.split("/"):
+        if part == "" or part == "." or part == ".." or part.contains("\\"):
+            return Err("SCV_CI_STORE_SCOPE")
+        path = "{path}/{part}"
+        val present = match path_entry_present(path):
+            case Ok(v): v
+            case Err(_): return Err("SCV_CI_STORE_SCOPE")
+        if not present:
+            if not dir_create(path, false) and not dir_is_real_no_follow(path):
+                return Err("SCV_CI_STORE_DIR")
+        if not directory_fsync(parent.path):
+            return Err("SCV_CI_STORE_SYNC")
+        if not dir_is_real_no_follow(path):
+            return Err("SCV_CI_STORE_SCOPE")
+        val identity = match path_final_existing(path):
+            case Ok(v): v
+            case Err(_): return Err("SCV_CI_STORE_SCOPE")
+        if identity.path != path or not path_identity_contains(parent, identity):
+            return Err("SCV_CI_STORE_SCOPE")
+        parent = identity
+    if not directory_fsync(path):
+        return Err("SCV_CI_STORE_SYNC")
+    Ok(path)
+
+fn _ci_store_read_bytes_v1(path: text, limit: i64) -> Result<[u8], text>:
+    if not file_is_regular_no_follow(path):
+        return Err("SCV_CI_NOT_FOUND")
+    match path_final_existing(path):
+        case Ok(identity):
+            if identity.path != path: return Err("SCV_CI_STORE_SCOPE")
+            match file_read_regular_no_follow_bounded_bytes(path, limit):
+                case Ok(data): Ok(data)
+                case Err(_): Err("SCV_CI_READ_FAILED")
+        case Err(_): Err("SCV_CI_NOT_FOUND")
+
+fn _ci_store_write_noreplace_v1(directory: text, destination: text,
+        bytes: [u8]) -> Result<bool, text>:
+    val stage = secure_temp_dir(directory, "ci-stage-")?
+    if not dir_is_real_no_follow(stage) or not stage.starts_with("{directory}/ci-stage-"):
+        return Err("SCV_CI_STORE_SCOPE")
+    val dir_id = path_final_existing(directory)?
+    val stage_id = path_final_existing(stage)?
+    if stage_id.path != stage or not path_identity_contains(dir_id, stage_id):
+        return Err("SCV_CI_STORE_SCOPE")
+    val staged = "{stage}/item.sdn"
+    var result: Result<bool, text> = Ok(false)
+    if not file_write_bytes(staged, bytes) or not file_fsync(staged) or not directory_fsync(stage):
+        result = Err("SCV_CI_STORE_SYNC")
+    else:
+        val published = file_publish_noreplace(staged, destination)
+        match published:
+            case Ok(p):
+                if not file_fsync(destination) or not directory_fsync(directory):
+                    result = Err("SCV_CI_STORE_SYNC")
+                else:
+                    result = Ok(p)
+            case Err(reason):
+                result = Err(reason)
+    if not dir_is_real_no_follow(stage) or path_final_existing(stage)? != stage_id:
+        return Err("SCV_CI_STORE_SCOPE")
+    if not dir_remove_all(stage):
+        return Err("SCV_CI_STORE_CLEANUP")
+    result
+
+fn _ci_local_op_key_v1(operation_id: text) -> text:
+    sha256_text("scv-ci-local-op-v1\n{operation_id.len()}:{operation_id}\n")
+
+fn _ci_blob_request_id_v1(operation_id: text) -> text:
+    "ci-" + sha256_text("scv-ci-blob-req-v1\n{operation_id.len()}:{operation_id}\n")[0:40]
+
+fn _ci_scoped_rel_v1(scope: ScvDraftBlobAdmittedScopeV1, subdir: text) -> text:
+    val repo_hash = sha256_text("scv-ci-repo-v1\n{scope.repository_id.len()}:{scope.repository_id}\n")
+    val principal_hash = sha256_text("scv-ci-principal-v1\n{scope.principal_id.len()}:{scope.principal_id}\n")
+    "ci/repositories/{repo_hash}/principals/{principal_hash}/{subdir}"
+
+fn _ci_scope_write_ok_v1(scope: ScvDraftBlobAdmittedScopeV1, repository_id: text,
+        principal_id: text) -> Result<bool, text>:
+    if not scope.can_write:
+        return Err("SCV_CI_INTAKE_SCOPE_DENIED")
+    if not scv_ci_id_valid_v1(scope.repository_id) or not scv_ci_id_valid_v1(scope.principal_id):
+        return Err("SCV_CI_INTAKE_SCOPE_DENIED")
+    if scope.repository_id != repository_id or scope.principal_id != principal_id:
+        return Err("SCV_CI_INTAKE_SCOPE_DENIED")
+    Ok(true)
+
+fn _ci_scope_read_ok_v1(scope: ScvDraftBlobAdmittedScopeV1) -> Result<bool, text>:
+    if not scope.can_read:
+        return Err("SCV_CI_SCOPE_DENIED")
+    if not scv_ci_id_valid_v1(scope.repository_id) or not scv_ci_id_valid_v1(scope.principal_id):
+        return Err("SCV_CI_SCOPE_DENIED")
+    Ok(true)
+
+# --- Step 1: Local durable submission and pending entry ---
+
+@allow(primitive_api)  # explicit_submit flag and epoch timestamp
+pub fn scv_ci_local_pending_save_v1(local_store_root: text, sub: ScvCiSubmissionV1,
+        destination: text, explicit_submit: bool, now: i64) -> Result<ScvCiLocalPendingV1, text>:
+    val root = _ci_store_root_check_v1(local_store_root)?
+    scv_ci_submission_validate_v1(sub)?
+    if destination == "" or destination.byte_len() > 512 or now < 0:
+        return Err("SCV_CI_PENDING_INVALID")
+    val obj_dir = _ci_store_ensure_dir_v1(root, "objects")?
+    val pending_dir = _ci_store_ensure_dir_v1(root, "pending")?
+    val sub_encoded = scv_ci_submission_encode_v1(sub)?
+    val sub_bytes = text_to_utf8_bytes(sub_encoded)
+    val envelope_bytes = scv_ci_submission_envelope_bytes_v1(sub)?
+    val obj_path = "{obj_dir}/{sub.content_sha256}.sdn"
+    val obj_present = match path_entry_present(obj_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if obj_present:
+        val existing_obj = _ci_store_read_bytes_v1(obj_path, SCV_CI_MAX_ENVELOPE_BYTES_V1)?
+        val existing_sub = scv_ci_submission_decode_v1(existing_obj)?
+        if scv_ci_submission_envelope_bytes_v1(existing_sub)? != envelope_bytes:
+            return Err("SCV_CI_LOCAL_OBJECT_CONFLICT")
+    else:
+        _ci_store_write_noreplace_v1(obj_dir, obj_path, sub_bytes)?
+    val op_key = _ci_local_op_key_v1(sub.operation_id)
+    val pending_path = "{pending_dir}/{op_key}.sdn"
+    val pending_present = match path_entry_present(pending_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if pending_present:
+        val existing_bytes = _ci_store_read_bytes_v1(pending_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+        val existing = scv_ci_local_pending_decode_v1(existing_bytes)?
+        if existing.operation_id != sub.operation_id or
+           existing.repository_id != sub.repository_id or
+           existing.target_branch != sub.target_branch or
+           existing.pinned_base != sub.pinned_base or
+           existing.tree_sha256 != sub.tree_sha256 or
+           existing.candidate_id != sub.candidate_id or
+           existing.submitter_id != sub.submitter_id or
+           existing.policy_version != sub.policy_version or
+           existing.content_sha256 != sub.content_sha256 or
+           existing.destination != destination:
+            return Err("SCV_CI_LOCAL_IDEMPOTENCY_CONFLICT")
+        return Ok(existing)
+    val state = if explicit_submit: "pending_upload" else: "local_saved"
+    val pending = ScvCiLocalPendingV1(
+        operation_id: sub.operation_id,
+        repository_id: sub.repository_id,
+        target_branch: sub.target_branch,
+        pinned_base: sub.pinned_base,
+        tree_sha256: sub.tree_sha256,
+        candidate_id: sub.candidate_id,
+        submitter_id: sub.submitter_id,
+        policy_version: sub.policy_version,
+        content_sha256: sub.content_sha256,
+        destination: destination,
+        explicit_submit: explicit_submit,
+        state: state,
+        saved_at: now
+    )
+    val pending_bytes = text_to_utf8_bytes(scv_ci_local_pending_encode_v1(pending)?)
+    _ci_store_write_noreplace_v1(pending_dir, pending_path, pending_bytes)?
+    val readback = _ci_store_read_bytes_v1(pending_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_local_pending_decode_v1(readback)
+
+pub fn scv_ci_local_pending_load_v1(local_store_root: text,
+        operation_id: text) -> Result<ScvCiLocalPendingV1, text>:
+    val root = _ci_store_root_check_v1(local_store_root)?
+    if not scv_ci_id_valid_v1(operation_id):
+        return Err("SCV_CI_SUBMISSION_ID")
+    val path = "{root}/pending/{_ci_local_op_key_v1(operation_id)}.sdn"
+    val bytes = _ci_store_read_bytes_v1(path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_local_pending_decode_v1(bytes)
+
+pub fn scv_ci_local_submission_load_v1(local_store_root: text,
+        content_sha256: text) -> Result<ScvCiSubmissionV1, text>:
+    val root = _ci_store_root_check_v1(local_store_root)?
+    if not scv_ci_hex_valid_v1(content_sha256, 64):
+        return Err("SCV_CI_CONTENT_DIGEST_MISMATCH")
+    val path = "{root}/objects/{content_sha256}.sdn"
+    val bytes = _ci_store_read_bytes_v1(path, SCV_CI_MAX_ENVELOPE_BYTES_V1)?
+    val sub = scv_ci_submission_decode_v1(bytes)?
+    if sub.content_sha256 != content_sha256:
+        return Err("SCV_CI_CONTENT_DIGEST_MISMATCH")
+    Ok(sub)
+
+# --- Step 2: A-side private object store intake ---
+
+@allow(primitive_api)  # intake admission with explicit policy version and epoch timestamp
+pub fn scv_ci_intake_admit_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        sub: ScvCiSubmissionV1, expected_policy_version: text,
+        now: i64) -> Result<ScvCiIntakeReceiptV1, text>:
+    _ci_scope_write_ok_v1(scope, sub.repository_id, sub.submitter_id)?
+    if expected_policy_version != "" and sub.policy_version != expected_policy_version:
+        return Err("SCV_CI_INTAKE_POLICY_DENIED")
+    if now < 0:
+        return Err("SCV_CI_SUBMISSION_CLOCK")
+    scv_ci_submission_validate_v1(sub)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val envelope = scv_ci_submission_envelope_bytes_v1(sub)?
+    if sha256_u8_hex(envelope) != sub.content_sha256:
+        return Err("SCV_CI_CONTENT_DIGEST_MISMATCH")
+    val intake_id = scv_ci_intake_id_v1(sub.repository_id, sub.submitter_id, sub.operation_id)
+    if intake_id == "":
+        return Err("SCV_CI_SUBMISSION_ID")
+    val intake_dir = _ci_store_ensure_dir_v1(root, _ci_scoped_rel_v1(scope, "intakes"))?
+    val intake_path = "{intake_dir}/{intake_id}.sdn"
+    val intake_present = match path_entry_present(intake_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if intake_present:
+        val existing_bytes = _ci_store_read_bytes_v1(intake_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+        val existing = scv_ci_intake_receipt_decode_v1(existing_bytes)?
+        if existing.operation_id != sub.operation_id or
+           existing.repository_id != sub.repository_id or
+           existing.target_branch != sub.target_branch or
+           existing.pinned_base != sub.pinned_base or
+           existing.tree_sha256 != sub.tree_sha256 or
+           existing.candidate_id != sub.candidate_id or
+           existing.submitter_id != sub.submitter_id or
+           existing.policy_version != sub.policy_version or
+           existing.content_sha256 != sub.content_sha256:
+            return Err("SCV_CI_INTAKE_CONFLICT")
+        return Ok(existing)
+    # Persist immutable content-addressed submission object in private draft store.
+    val blob_req = ScvDraftBlobRequestV1(
+        repository_id: scope.repository_id,
+        principal_id: scope.principal_id,
+        request_id: _ci_blob_request_id_v1(sub.operation_id),
+        content_sha256: sub.content_sha256,
+        bytes: envelope
+    )
+    match scv_draft_blob_put_v1(root, scope, blob_req):
+        case Ok(_): pass
+        case Err(reason):
+            if reason == "SCV_DRAFT_BLOB_IDEMPOTENCY_CONFLICT":
+                return Err("SCV_CI_INTAKE_CONFLICT")
+            return Err(reason)
+    # Also persist canonical full ScvCiSubmissionV1 record for exact readback.
+    val sub_dir = _ci_store_ensure_dir_v1(root, _ci_scoped_rel_v1(scope, "submissions"))?
+    val sub_path = "{sub_dir}/{intake_id}.sdn"
+    val sub_encoded = text_to_utf8_bytes(scv_ci_submission_encode_v1(sub)?)
+    val sub_present = match path_entry_present(sub_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if not sub_present:
+        _ci_store_write_noreplace_v1(sub_dir, sub_path, sub_encoded)?
+    val receipt = ScvCiIntakeReceiptV1(
+        intake_id: intake_id,
+        operation_id: sub.operation_id,
+        repository_id: sub.repository_id,
+        target_branch: sub.target_branch,
+        pinned_base: sub.pinned_base,
+        tree_sha256: sub.tree_sha256,
+        candidate_id: sub.candidate_id,
+        submitter_id: sub.submitter_id,
+        policy_version: sub.policy_version,
+        content_sha256: sub.content_sha256,
+        state: "received",
+        received_at: now,
+        publication: "not_acceptance"
+    )
+    val receipt_bytes = text_to_utf8_bytes(scv_ci_intake_receipt_encode_v1(receipt)?)
+    _ci_store_write_noreplace_v1(intake_dir, intake_path, receipt_bytes)?
+    val readback = _ci_store_read_bytes_v1(intake_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_intake_receipt_decode_v1(readback)
+
+pub fn scv_ci_intake_load_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        operation_id: text) -> Result<ScvCiIntakeReceiptV1, text>:
+    _ci_scope_read_ok_v1(scope)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val intake_id = scv_ci_intake_id_v1(scope.repository_id, scope.principal_id, operation_id)
+    if intake_id == "":
+        return Err("SCV_CI_SUBMISSION_ID")
+    val path = "{root}/{_ci_scoped_rel_v1(scope, "intakes")}/{intake_id}.sdn"
+    val bytes = _ci_store_read_bytes_v1(path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_intake_receipt_decode_v1(bytes)
+
+pub fn scv_ci_intake_load_verified_submission_v1(store_root: text,
+        scope: ScvDraftBlobAdmittedScopeV1,
+        operation_id: text) -> Result<ScvCiSubmissionV1, text>:
+    val intake = scv_ci_intake_load_v1(store_root, scope, operation_id)?
+    val root = _ci_store_root_check_v1(store_root)?
+    # Verify immutable content-addressed object exists and matches digest.
+    val blob_bytes = match scv_draft_blob_get_v1(root, scope, intake.content_sha256):
+        case Ok(value): value
+        case Err(_): return Err("SCV_CI_MISSING_OBJECT")
+    if sha256_u8_hex(blob_bytes) != intake.content_sha256:
+        return Err("SCV_CI_MISSING_OBJECT")
+    val sub_path = "{root}/{_ci_scoped_rel_v1(scope, "submissions")}/{intake.intake_id}.sdn"
+    val sub_bytes = match _ci_store_read_bytes_v1(sub_path, SCV_CI_MAX_ENVELOPE_BYTES_V1):
+        case Ok(value): value
+        case Err(_): return Err("SCV_CI_MISSING_OBJECT")
+    val sub = scv_ci_submission_decode_v1(sub_bytes)?
+    val recomputed_envelope = scv_ci_submission_envelope_bytes_v1(sub)?
+    if recomputed_envelope != blob_bytes or
+       sha256_u8_hex(recomputed_envelope) != intake.content_sha256 or
+       scv_ci_tree_digest_v1(sub.files)? != intake.tree_sha256 or
+       sub.operation_id != intake.operation_id or
+       sub.repository_id != intake.repository_id or
+       sub.target_branch != intake.target_branch or
+       sub.pinned_base != intake.pinned_base or
+       sub.candidate_id != intake.candidate_id or
+       sub.submitter_id != intake.submitter_id or
+       sub.policy_version != intake.policy_version:
+        return Err("SCV_CI_INTAKE_OBJECT_MISMATCH")
+    Ok(sub)
+
+# --- Step 4: Durable CI run and approval receipts ---
+
+pub fn scv_ci_run_receipt_save_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        receipt: ScvCiRunReceiptV1) -> Result<ScvCiRunReceiptV1, text>:
+    _ci_scope_write_ok_v1(scope, receipt.repository_id, scope.principal_id)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val expected_intake = scv_ci_intake_id_v1(scope.repository_id, scope.principal_id, receipt.operation_id)
+    if expected_intake == "" or receipt.intake_id != expected_intake:
+        return Err("SCV_CI_RUN_INVALID")
+    val runs_dir = _ci_store_ensure_dir_v1(root, _ci_scoped_rel_v1(scope, "runs"))?
+    val run_path = "{runs_dir}/{receipt.intake_id}.sdn"
+    val encoded = text_to_utf8_bytes(scv_ci_run_receipt_encode_v1(receipt)?)
+    val present = match path_entry_present(run_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if present:
+        val existing_bytes = _ci_store_read_bytes_v1(run_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+        val existing = scv_ci_run_receipt_decode_v1(existing_bytes)?
+        if existing.run_id != receipt.run_id or existing.result != receipt.result or
+           existing.test_evidence_sha256 != receipt.test_evidence_sha256:
+            return Err("SCV_CI_RUN_CONFLICT")
+        return Ok(existing)
+    _ci_store_write_noreplace_v1(runs_dir, run_path, encoded)?
+    val readback = _ci_store_read_bytes_v1(run_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_run_receipt_decode_v1(readback)
+
+pub fn scv_ci_run_receipt_load_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        operation_id: text) -> Result<ScvCiRunReceiptV1, text>:
+    _ci_scope_read_ok_v1(scope)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val intake_id = scv_ci_intake_id_v1(scope.repository_id, scope.principal_id, operation_id)
+    if intake_id == "":
+        return Err("SCV_CI_SUBMISSION_ID")
+    val path = "{root}/{_ci_scoped_rel_v1(scope, "runs")}/{intake_id}.sdn"
+    val bytes = _ci_store_read_bytes_v1(path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_run_receipt_decode_v1(bytes)
+
+@allow(primitive_api)  # approval timestamps and trusted approver list
+pub fn scv_ci_approval_grant_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        intake: ScvCiIntakeReceiptV1, ci_run: ScvCiRunReceiptV1,
+        approver_id: text, grant_source: text, approved_at: i64, expires_at: i64,
+        trusted_approvers: [text]) -> Result<ScvCiApprovalReceiptV1, text>:
+    _ci_scope_write_ok_v1(scope, intake.repository_id, scope.principal_id)?
+    if intake.state != "received":
+        return Err("SCV_CI_APPROVAL_TUPLE_MISMATCH")
+    if ci_run.result != "passed" or not ci_run.unit_passed or
+       not ci_run.integration_passed or not ci_run.build_passed:
+        return Err("SCV_CI_APPROVAL_CI_NOT_PASSED")
+    if ci_run.intake_id != intake.intake_id or
+       ci_run.operation_id != intake.operation_id or
+       ci_run.repository_id != intake.repository_id or
+       ci_run.target_branch != intake.target_branch or
+       ci_run.pinned_base != intake.pinned_base or
+       ci_run.tree_sha256 != intake.tree_sha256 or
+       ci_run.candidate_id != intake.candidate_id or
+       ci_run.policy_version != intake.policy_version or
+       not scv_ci_hex_valid_v1(ci_run.test_evidence_sha256, 64):
+        return Err("SCV_CI_APPROVAL_TUPLE_MISMATCH")
+    if not scv_ci_id_valid_v1(approver_id):
+        return Err("SCV_CI_APPROVER_UNTRUSTED")
+    if not ["trusted_approver", "repository_rule"].contains(grant_source):
+        return Err("SCV_CI_APPROVER_UNTRUSTED")
+    if grant_source == "trusted_approver":
+        if trusted_approvers.len() == 0 or not trusted_approvers.contains(approver_id):
+            return Err("SCV_CI_APPROVER_UNTRUSTED")
+    if approved_at < ci_run.checked_at or (expires_at > 0 and expires_at <= approved_at):
+        return Err("SCV_CI_APPROVAL_CLOCK")
+    val root = _ci_store_root_check_v1(store_root)?
+    val approval_id = scv_ci_approval_id_v1(intake.intake_id, ci_run.run_id, approver_id, approved_at)
+    val receipt = ScvCiApprovalReceiptV1(
+        approval_id: approval_id,
+        intake_id: intake.intake_id,
+        operation_id: intake.operation_id,
+        repository_id: intake.repository_id,
+        target_branch: intake.target_branch,
+        pinned_base: intake.pinned_base,
+        tree_sha256: intake.tree_sha256,
+        candidate_id: intake.candidate_id,
+        content_sha256: intake.content_sha256,
+        ci_run_id: ci_run.run_id,
+        ci_evidence_sha256: ci_run.test_evidence_sha256,
+        policy_version: intake.policy_version,
+        approver_id: approver_id,
+        grant_source: grant_source,
+        approved_at: approved_at,
+        expires_at: expires_at,
+        publication: "not_acceptance"
+    )
+    val approvals_dir = _ci_store_ensure_dir_v1(root, _ci_scoped_rel_v1(scope, "approvals"))?
+    val approval_path = "{approvals_dir}/{intake.intake_id}.sdn"
+    val encoded = text_to_utf8_bytes(scv_ci_approval_receipt_encode_v1(receipt)?)
+    val present = match path_entry_present(approval_path):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_STORE_SCOPE")
+    if present:
+        val existing_bytes = _ci_store_read_bytes_v1(approval_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+        val existing = scv_ci_approval_receipt_decode_v1(existing_bytes)?
+        if existing.approval_id != receipt.approval_id or existing.ci_run_id != receipt.ci_run_id or
+           existing.content_sha256 != receipt.content_sha256:
+            return Err("SCV_CI_APPROVAL_CONFLICT")
+        return Ok(existing)
+    _ci_store_write_noreplace_v1(approvals_dir, approval_path, encoded)?
+    val readback = _ci_store_read_bytes_v1(approval_path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_approval_receipt_decode_v1(readback)
+
+pub fn scv_ci_approval_load_v1(store_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        operation_id: text) -> Result<ScvCiApprovalReceiptV1, text>:
+    _ci_scope_read_ok_v1(scope)?
+    val root = _ci_store_root_check_v1(store_root)?
+    val intake_id = scv_ci_intake_id_v1(scope.repository_id, scope.principal_id, operation_id)
+    if intake_id == "":
+        return Err("SCV_CI_SUBMISSION_ID")
+    val path = "{root}/{_ci_scoped_rel_v1(scope, "approvals")}/{intake_id}.sdn"
+    val bytes = _ci_store_read_bytes_v1(path, SCV_CI_RECORD_MAX_BYTES_V1)?
+    scv_ci_approval_receipt_decode_v1(bytes)
+
+@allow(primitive_api)  # upstream reachability flag and epoch timestamp
+pub fn scv_ci_status_load_v1(local_store_root: text, a_store_root: text,
+        queue_source_root: text, scope: ScvDraftBlobAdmittedScopeV1,
+        operation_id: text, upstream_reachable: bool,
+        now: i64) -> Result<ScvCiPipelineStatusV1, text>:
+    val local_pending: ScvCiLocalPendingV1? = if local_store_root != "":
+        match scv_ci_local_pending_load_v1(local_store_root, operation_id):
+            case Ok(v): Some(v)
+            case Err(_): None
+    else:
+        None
+    val intake: ScvCiIntakeReceiptV1? = if a_store_root != "":
+        match scv_ci_intake_load_v1(a_store_root, scope, operation_id):
+            case Ok(v): Some(v)
+            case Err(_): None
+    else:
+        None
+    val ci_run: ScvCiRunReceiptV1? = if a_store_root != "":
+        match scv_ci_run_receipt_load_v1(a_store_root, scope, operation_id):
+            case Ok(v): Some(v)
+            case Err(_): None
+    else:
+        None
+    val approval: ScvCiApprovalReceiptV1? = if a_store_root != "":
+        match scv_ci_approval_load_v1(a_store_root, scope, operation_id):
+            case Ok(v): Some(v)
+            case Err(_): None
+    else:
+        None
+    var queue_state = ""
+    if queue_source_root != "":
+        match scv_gateway_queue_store_open_v1(queue_source_root):
+            case Ok(view):
+                for job in view.queue.jobs:
+                    if job.repository_id == scope.repository_id and
+                       job.principal_id == scope.principal_id and
+                       job.request_id == operation_id:
+                        queue_state = job.state
+            case Err(_): pass
+    Ok(scv_ci_pipeline_status_project_v1(operation_id, scope.repository_id,
+        local_pending, intake, ci_run, approval, queue_state, upstream_reachable, now))
+
+# --- Offline restore and verification into an isolated root (Section 5 / G07) ---
+
+@allow(primitive_api)  # offline restore epoch timestamp
+pub fn scv_ci_store_restore_isolated_v1(src_store_root: text, dst_store_root: text,
+        src_queue_root: text, dst_queue_root: text,
+        scope: ScvDraftBlobAdmittedScopeV1, operation_id: text,
+        now: i64) -> Result<ScvCiPipelineStatusV1, text>:
+    _ci_scope_read_ok_v1(scope)?
+    val src_root = _ci_store_root_check_v1(src_store_root)?
+    val dst_root = _ci_store_root_check_v1(dst_store_root)?
+    if src_root == dst_root:
+        return Err("SCV_CI_RESTORE_SAME_ROOT")
+    val intake = scv_ci_intake_load_v1(src_root, scope, operation_id)?
+    val sub = scv_ci_intake_load_verified_submission_v1(src_root, scope, operation_id)?
+    val restored_intake = scv_ci_intake_admit_v1(dst_root, scope, sub, sub.policy_version, intake.received_at)?
+    if restored_intake.intake_id != intake.intake_id or
+       restored_intake.content_sha256 != intake.content_sha256 or
+       restored_intake.tree_sha256 != intake.tree_sha256:
+        return Err("SCV_CI_RESTORE_MISMATCH")
+    match scv_ci_run_receipt_load_v1(src_root, scope, operation_id):
+        case Ok(run_rec):
+            scv_ci_run_receipt_save_v1(dst_root, scope, run_rec)?
+        case Err(_): pass
+    match scv_ci_approval_load_v1(src_root, scope, operation_id):
+        case Ok(app_rec):
+            val app_dir = _ci_store_ensure_dir_v1(dst_root, _ci_scoped_rel_v1(scope, "approvals"))?
+            val app_path = "{app_dir}/{app_rec.intake_id}.sdn"
+            val app_bytes = text_to_utf8_bytes(scv_ci_approval_receipt_encode_v1(app_rec)?)
+            val present = match path_entry_present(app_path):
+                case Ok(v): v
+                case Err(_): return Err("SCV_CI_STORE_SCOPE")
+            if not present:
+                _ci_store_write_noreplace_v1(app_dir, app_path, app_bytes)?
+        case Err(_): pass
+    if src_queue_root != "" and dst_queue_root != "":
+        val src_q_root = _ci_store_root_check_v1(src_queue_root)?
+        val dst_q_root = _ci_store_root_check_v1(dst_queue_root)?
+        if src_q_root == dst_q_root:
+            return Err("SCV_CI_RESTORE_SAME_ROOT")
+        val src_q = scv_gateway_queue_store_open_v1(src_q_root)?
+        val dst_q = scv_gateway_queue_store_open_v1(dst_q_root)?
+        val encoded = scv_gateway_queue_encode_v1(src_q.queue)?
+        val committed = db_store_commit_strict(dst_q_root, dst_q.head,
+            sha256_text(encoded), encoded, QUEUE_CHANNEL_V1)
+        if committed.code != "ok":
+            return Err(committed.code)
+        val reopened_q = scv_gateway_queue_store_open_v1(dst_q_root)?
+        if scv_gateway_queue_encode_v1(reopened_q.queue)? != encoded:
+            return Err("SCV_CI_RESTORE_QUEUE_MISMATCH")
+    # Re-verify restored submission closure from destination store.
+    val verified = scv_ci_intake_load_verified_submission_v1(dst_root, scope, operation_id)?
+    if verified.content_sha256 != intake.content_sha256 or verified.tree_sha256 != intake.tree_sha256:
+        return Err("SCV_CI_RESTORE_MISMATCH")
+    scv_ci_status_load_v1("", dst_root, dst_queue_root, scope, operation_id, false, now)
+
+# Publication-time CI and approval gate check against durable store receipts.
+@allow(primitive_api)  # publication-time gate checks exact tuple and epoch expiry clock
+pub fn scv_ci_verify_release_gate_from_store_v1(store_root: text,
+        scope: ScvDraftBlobAdmittedScopeV1, request_id: text,
+        expected_repo: text, expected_branch: text, expected_base: text,
+        files: [DbGitCandidateFile], expected_candidate: text,
+        expected_policy_version: text, trusted_approvers: [text],
+        now: i64) -> Result<bool, text>:
+    val intake = match scv_ci_intake_load_v1(store_root, scope, request_id):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_GATE_MISSING")
+    val ci_run = match scv_ci_run_receipt_load_v1(store_root, scope, request_id):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_GATE_MISSING")
+    val approval = match scv_ci_approval_load_v1(store_root, scope, request_id):
+        case Ok(v): v
+        case Err(_): return Err("SCV_CI_GATE_MISSING")
+    val tree_sha256 = scv_ci_tree_digest_v1(files)?
+    scv_ci_release_gate_verify_v1(intake, ci_run, approval, expected_repo,
+        expected_branch, expected_base, tree_sha256, expected_candidate,
+        expected_policy_version, trusted_approvers, now)
+
+export scv_ci_local_pending_save_v1, scv_ci_local_pending_load_v1, scv_ci_local_submission_load_v1
+export scv_ci_intake_admit_v1, scv_ci_intake_load_v1, scv_ci_intake_load_verified_submission_v1
+export scv_ci_run_receipt_save_v1, scv_ci_run_receipt_load_v1
+export scv_ci_approval_grant_v1, scv_ci_approval_load_v1
+export scv_ci_status_load_v1, scv_ci_store_restore_isolated_v1
+export scv_ci_verify_release_gate_from_store_v1

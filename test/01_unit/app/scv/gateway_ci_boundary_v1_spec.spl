@@ -1,0 +1,236 @@
+# @req REQ-SCV-CI-BOUNDARY-001 REQ-SCV-CI-BOUNDARY-002 REQ-SCV-CI-BOUNDARY-003
+use std.spec.{describe, it, expect, step}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_ci_boundary_v1.{
+    ScvCiRunLimitsV1, ScvCiLocalPendingV1, ScvCiIntakeReceiptV1,
+    ScvCiRunReceiptV1, ScvCiApprovalReceiptV1,
+    scv_ci_tree_digest_v1, scv_ci_intake_id_v1, scv_ci_run_id_v1, scv_ci_approval_id_v1,
+    scv_ci_submission_build_v1, scv_ci_submission_validate_v1,
+    scv_ci_submission_encode_v1, scv_ci_submission_decode_v1,
+    scv_ci_limits_validate_v1, scv_ci_release_gate_verify_v1,
+    scv_ci_reconnect_auto_push_allowed_v1, scv_ci_pipeline_status_project_v1,
+    scv_ci_pipeline_status_encode_v1, scv_ci_pipeline_status_decode_v1
+}
+use app.scv.gateway_ci_runner_v1.{scv_ci_denied_env_keys_v1, scv_ci_isolated_env_v1}
+use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_parse_v2}
+use std.common.crypto.sha256.{sha256_text}
+
+fn _ci_unit_files() -> [DbGitCandidateFile]:
+    [
+        DbGitCandidateFile(path: "src/b.spl", content: "fn b() -> i64: 2\n"),
+        DbGitCandidateFile(path: "src/a.spl", content: "fn a() -> i64: 1\n")
+    ]
+
+fn _ci_unit_base_config() -> text:
+    "version: 2\nrepository: repo-42\nlisten_host: 127.0.0.1\nlisten_port: 24321\n" +
+    "bearer_token_env: SCV_GATEWAY_TOKEN\ngithub_host: github.com\ngithub_owner: simple-org\n" +
+    "github_repository: simple-repo\ngithub_repository_id: \"4242\"\n" +
+    "remote: \"https://github.com/simple-org/simple-repo\"\nsource_root: /srv/scv/repository\n" +
+    "scratch_parent: /var/tmp/scv-publish\noutbox_root: /var/lib/scv/publish-outbox\n" +
+    "principal_id: scv-service\nbase_ref: refs/heads/main\n" +
+    "allow_prepare: true\nallow_reconcile: true\nallow_topic_publish: false\n"
+
+fn _ci_unit_tuple() -> (ScvCiIntakeReceiptV1, ScvCiRunReceiptV1, ScvCiApprovalReceiptV1):
+    val base = "1111111111111111111111111111111111111111"
+    val cand = "2222222222222222222222222222222222222222"
+    val sub = scv_ci_submission_build_v1("op-1", "repo-42", "refs/heads/main",
+        base, cand, "dev-1", "pol-v1", _ci_unit_files(), 100).unwrap()
+    val intake_id = scv_ci_intake_id_v1(sub.repository_id, sub.submitter_id, sub.operation_id)
+    val intake = ScvCiIntakeReceiptV1(
+        intake_id: intake_id, operation_id: sub.operation_id,
+        repository_id: sub.repository_id, target_branch: sub.target_branch,
+        pinned_base: base, tree_sha256: sub.tree_sha256, candidate_id: cand,
+        submitter_id: sub.submitter_id, policy_version: "pol-v1",
+        content_sha256: sub.content_sha256, state: "received",
+        received_at: 101, publication: "not_acceptance"
+    )
+    val ev = sha256_text("evidence-1")
+    val run_id = scv_ci_run_id_v1(intake_id, sub.tree_sha256, base, "simple-1.0", "sha256:img", "pol-v1", 102)
+    val ci_run = ScvCiRunReceiptV1(
+        run_id: run_id, intake_id: intake_id, operation_id: sub.operation_id,
+        repository_id: sub.repository_id, target_branch: sub.target_branch,
+        pinned_base: base, tree_sha256: sub.tree_sha256, candidate_id: cand,
+        toolchain: "simple-1.0", image_digest: "sha256:img", policy_version: "pol-v1",
+        result: "passed", unit_passed: true, integration_passed: true, build_passed: true,
+        test_evidence_sha256: ev, checked_at: 102, publication: "not_acceptance"
+    )
+    val app_id = scv_ci_approval_id_v1(intake_id, run_id, "approver-1", 103)
+    val approval = ScvCiApprovalReceiptV1(
+        approval_id: app_id, intake_id: intake_id, operation_id: sub.operation_id,
+        repository_id: sub.repository_id, target_branch: sub.target_branch,
+        pinned_base: base, tree_sha256: sub.tree_sha256, candidate_id: cand,
+        content_sha256: sub.content_sha256, ci_run_id: run_id, ci_evidence_sha256: ev,
+        policy_version: "pol-v1", approver_id: "approver-1",
+        grant_source: "trusted_approver", approved_at: 103, expires_at: 200,
+        publication: "not_acceptance"
+    )
+    (intake, ci_run, approval)
+
+describe "SCV CI boundary pure model and policy v1":
+    it "computes order-independent tree digests and rejects unsafe or colliding paths":
+        step("Verify identical digest regardless of input file order")
+        val a = scv_ci_tree_digest_v1(_ci_unit_files()).unwrap()
+        val b = scv_ci_tree_digest_v1([
+            DbGitCandidateFile(path: "src/a.spl", content: "fn a() -> i64: 1\n"),
+            DbGitCandidateFile(path: "src/b.spl", content: "fn b() -> i64: 2\n")
+        ]).unwrap()
+        expect(a).to_equal(b)
+        expect(a.len()).to_equal(64)
+
+        step("Reject traversal, .git, absolute paths, and case/parent collisions")
+        expect(scv_ci_tree_digest_v1([DbGitCandidateFile(path: "../evil.spl", content: "x")]).is_err()).to_equal(true)
+        expect(scv_ci_tree_digest_v1([DbGitCandidateFile(path: ".git/config", content: "x")]).is_err()).to_equal(true)
+        expect(scv_ci_tree_digest_v1([DbGitCandidateFile(path: "/etc/passwd", content: "x")]).is_err()).to_equal(true)
+        expect(scv_ci_tree_digest_v1([
+            DbGitCandidateFile(path: "src/A.spl", content: "1"),
+            DbGitCandidateFile(path: "src/a.spl", content: "2")
+        ]).is_err()).to_equal(true)
+        expect(scv_ci_tree_digest_v1([
+            DbGitCandidateFile(path: "src", content: "1"),
+            DbGitCandidateFile(path: "src/a.spl", content: "2")
+        ]).is_err()).to_equal(true)
+
+    it "builds deterministic content digests across retries and round-trips canonical SDN":
+        val base = "1111111111111111111111111111111111111111"
+        val cand = "2222222222222222222222222222222222222222"
+        val sub1 = scv_ci_submission_build_v1("op-1", "repo-42", "refs/heads/main",
+            base, cand, "dev-1", "pol-v1", _ci_unit_files(), 100).unwrap()
+        val sub2 = scv_ci_submission_build_v1("op-1", "repo-42", "refs/heads/main",
+            base, cand, "dev-1", "pol-v1", _ci_unit_files(), 999).unwrap()
+        expect(sub1.content_sha256).to_equal(sub2.content_sha256)
+        expect(sub1.tree_sha256).to_equal(sub2.tree_sha256)
+        expect(scv_ci_submission_validate_v1(sub1).is_ok()).to_equal(true)
+        val wire = scv_ci_submission_encode_v1(sub1).unwrap()
+        val decoded = scv_ci_submission_decode_v1(wire.bytes()).unwrap()
+        expect(decoded.content_sha256).to_equal(sub1.content_sha256)
+        expect(decoded.files.len()).to_equal(2)
+        var tampered = sub1
+        tampered.files = [DbGitCandidateFile(path: "src/a.spl", content: "tampered")]
+        expect(scv_ci_submission_validate_v1(tampered).is_err()).to_equal(true)
+
+    it "enforces release gate on exact tuple, passing CI, trusted approver, and expiry":
+        val (intake, ci_run, approval) = _ci_unit_tuple()
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base, intake.tree_sha256,
+            intake.candidate_id, "pol-v1", ["approver-1"], 150).is_ok()).to_equal(true)
+
+        var failed_ci = ci_run
+        failed_ci.result = "failed"
+        failed_ci.unit_passed = false
+        expect(scv_ci_release_gate_verify_v1(intake, failed_ci, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base, intake.tree_sha256,
+            intake.candidate_id, "pol-v1", ["approver-1"], 150).unwrap_err()).to_equal("SCV_CI_GATE_CI_FAILED")
+
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", "3333333333333333333333333333333333333333",
+            intake.tree_sha256, intake.candidate_id, "pol-v1", ["approver-1"], 150).unwrap_err()).to_equal("SCV_CI_GATE_BASE_MISMATCH")
+
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base,
+            sha256_text("other-tree"), intake.candidate_id, "pol-v1", ["approver-1"], 150).unwrap_err()).to_equal("SCV_CI_GATE_TREE_MISMATCH")
+
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base, intake.tree_sha256,
+            "4444444444444444444444444444444444444444", "pol-v1", ["approver-1"], 150).unwrap_err()).to_equal("SCV_CI_GATE_CANDIDATE_MISMATCH")
+
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base, intake.tree_sha256,
+            intake.candidate_id, "pol-v2", ["approver-1"], 150).unwrap_err()).to_equal("SCV_CI_GATE_POLICY_MISMATCH")
+
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base, intake.tree_sha256,
+            intake.candidate_id, "pol-v1", ["other-approver"], 150).unwrap_err()).to_equal("SCV_CI_GATE_APPROVER_UNTRUSTED")
+
+        expect(scv_ci_release_gate_verify_v1(intake, ci_run, approval,
+            "repo-42", "refs/heads/main", intake.pinned_base, intake.tree_sha256,
+            intake.candidate_id, "pol-v1", ["approver-1"], 200).unwrap_err()).to_equal("SCV_CI_GATE_APPROVAL_STALE")
+
+    it "prevents implicit reconnect auto-push unless explicitly submitted under matching policy and destination":
+        val base_pending = ScvCiLocalPendingV1(
+            operation_id: "op-1", repository_id: "repo-42",
+            target_branch: "refs/heads/main",
+            pinned_base: "1111111111111111111111111111111111111111",
+            tree_sha256: sha256_text("tree"),
+            candidate_id: "2222222222222222222222222222222222222222",
+            submitter_id: "dev-1", policy_version: "pol-v1",
+            content_sha256: sha256_text("content"),
+            destination: "scv.server.home.arpa",
+            explicit_submit: true, state: "pending_upload", saved_at: 100
+        )
+        expect(scv_ci_reconnect_auto_push_allowed_v1(base_pending, "pol-v1", "scv.server.home.arpa")).to_equal(true)
+        var implicit = base_pending
+        implicit.explicit_submit = false
+        expect(scv_ci_reconnect_auto_push_allowed_v1(implicit, "pol-v1", "scv.server.home.arpa")).to_equal(false)
+        expect(scv_ci_reconnect_auto_push_allowed_v1(base_pending, "pol-v2", "scv.server.home.arpa")).to_equal(false)
+        expect(scv_ci_reconnect_auto_push_allowed_v1(base_pending, "pol-v1", "other.server.home.arpa")).to_equal(false)
+
+    it "projects independent five-stage status and handles outage, moved base, and stale approval":
+        val (intake, ci_run, approval) = _ci_unit_tuple()
+        val offline_q = scv_ci_pipeline_status_project_v1("op-1", "repo-42",
+            None, Some(intake), Some(ci_run), Some(approval), "queued", false, 150)
+        expect(offline_q.received_by_a).to_equal("received")
+        expect(offline_q.ci).to_equal("passed")
+        expect(offline_q.approved).to_equal("approved")
+        expect(offline_q.github).to_equal("delayed")
+        expect(offline_q.publication).to_equal("not_acceptance")
+
+        val moved = scv_ci_pipeline_status_project_v1("op-1", "repo-42",
+            None, Some(intake), Some(ci_run), Some(approval), "base_conflict", true, 150)
+        expect(moved.github).to_equal("base_moved_review")
+        expect(moved.publication).to_equal("not_acceptance")
+
+        val stale = scv_ci_pipeline_status_project_v1("op-1", "repo-42",
+            None, Some(intake), Some(ci_run), Some(approval), "published", true, 250)
+        expect(stale.approved).to_equal("stale")
+        expect(stale.github).to_equal("published")
+        expect(stale.publication).to_equal("verified_published")
+
+        val wire = scv_ci_pipeline_status_encode_v1(offline_q)
+        val decoded = scv_ci_pipeline_status_decode_v1(wire.bytes()).unwrap()
+        expect(decoded.github).to_equal("delayed")
+
+    it "sanitizes isolated CI environment and rejects untrusted PR or unrestricted egress":
+        val env_pairs = scv_ci_isolated_env_v1("/tmp/ws-test")
+        for denied in scv_ci_denied_env_keys_v1():
+            for entry in env_pairs:
+                expect(entry.starts_with(denied + "=")).to_equal(false)
+
+        val good = ScvCiRunLimitsV1(timeout_ms: 30000, max_output_bytes: 65536,
+            max_files: 64, max_total_bytes: 1048576,
+            deny_network_egress: true, allow_untrusted_pr: false)
+        expect(scv_ci_limits_validate_v1(good).is_ok()).to_equal(true)
+        var untrusted = good
+        untrusted.allow_untrusted_pr = true
+        expect(scv_ci_limits_validate_v1(untrusted).unwrap_err()).to_equal("SCV_CI_UNTRUSTED_PR_DENIED")
+        var egress = good
+        egress.deny_network_egress = false
+        expect(scv_ci_limits_validate_v1(egress).unwrap_err()).to_equal("SCV_CI_EGRESS_POLICY_DENIED")
+
+    it "parses split enqueue/publish and CI gate policy fields with backward compatibility":
+        val legacy = scv_gateway_publish_config_parse_v2(_ci_unit_base_config().bytes()).unwrap()
+        expect(legacy.policy.allow_topic_enqueue).to_equal(false)
+        expect(legacy.policy.require_ci_approval).to_equal(false)
+        expect(legacy.policy.ci_policy_version).to_equal("")
+        expect(legacy.policy.release_principal_id).to_equal("")
+        expect(legacy.policy.trusted_approvers.len()).to_equal(0)
+
+        val enqueue_only = _ci_unit_base_config()
+            .replace("allow_prepare: true", "allow_prepare: false")
+            .replace("allow_reconcile: true", "allow_reconcile: false") +
+            "allow_topic_enqueue: true\n"
+        val parsed_enq = scv_gateway_publish_config_parse_v2(enqueue_only.bytes()).unwrap()
+        expect(parsed_enq.policy.allow_topic_enqueue).to_equal(true)
+        expect(parsed_enq.policy.allow_topic_publish).to_equal(false)
+
+        val with_ci = _ci_unit_base_config() +
+            "allow_topic_enqueue: true\nrequire_ci_approval: true\n" +
+            "ci_policy_version: pol-v1\nrelease_principal_id: scv-release\n" +
+            "trusted_approvers: [approver-1, approver-2]\n"
+        val parsed_ci = scv_gateway_publish_config_parse_v2(with_ci.bytes()).unwrap()
+        expect(parsed_ci.policy.require_ci_approval).to_equal(true)
+        expect(parsed_ci.policy.ci_policy_version).to_equal("pol-v1")
+        expect(parsed_ci.policy.release_principal_id).to_equal("scv-release")
+        expect(parsed_ci.policy.trusted_approvers.len()).to_equal(2)
+
+        val missing_ver = _ci_unit_base_config() + "require_ci_approval: true\n"
+        expect(scv_gateway_publish_config_parse_v2(missing_ver.bytes()).is_err()).to_equal(true)

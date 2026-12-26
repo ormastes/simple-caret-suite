@@ -1,0 +1,251 @@
+# Isolated disposable-workspace CI runner for SCV CI boundary (Section 5).
+# Materializes an intake submission's exact tree, verifies its digest against
+# the admitted intake before execution, runs unit/integration/build stages
+# under a minimal stripped environment with zero GitHub credentials, service
+# sockets, or management keys, always cleans up the workspace, and records a
+# canonical ScvCiRunReceiptV1. Runs independently of the orchestrator.
+use app.io.mod.{dir_create, dir_remove_all, file_write_bytes,
+    file_read_regular_no_follow_bounded, process_run_bounded,
+    process_bounded_timed_out}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_identity_contains}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_draft_store_v1.{ScvDraftBlobAdmittedScopeV1}
+use app.scv.gateway_ci_boundary_v1.{
+    ScvCiRunLimitsV1, ScvCiRunReceiptV1,
+    scv_ci_limits_validate_v1, scv_ci_tree_digest_v1, scv_ci_run_id_v1
+}
+use app.scv.gateway_ci_store_v1.{
+    scv_ci_intake_load_v1, scv_ci_intake_load_verified_submission_v1,
+    scv_ci_run_receipt_save_v1
+}
+
+@allow(primitive_api)  # bounded process exit status and timeout flag
+pub struct ScvCiStageOutcomeV1:
+    stage: text
+    exit_code: i64
+    output_sha256: text
+    timed_out: bool
+
+pub struct ScvCiCheckSpecV1:
+    toolchain: text
+    image_digest: text
+    unit_cmd: [text]
+    integration_cmd: [text]
+    build_cmd: [text]
+
+pub struct ScvCiCheckExecutorV1:
+    # Receives (workspace_path, stage_name, argv, env_pairs, limits).
+    run_stage: fn(text, text, [text], [text], ScvCiRunLimitsV1) -> Result<ScvCiStageOutcomeV1, text>
+
+pub fn scv_ci_denied_env_keys_v1() -> [text]:
+    [
+        "GH_TOKEN", "GITHUB_TOKEN", "SCV_GITHUB_TOKEN", "SCV_GATEWAY_TOKEN", "SCV_PUBLISH_TOKEN",
+        "SSH_AUTH_SOCK", "SSH_AGENT_PID", "MANAGEMENT_KEY", "SSH_CLIENT", "SSH_CONNECTION",
+        "DOCKER_HOST", "PODMAN_SOCK", "CONTAINER_HOST", "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS", "SMUX_SOCKET", "CARET_RPC_SOCKET", "ORCHESTRATOR_SOCKET",
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+        "GIT_SSH_COMMAND", "GIT_ASKPASS"
+    ]
+
+pub fn scv_ci_isolated_env_v1(workspace: text) -> [text]:
+    [
+        "PATH=/usr/bin:/bin",
+        "HOME=" + workspace + "/.ci-home",
+        "TMPDIR=" + workspace + "/.ci-tmp",
+        "LC_ALL=C",
+        "SCV_CI_ISOLATED=1",
+        "SCV_CI_NO_NETWORK=1",
+        "SCV_CI_WORKSPACE=" + workspace
+    ]
+
+pub fn scv_ci_process_executor_v1() -> ScvCiCheckExecutorV1:
+    ScvCiCheckExecutorV1(run_stage: \workspace, stage, argv, env_pairs, limits:
+        if argv.len() == 0:
+            return Err("SCV_CI_EMPTY_CMD")
+        if not dir_is_real_no_follow(workspace):
+            return Err("SCV_CI_WORKSPACE_SCOPE")
+        var full_args: [text] = ["-i"]
+        for entry in env_pairs:
+            full_args.push(entry)
+        full_args.push("sh")
+        full_args.push("-c")
+        full_args.push("cd \"$SCV_CI_WORKSPACE\" && exec \"$@\"")
+        full_args.push("_")
+        for part in argv:
+            full_args.push(part)
+        val (stdout, stderr, code) = process_run_bounded("env", full_args,
+            limits.timeout_ms, limits.max_output_bytes)
+        val timed_out = process_bounded_timed_out(code, stderr)
+        val digest = sha256_text("scv-ci-stage-out-v1\n{stage}\n{stdout.len()}:{stdout}\n{stderr.len()}:{stderr}\n")
+        Ok(ScvCiStageOutcomeV1(stage: stage, exit_code: code,
+            output_sha256: digest, timed_out: timed_out))
+    )
+
+fn _ci_ensure_parent_dirs_v1(workspace: text, rel_path: text) -> Result<bool, text>:
+    val ws_id = path_final_existing(workspace)?
+    val parts = rel_path.split("/")
+    var cur = workspace
+    var idx = 0
+    while idx < parts.len() - 1:
+        val seg = parts[idx]
+        if seg == "" or seg == "." or seg == ".." or seg.contains("\\"):
+            return Err("SCV_CI_MATERIALIZE_PATH")
+        cur = "{cur}/{seg}"
+        if not dir_is_real_no_follow(cur):
+            if not dir_create(cur, false) and not dir_is_real_no_follow(cur):
+                return Err("SCV_CI_MATERIALIZE_DIR")
+        val cur_id = path_final_existing(cur)?
+        if cur_id.path != cur or not path_identity_contains(ws_id, cur_id):
+            return Err("SCV_CI_MATERIALIZE_SCOPE")
+        idx = idx + 1
+    Ok(true)
+
+pub fn scv_ci_materialize_and_verify_tree_v1(workspace: text,
+        expected_tree_sha256: text, files: [DbGitCandidateFile]) -> Result<text, text>:
+    if not dir_is_real_no_follow(workspace):
+        return Err("SCV_CI_WORKSPACE_SCOPE")
+    val ws_id = path_final_existing(workspace)?
+    if ws_id.path != workspace:
+        return Err("SCV_CI_WORKSPACE_SCOPE")
+    for file in files:
+        _ci_ensure_parent_dirs_v1(workspace, file.path)?
+        val dest = "{workspace}/{file.path}"
+        if not file_write_bytes(dest, text_to_utf8_bytes(file.content)):
+            return Err("SCV_CI_MATERIALIZE_WRITE")
+        val dest_id = path_final_existing(dest)?
+        if dest_id.path != dest or not path_identity_contains(ws_id, dest_id):
+            return Err("SCV_CI_MATERIALIZE_SCOPE")
+    var readback: [DbGitCandidateFile] = []
+    for file in files:
+        val dest = "{workspace}/{file.path}"
+        val content = match file_read_regular_no_follow_bounded(dest, 1048576):
+            case Ok(text_val): text_val
+            case Err(_): return Err("SCV_CI_MATERIALIZE_READBACK")
+        readback.push(DbGitCandidateFile(path: file.path, content: content))
+    val actual_digest = scv_ci_tree_digest_v1(readback)?
+    if actual_digest != expected_tree_sha256:
+        return Err("SCV_CI_MATERIALIZED_TREE_MISMATCH")
+    Ok(actual_digest)
+
+fn _ci_evidence_digest_v1(intake_id: text, tree_sha256: text,
+        unit_out: ScvCiStageOutcomeV1, int_out: ScvCiStageOutcomeV1,
+        build_out: ScvCiStageOutcomeV1) -> text:
+    sha256_text(
+        "scv-ci-evidence-v1\n{intake_id}\n{tree_sha256}\n" +
+        "unit:{unit_out.exit_code}:{unit_out.timed_out}:{unit_out.output_sha256}\n" +
+        "integration:{int_out.exit_code}:{int_out.timed_out}:{int_out.output_sha256}\n" +
+        "build:{build_out.exit_code}:{build_out.timed_out}:{build_out.output_sha256}\n"
+    )
+
+@allow(primitive_api)  # isolated CI execution timestamp
+pub fn scv_ci_run_intake_v1(store_root: text, scratch_parent: text,
+        scope: ScvDraftBlobAdmittedScopeV1, operation_id: text,
+        spec: ScvCiCheckSpecV1, limits: ScvCiRunLimitsV1,
+        executor: ScvCiCheckExecutorV1,
+        now: i64) -> Result<ScvCiRunReceiptV1, text>:
+    scv_ci_limits_validate_v1(limits)?
+    if now < 0:
+        return Err("SCV_CI_SUBMISSION_CLOCK")
+    if spec.toolchain == "" or spec.image_digest == "":
+        return Err("SCV_CI_SPEC_INVALID")
+    val intake = scv_ci_intake_load_v1(store_root, scope, operation_id)?
+    val sub = match scv_ci_intake_load_verified_submission_v1(store_root, scope, operation_id):
+        case Ok(value): value
+        case Err(reason):
+            if reason == "SCV_CI_MISSING_OBJECT":
+                val blocked_id = scv_ci_run_id_v1(intake.intake_id, intake.tree_sha256,
+                    intake.pinned_base, spec.toolchain, spec.image_digest,
+                    intake.policy_version, now)
+                val blocked = ScvCiRunReceiptV1(
+                    run_id: blocked_id,
+                    intake_id: intake.intake_id,
+                    operation_id: intake.operation_id,
+                    repository_id: intake.repository_id,
+                    target_branch: intake.target_branch,
+                    pinned_base: intake.pinned_base,
+                    tree_sha256: intake.tree_sha256,
+                    candidate_id: intake.candidate_id,
+                    toolchain: spec.toolchain,
+                    image_digest: spec.image_digest,
+                    policy_version: intake.policy_version,
+                    result: "blocked_missing_object",
+                    unit_passed: false,
+                    integration_passed: false,
+                    build_passed: false,
+                    test_evidence_sha256: "",
+                    checked_at: now,
+                    publication: "not_acceptance"
+                )
+                return scv_ci_run_receipt_save_v1(store_root, scope, blocked)
+            return Err(reason)
+    if sub.files.len() as i64 > limits.max_files:
+        return Err("SCV_CI_FILE_LIMIT")
+    var total_bytes: i64 = 0
+    for f in sub.files:
+        val n = text_to_utf8_bytes(f.content).len() as i64
+        if n > limits.max_total_bytes - total_bytes:
+            return Err("SCV_CI_FILE_QUOTA")
+        total_bytes = total_bytes + n
+    val scratch_id = path_final_existing(scratch_parent)?
+    if scratch_id.path != scratch_parent or not dir_is_real_no_follow(scratch_parent):
+        return Err("SCV_CI_SCRATCH_SCOPE")
+    val workspace = secure_temp_dir_raw(scratch_parent, "scv-ci-ws-")
+    if workspace == "":
+        return Err("SCV_CI_WORKSPACE_CREATE")
+    val mat_res = scv_ci_materialize_and_verify_tree_v1(workspace, intake.tree_sha256, sub.files)
+    match mat_res:
+        case Err(reason):
+            val _ = dir_remove_all(workspace)
+            return Err(reason)
+        case Ok(_): pass
+    val _ = dir_create(workspace + "/.ci-home", false)
+    val _ = dir_create(workspace + "/.ci-tmp", false)
+    val env_pairs = scv_ci_isolated_env_v1(workspace)
+    val run_fn = executor.run_stage
+    val unit_res = run_fn(workspace, "unit", spec.unit_cmd, env_pairs, limits)
+    val int_res = run_fn(workspace, "integration", spec.integration_cmd, env_pairs, limits)
+    val build_res = run_fn(workspace, "build", spec.build_cmd, env_pairs, limits)
+    val _cleaned = dir_remove_all(workspace)
+    val unit_out = unit_res?
+    val int_out = int_res?
+    val build_out = build_res?
+    val unit_ok = unit_out.exit_code == 0 and not unit_out.timed_out
+    val int_ok = int_out.exit_code == 0 and not int_out.timed_out
+    val build_ok = build_out.exit_code == 0 and not build_out.timed_out
+    val overall = if unit_ok and int_ok and build_ok: "passed" else: "failed"
+    val evidence_sha = _ci_evidence_digest_v1(intake.intake_id, intake.tree_sha256,
+        unit_out, int_out, build_out)
+    val run_id = scv_ci_run_id_v1(intake.intake_id, intake.tree_sha256,
+        intake.pinned_base, spec.toolchain, spec.image_digest,
+        intake.policy_version, now)
+    val receipt = ScvCiRunReceiptV1(
+        run_id: run_id,
+        intake_id: intake.intake_id,
+        operation_id: intake.operation_id,
+        repository_id: intake.repository_id,
+        target_branch: intake.target_branch,
+        pinned_base: intake.pinned_base,
+        tree_sha256: intake.tree_sha256,
+        candidate_id: intake.candidate_id,
+        toolchain: spec.toolchain,
+        image_digest: spec.image_digest,
+        policy_version: intake.policy_version,
+        result: overall,
+        unit_passed: unit_ok,
+        integration_passed: int_ok,
+        build_passed: build_ok,
+        test_evidence_sha256: evidence_sha,
+        checked_at: now,
+        publication: "not_acceptance"
+    )
+    scv_ci_run_receipt_save_v1(store_root, scope, receipt)
+
+export ScvCiStageOutcomeV1, ScvCiCheckSpecV1, ScvCiCheckExecutorV1
+export scv_ci_denied_env_keys_v1, scv_ci_isolated_env_v1
+export scv_ci_process_executor_v1, scv_ci_materialize_and_verify_tree_v1
+export scv_ci_run_intake_v1

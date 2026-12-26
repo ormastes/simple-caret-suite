@@ -5,6 +5,7 @@ use app.scv.gateway_config_v1.{scv_gateway_config_load_v1, scv_gateway_bearer_lo
 use app.scv.gateway_service_v1.{scv_gateway_serve_v1, scv_gateway_serve_with_mode_v1, scv_gateway_tls_server_supported_v1}
 use app.scv.gateway_publish_client_v2.{scv_gateway_publish_client_command_v2}
 use app.scv.gateway_publish_commands_v2.{scv_gateway_publish_command_v2}
+use app.scv.gateway_ci_commands_v1.{scv_gateway_ci_command_v1, scv_gateway_ci_command_help_v1}
 use app.scv.gateway_config_v1.{scv_gateway_env_name_valid_v1, scv_gateway_bearer_valid_v1}
 use app.scv.gateway_client_v1.{ScvGatewayClientConfigV1, scv_gateway_client_call_v1}
 use compiler.driver.scv.gateway_protocol_v1.{ScvGatewayRequestV1, scv_gateway_response_encode_v1}
@@ -40,7 +41,7 @@ struct ScvGatewaySnapshotPackageV1:
     objects: Dict<text, [u8]>
 
 fn scv_gateway_command_help_v1() -> text:
-    "scv gateway serve --config <native.sdn> (--development-loopback | --tls-terminated-proxy) --reason <audit reason> (read-only loopback); scv gateway read --endpoint <URI/scv/v1> --repository <logical-id> --method <capabilities|read_ref|read_commit|read_blob> --id <request-id> --token-env <name> [--selector <ref-or-oid>] [--tls-address <IPv4>] [--development-loopback]; scv gateway publish <prepare|reconcile|topic|enqueue|landing-reconcile|queue-status|queue-tick> ...; scv gateway draft serve --config <native.sdn> --development-loopback --reason <audit reason>; scv gateway draft put|get --endpoint <URI/scv/draft/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --file <path>|--digest <sha256> --output <absolute-new-path> [--tls-address <IPv4>] [--development-loopback]; scv gateway snapshot replicate --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-root <frozen-dir> --config-digest <sha256>; scv gateway snapshot fetch --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-id <pin-id> --store-root <private-preprovisioned-dir>"
+    "scv gateway serve --config <native.sdn> (--development-loopback | --tls-terminated-proxy) --reason <audit reason> (read-only loopback); scv gateway read --endpoint <URI/scv/v1> --repository <logical-id> --method <capabilities|read_ref|read_commit|read_blob> --id <request-id> --token-env <name> [--selector <ref-or-oid>] [--tls-address <IPv4>] [--development-loopback]; scv gateway publish <prepare|reconcile|topic|enqueue|landing-reconcile|queue-status|queue-tick> ...; " + scv_gateway_ci_command_help_v1() + "; scv gateway draft serve --config <native.sdn> --development-loopback --reason <audit reason>; scv gateway draft put|get --endpoint <URI/scv/draft/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --file <path>|--digest <sha256> --output <absolute-new-path> [--tls-address <IPv4>] [--development-loopback]; scv gateway snapshot replicate --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-root <frozen-dir> --config-digest <sha256>; scv gateway snapshot fetch --endpoint <URI/scv/snapshot/v1> --repository <id> --principal <id> --request-id <id> --token-env <name> --snapshot-id <pin-id> --store-root <private-preprovisioned-dir>"
 
 fn _gateway_snapshot_provenance_value_v1(lines: [text], index: i64, prefix: text) -> Result<text, text>:
     if index >= lines.len() or not lines[index].starts_with(prefix): return Err("snapshot_provenance_invalid")
@@ -214,6 +215,9 @@ fn scv_gateway_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
             return ScvGatewayCommandResultV1(exit_code: pub_srv.exit_code, output: pub_srv.output)
         val pub_cli = scv_gateway_publish_client_command_v2(args[1:])
         return ScvGatewayCommandResultV1(exit_code: pub_cli.exit_code, output: pub_cli.output)
+    if args[0] == "ci":
+        val ci_res = scv_gateway_ci_command_v1(args[1:])
+        return ScvGatewayCommandResultV1(exit_code: ci_res.exit_code, output: ci_res.output)
     if args[0] == "draft": return scv_gateway_draft_command_v1(args[1:])
     if args[0] == "snapshot": return scv_gateway_snapshot_command_v1(args[1:])
     if args[0] == "read": return scv_gateway_read_command_v1(args[1:])

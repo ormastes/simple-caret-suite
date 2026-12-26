@@ -24,9 +24,11 @@ fn _scv_gateway_publish_fields_v2(value: SdnValue) -> Result<Dict<text, SdnValue
                 "bearer_token_env", "github_host", "github_owner", "github_repository",
                 "github_repository_id", "remote", "source_root", "scratch_parent",
                 "outbox_root", "principal_id", "base_ref", "allow_prepare",
-                "allow_reconcile", "allow_topic_publish", "allow_landing_reconcile",
+                "allow_reconcile", "allow_topic_publish", "allow_topic_enqueue",
+                "allow_landing_reconcile",
                 "allow_landing_observation_write", "landing_request_budget",
-                "allow_overlay_base_tree"]
+                "allow_overlay_base_tree", "require_ci_approval", "ci_policy_version",
+                "release_principal_id", "trusted_approvers"]
             val required = ["version", "repository", "listen_host", "listen_port",
                 "bearer_token_env", "github_host", "github_owner", "github_repository",
                 "github_repository_id", "remote", "source_root", "scratch_parent",
@@ -44,6 +46,25 @@ fn _scv_gateway_publish_optional_bool_v2(fields: Dict<text, SdnValue>,
     if fields.contains_key(key): scv_config_bool_v1(fields[key], key)
     else: Ok(false)
 
+fn _scv_gateway_publish_optional_text_v2(fields: Dict<text, SdnValue>,
+        key: text) -> Result<text, text>:
+    if fields.contains_key(key): scv_config_text_v1(fields[key], key)
+    else: Ok("")
+
+fn _scv_gateway_publish_optional_texts_v2(fields: Dict<text, SdnValue>,
+        key: text) -> Result<[text], text>:
+    if not fields.contains_key(key): return Ok([])
+    match fields[key]:
+        case Array(items):
+            if items.len() > 32: return Err("array_limit: " + key)
+            var out: [text] = []
+            for item in items:
+                val entry = scv_config_text_v1(item, key)?
+                if out.contains(entry): return Err("duplicate_value: " + key)
+                out.push(entry)
+            Ok(out)
+        case _: Err("wrong_type: " + key + " requires array")
+
 fn _scv_gateway_publish_budget_v2(fields: Dict<text, SdnValue>) -> Result<u64, text>:
     if fields.contains_key("landing_request_budget"):
         Ok(scv_config_int_v1(fields["landing_request_budget"], "landing_request_budget", 4, 12)? as u64)
@@ -60,7 +81,7 @@ fn _scv_gateway_publish_host_path_v2(value: text) -> bool:
 
 pub fn scv_gateway_publish_config_parse_v2(bytes: [u8]) -> Result<ScvGatewayPublishConfigV2, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4,
-        max_nodes: 64, max_rows: 0, max_cells: 0, max_columns: 24)
+        max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 32)
     val document = sdn_parse_strict_bytes_v1(bytes, limits)?
     val fields = _scv_gateway_publish_fields_v2(document.value)?
     if scv_config_int_v1(fields["version"], "version", 2, 2)? != 2:
@@ -107,7 +128,12 @@ pub fn scv_gateway_publish_config_parse_v2(bytes: [u8]) -> Result<ScvGatewayPubl
         allow_landing_reconcile: _scv_gateway_publish_optional_bool_v2(fields, "allow_landing_reconcile")?,
         allow_landing_observation_write: _scv_gateway_publish_optional_bool_v2(fields, "allow_landing_observation_write")?,
         landing_request_budget: landing_request_budget,
-        allow_overlay_base_tree: _scv_gateway_publish_optional_bool_v2(fields, "allow_overlay_base_tree")?)
+        allow_overlay_base_tree: _scv_gateway_publish_optional_bool_v2(fields, "allow_overlay_base_tree")?,
+        allow_topic_enqueue: _scv_gateway_publish_optional_bool_v2(fields, "allow_topic_enqueue")?,
+        require_ci_approval: _scv_gateway_publish_optional_bool_v2(fields, "require_ci_approval")?,
+        ci_policy_version: _scv_gateway_publish_optional_text_v2(fields, "ci_policy_version")?,
+        release_principal_id: _scv_gateway_publish_optional_text_v2(fields, "release_principal_id")?,
+        trusted_approvers: _scv_gateway_publish_optional_texts_v2(fields, "trusted_approvers")?)
     scv_gateway_github_publish_policy_validate_v2(policy)?
     Ok(ScvGatewayPublishConfigV2(gateway: gateway, policy: policy))
 

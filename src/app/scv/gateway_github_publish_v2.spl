@@ -42,6 +42,11 @@ pub struct ScvGatewayGithubPublishPolicyV2:
     allow_landing_observation_write: bool
     landing_request_budget: u64
     allow_overlay_base_tree: bool
+    allow_topic_enqueue: bool
+    require_ci_approval: bool
+    ci_policy_version: text
+    release_principal_id: text
+    trusted_approvers: [text]
 
 pub struct ScvGatewayGithubPublishRequestV2:
     repository_id: text
@@ -99,8 +104,20 @@ pub fn scv_gateway_github_publish_policy_validate_v2(policy: ScvGatewayGithubPub
        not policy.base_ref.starts_with("refs/heads/") or policy.base_ref.len() > 512:
         return Err("SCV_GH_PUBLISH_POLICY")
     if not policy.allow_prepare and not policy.allow_reconcile and not policy.allow_topic_publish and
+       not policy.allow_topic_enqueue and
        not policy.allow_landing_reconcile and not policy.allow_landing_observation_write:
         return Err("SCV_GH_PUBLISH_POLICY")
+    if policy.release_principal_id != "" and not _scv_gh_publish_id_v2(policy.release_principal_id):
+        return Err("SCV_GH_PUBLISH_POLICY")
+    if policy.ci_policy_version != "" and not _scv_gh_publish_id_v2(policy.ci_policy_version):
+        return Err("SCV_GH_PUBLISH_POLICY")
+    if policy.require_ci_approval and policy.ci_policy_version == "":
+        return Err("SCV_GH_PUBLISH_POLICY")
+    if policy.trusted_approvers.len() > 32:
+        return Err("SCV_GH_PUBLISH_POLICY")
+    for approver in policy.trusted_approvers:
+        if not _scv_gh_publish_id_v2(approver):
+            return Err("SCV_GH_PUBLISH_POLICY")
     if policy.landing_request_budget < 4u64 or policy.landing_request_budget > 12u64 or
        ((policy.allow_landing_reconcile or policy.allow_landing_observation_write) and
         policy.landing_request_budget < 5u64):
@@ -264,6 +281,22 @@ pub fn scv_gateway_github_publish_candidate_restore_v2(policy: ScvGatewayGithubP
         case Ok(_): pass
     _scv_gh_publish_candidate_v2(policy, request, lease_held)
 
+# Enforce dedicated release identity when configured on host policy.
+pub fn scv_gateway_github_publish_release_identity_ok_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1) -> Result<bool, text>:
+    if policy.release_principal_id != "" and scope.principal_id != policy.release_principal_id:
+        return Err("SCV_GH_PUBLISH_RELEASE_IDENTITY_DENIED")
+    Ok(true)
+
+# Verify an admitted envelope for queue enqueue under the separate
+# allow_topic_enqueue permission (never requires allow_topic_publish).
+pub fn scv_gateway_github_publish_enqueue_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        expected_content_sha256: text) -> Result<ScvGatewayGithubPublishResultV2, text>:
+    _scv_gh_publish_scope_v2(policy, scope, request, true)?
+    if not policy.allow_topic_enqueue: return Err("SCV_GH_PUBLISH_TOPIC_ENQUEUE_DENIED")
+    _scv_gh_publish_outbox_identity_checked_v2(policy, scope, request, expected_content_sha256, true)
+
 # Verify an admitted envelope without fetching or mutating an upstream ref.
 # The durable queue stores only this exact prepared identity.
 pub fn scv_gateway_github_publish_outbox_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
@@ -276,6 +309,11 @@ fn _scv_gh_publish_outbox_identity_v2(policy: ScvGatewayGithubPublishPolicyV2,
         expected_content_sha256: text, require_gateway_marker: bool) -> Result<ScvGatewayGithubPublishResultV2, text>:
     _scv_gh_publish_scope_v2(policy, scope, request, true)?
     if not policy.allow_topic_publish: return Err("SCV_GH_PUBLISH_TOPIC_PUBLISH_DENIED")
+    _scv_gh_publish_outbox_identity_checked_v2(policy, scope, request, expected_content_sha256, require_gateway_marker)
+
+fn _scv_gh_publish_outbox_identity_checked_v2(policy: ScvGatewayGithubPublishPolicyV2,
+        scope: ScvDraftBlobAdmittedScopeV1, request: ScvGatewayGithubPublishRequestV2,
+        expected_content_sha256: text, require_gateway_marker: bool) -> Result<ScvGatewayGithubPublishResultV2, text>:
     scv_gateway_github_publish_policy_validate_v2(policy)?
     _scv_gh_publish_request_valid_v2(policy, request)?
     val envelope = _scv_gh_publish_envelope_v2(policy, scope, request)?
@@ -478,6 +516,8 @@ export scv_gateway_github_publish_candidate_for_outbox_v2
 export scv_gateway_github_publish_landing_candidate_v2
 
 export scv_gateway_github_publish_outbox_identity_v2
+export scv_gateway_github_publish_enqueue_identity_v2
+export scv_gateway_github_publish_release_identity_ok_v2
 
 export scv_gateway_github_topic_ref_v2 from app.scv.gateway_github_publish_contract_v2
 

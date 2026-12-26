@@ -2,6 +2,7 @@
 # command. An enrolled host runs bounded ticks using its trusted config and
 # the existing topic publisher; no client-supplied repository or credentials.
 use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_load_v2}
+use app.scv.gateway_github_publish_v2.{scv_gateway_github_publish_release_identity_ok_v2}
 use app.scv.gateway_publish_queue_v1.{ScvGatewayPublishQueueV1}
 use app.scv.gateway_publish_queue_store_v1.{scv_gateway_queue_store_open_v1}
 use app.scv.gateway_publish_queue_worker_v1.{ScvGatewayQueueWorkerBindingV1, scv_gateway_queue_worker_tick_scoped_v1}
@@ -101,7 +102,7 @@ pub fn scv_gateway_queue_host_command_v1(args: [text]) -> ScvGatewayQueueHostCom
         case Ok(value): value
         case Err(_): return _queue_host_error_v1("gateway_queue_config_rejected")
     val policy = config.policy
-    if not policy.allow_topic_publish and not policy.allow_reconcile:
+    if not policy.allow_topic_publish and not policy.allow_topic_enqueue and not policy.allow_reconcile:
         return _queue_host_error_v1("gateway_queue_grant_denied")
     val view = match scv_gateway_queue_store_open_v1(policy.source_root):
         case Ok(value): value
@@ -115,6 +116,9 @@ pub fn scv_gateway_queue_host_command_v1(args: [text]) -> ScvGatewayQueueHostCom
         return _queue_host_error_v1("gateway_queue_grant_denied")
     val scope = ScvDraftBlobAdmittedScopeV1(repository_id: policy.repository.repository_id,
         principal_id: policy.principal_id, can_read: true, can_write: true)
+    match scv_gateway_github_publish_release_identity_ok_v2(policy, scope):
+        case Ok(_): pass
+        case Err(_): return _queue_host_error_v1("gateway_queue_grant_denied")
     val port = ScvGatewayGithubTopicPortV1(read_candidate: scv_gateway_github_read_live_v1,
         read_ref: scv_gateway_github_topic_read_ref_live_v1,
         create_ref: scv_gateway_github_topic_git_create_v1)

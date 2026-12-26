@@ -1,0 +1,839 @@
+# Pure SCV CI boundary model, canonical digests, release gate, and status projection.
+# No filesystem, network, or subprocess I/O.
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.driver.scv.scv_config_fields_v1.{scv_config_dict_v1, scv_config_text_v1,
+    scv_config_bool_v1, scv_config_int_v1}
+
+pub const SCV_CI_MAX_FILES_V1: i64 = 1024
+pub const SCV_CI_MAX_FILE_BYTES_V1: i64 = 1048576
+pub const SCV_CI_MAX_TOTAL_BYTES_V1: i64 = 16777216
+pub const SCV_CI_MAX_ENVELOPE_BYTES_V1: i64 = 1048576
+
+@allow(primitive_api)  # canonical SDN timestamp and bounded file fields
+pub struct ScvCiSubmissionV1:
+    operation_id: text
+    repository_id: text
+    target_branch: text
+    pinned_base: text
+    tree_sha256: text
+    candidate_id: text
+    submitter_id: text
+    policy_version: text
+    content_sha256: text
+    files: [DbGitCandidateFile]
+    submitted_at: i64
+
+@allow(primitive_api)  # canonical SDN local pending submission state
+pub struct ScvCiLocalPendingV1:
+    operation_id: text
+    repository_id: text
+    target_branch: text
+    pinned_base: text
+    tree_sha256: text
+    candidate_id: text
+    submitter_id: text
+    policy_version: text
+    content_sha256: text
+    destination: text
+    explicit_submit: bool
+    state: text
+    saved_at: i64
+
+@allow(primitive_api)  # canonical SDN intake receipt
+pub struct ScvCiIntakeReceiptV1:
+    intake_id: text
+    operation_id: text
+    repository_id: text
+    target_branch: text
+    pinned_base: text
+    tree_sha256: text
+    candidate_id: text
+    submitter_id: text
+    policy_version: text
+    content_sha256: text
+    state: text
+    received_at: i64
+    publication: text
+
+@allow(primitive_api)  # bounded isolated CI execution limits
+pub struct ScvCiRunLimitsV1:
+    timeout_ms: i64
+    max_output_bytes: i64
+    max_files: i64
+    max_total_bytes: i64
+    deny_network_egress: bool
+    allow_untrusted_pr: bool
+
+@allow(primitive_api)  # canonical SDN CI run receipt
+pub struct ScvCiRunReceiptV1:
+    run_id: text
+    intake_id: text
+    operation_id: text
+    repository_id: text
+    target_branch: text
+    pinned_base: text
+    tree_sha256: text
+    candidate_id: text
+    toolchain: text
+    image_digest: text
+    policy_version: text
+    result: text
+    unit_passed: bool
+    integration_passed: bool
+    build_passed: bool
+    test_evidence_sha256: text
+    checked_at: i64
+    publication: text
+
+@allow(primitive_api)  # canonical SDN scoped release approval receipt
+pub struct ScvCiApprovalReceiptV1:
+    approval_id: text
+    intake_id: text
+    operation_id: text
+    repository_id: text
+    target_branch: text
+    pinned_base: text
+    tree_sha256: text
+    candidate_id: text
+    content_sha256: text
+    ci_run_id: text
+    ci_evidence_sha256: text
+    policy_version: text
+    approver_id: text
+    grant_source: text
+    approved_at: i64
+    expires_at: i64
+    publication: text
+
+pub struct ScvCiPipelineStatusV1:
+    operation_id: text
+    repository_id: text
+    local_saved: text
+    received_by_a: text
+    ci: text
+    approved: text
+    github: text
+    publication: text
+
+pub fn scv_ci_id_valid_v1(value: text) -> bool:
+    if value == "" or value.byte_len() > 128 or value == "." or value == "..":
+        return false
+    for code in value.bytes():
+        if not ((code >= 48u8 and code <= 57u8) or (code >= 65u8 and code <= 90u8) or
+                (code >= 97u8 and code <= 122u8) or [45u8, 46u8, 95u8].contains(code)):
+            return false
+    true
+
+pub fn scv_ci_hex_valid_v1(value: text, expected_len: i64) -> bool:
+    if value.byte_len() != expected_len:
+        return false
+    for code in value.bytes():
+        if not ((code >= 48u8 and code <= 57u8) or (code >= 97u8 and code <= 102u8)):
+            return false
+    true
+
+pub fn scv_ci_branch_valid_v1(value: text) -> bool:
+    if not value.starts_with("refs/heads/") or value.byte_len() > 512 or
+       value.ends_with("/") or value.contains("//") or value.contains(".."):
+        return false
+    for segment in value.split("/"):
+        if segment == "" or segment.starts_with(".") or segment.starts_with("-") or
+           segment.ends_with(".") or segment.ends_with(".lock"):
+            return false
+        for code in segment.bytes():
+            if not ((code >= 48u8 and code <= 57u8) or (code >= 65u8 and code <= 90u8) or
+                    (code >= 97u8 and code <= 122u8) or [45u8, 46u8, 95u8].contains(code)):
+                return false
+    true
+
+fn _ci_text_allow_empty_v1(value: SdnValue, path: text) -> Result<text, text>:
+    match value:
+        case String(item): Ok(item)
+        case _: Err("wrong_type: " + path + " requires text")
+
+fn _ci_non_empty_safe_v1(value: text, max_len: i64) -> bool:
+    if value == "" or value.byte_len() > max_len:
+        return false
+    for code in value.bytes():
+        if code < 32u8 or code == 127u8:
+            return false
+    true
+
+fn _ci_path_valid_v1(path: text) -> bool:
+    if path == "" or path.byte_len() > 512 or path.starts_with("/"):
+        return false
+    val parts = path.split("/")
+    if parts.len() > 16:
+        return false
+    for part in parts:
+        if part == "" or part == "." or part.contains("..") or
+           part.to_lower() == ".git" or part.ends_with("."):
+            return false
+        for i in 0..part.len():
+            val c = part.char_code_at(i)
+            if not ((c >= 48 and c <= 57) or (c >= 65 and c <= 90) or
+                    (c >= 97 and c <= 122) or [45, 46, 95].contains(c)):
+                return false
+    true
+
+fn _ci_path_inside_v1(parent: text, child: text) -> bool:
+    parent == child or child.starts_with(parent + "/")
+
+fn _ci_sort_files_v1(files: [DbGitCandidateFile]) -> Result<[DbGitCandidateFile], text>:
+    if files.len() == 0 or files.len() as i64 > SCV_CI_MAX_FILES_V1:
+        return Err("SCV_CI_FILE_LIMIT")
+    var total: i64 = 0
+    var seen: [text] = []
+    var sorted: [DbGitCandidateFile] = []
+    for file in files:
+        if not _ci_path_valid_v1(file.path) or file.content.contains("\0"):
+            return Err("SCV_CI_FILE_INVALID")
+        val lower = file.path.to_lower()
+        for prev in seen:
+            if prev == lower or _ci_path_inside_v1(prev, lower) or _ci_path_inside_v1(lower, prev):
+                return Err("SCV_CI_PATH_COLLISION")
+        seen.push(lower)
+        val n = text_to_utf8_bytes(file.content).len() as i64
+        if n > SCV_CI_MAX_FILE_BYTES_V1 or n > SCV_CI_MAX_TOTAL_BYTES_V1 - total:
+            return Err("SCV_CI_FILE_QUOTA")
+        total = total + n
+        sorted.push(file)
+    var i = 1
+    while i < sorted.len():
+        val key = sorted[i]
+        var j = i - 1
+        while j >= 0 and key.path < sorted[j].path:
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        sorted[j + 1] = key
+        i = i + 1
+    Ok(sorted)
+
+pub fn scv_ci_tree_digest_v1(files: [DbGitCandidateFile]) -> Result<text, text>:
+    val sorted = _ci_sort_files_v1(files)?
+    var acc: [u8] = text_to_utf8_bytes("scv-ci-tree-v1\n")
+    for file in sorted:
+        val pbytes = text_to_utf8_bytes(file.path)
+        val cbytes = text_to_utf8_bytes(file.content)
+        val header = text_to_utf8_bytes("{pbytes.len()}:") + pbytes + text_to_utf8_bytes(":{cbytes.len()}:")
+        for b in header:
+            acc.push(b)
+        for b in cbytes:
+            acc.push(b)
+        acc.push(10u8)
+    Ok(sha256_u8_hex(acc))
+
+pub fn scv_ci_intake_id_v1(repository_id: text, submitter_id: text, operation_id: text) -> text:
+    if not scv_ci_id_valid_v1(repository_id) or not scv_ci_id_valid_v1(submitter_id) or
+       not scv_ci_id_valid_v1(operation_id):
+        return ""
+    sha256_text("scv-ci-intake-v1\n{repository_id.len()}:{repository_id}\n{submitter_id.len()}:{submitter_id}\n{operation_id.len()}:{operation_id}\n")
+
+@allow(primitive_api)  # deterministic CI run ID includes epoch timestamp
+pub fn scv_ci_run_id_v1(intake_id: text, tree_sha256: text, pinned_base: text,
+        toolchain: text, image_digest: text, policy_version: text, checked_at: i64) -> text:
+    sha256_text("scv-ci-run-v1\n{intake_id}\n{tree_sha256}\n{pinned_base}\n{toolchain}\n{image_digest}\n{policy_version}\n{checked_at}\n")
+
+@allow(primitive_api)  # deterministic approval ID includes epoch timestamp
+pub fn scv_ci_approval_id_v1(intake_id: text, ci_run_id: text, approver_id: text, approved_at: i64) -> text:
+    sha256_text("scv-ci-approval-v1\n{intake_id}\n{ci_run_id}\n{approver_id}\n{approved_at}\n")
+
+fn _ci_files_sdn_v1(sorted: [DbGitCandidateFile]) -> SdnValue:
+    var items: [SdnValue] = []
+    for file in sorted:
+        items.push(SdnValue.Dict({
+            "path": SdnValue.String(file.path),
+            "content": SdnValue.String(file.content)
+        }))
+    SdnValue.Array(items)
+
+fn _ci_submission_digest_payload_v1(sub: ScvCiSubmissionV1, sorted: [DbGitCandidateFile]) -> Result<[u8], text>:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_submission_content"),
+        "operation_id": SdnValue.String(sub.operation_id),
+        "repository_id": SdnValue.String(sub.repository_id),
+        "target_branch": SdnValue.String(sub.target_branch),
+        "pinned_base": SdnValue.String(sub.pinned_base),
+        "tree_sha256": SdnValue.String(sub.tree_sha256),
+        "candidate_id": SdnValue.String(sub.candidate_id),
+        "submitter_id": SdnValue.String(sub.submitter_id),
+        "policy_version": SdnValue.String(sub.policy_version),
+        "files": _ci_files_sdn_v1(sorted)
+    }
+    val bytes = sdn_encode_canonical(SdnValue.Dict(fields)).bytes()
+    if bytes.len() as i64 > SCV_CI_MAX_ENVELOPE_BYTES_V1:
+        return Err("SCV_CI_ENVELOPE_QUOTA")
+    Ok(bytes)
+
+pub fn scv_ci_submission_content_digest_v1(sub: ScvCiSubmissionV1) -> Result<text, text>:
+    val sorted = _ci_sort_files_v1(sub.files)?
+    val payload = _ci_submission_digest_payload_v1(sub, sorted)?
+    Ok(sha256_u8_hex(payload))
+
+pub fn scv_ci_submission_envelope_bytes_v1(sub: ScvCiSubmissionV1) -> Result<[u8], text>:
+    val sorted = _ci_sort_files_v1(sub.files)?
+    val payload = _ci_submission_digest_payload_v1(sub, sorted)?
+    val digest = sha256_u8_hex(payload)
+    if sub.content_sha256 != digest:
+        return Err("SCV_CI_CONTENT_DIGEST_MISMATCH")
+    Ok(payload)
+
+fn _ci_submission_header_valid_v1(sub: ScvCiSubmissionV1) -> Result<bool, text>:
+    if not scv_ci_id_valid_v1(sub.operation_id) or not scv_ci_id_valid_v1(sub.repository_id) or
+       not scv_ci_id_valid_v1(sub.submitter_id) or not scv_ci_id_valid_v1(sub.policy_version):
+        return Err("SCV_CI_SUBMISSION_ID")
+    if not scv_ci_branch_valid_v1(sub.target_branch):
+        return Err("SCV_CI_SUBMISSION_BRANCH")
+    if not scv_ci_hex_valid_v1(sub.pinned_base, 40) or not scv_ci_hex_valid_v1(sub.candidate_id, 40):
+        return Err("SCV_CI_SUBMISSION_OID")
+    if sub.submitted_at < 0:
+        return Err("SCV_CI_SUBMISSION_CLOCK")
+    Ok(true)
+
+@allow(primitive_api)  # builder takes submission epoch timestamp
+pub fn scv_ci_submission_build_v1(operation_id: text, repository_id: text,
+        target_branch: text, pinned_base: text, candidate_id: text,
+        submitter_id: text, policy_version: text, files: [DbGitCandidateFile],
+        submitted_at: i64) -> Result<ScvCiSubmissionV1, text>:
+    val sorted = _ci_sort_files_v1(files)?
+    val tree_digest = scv_ci_tree_digest_v1(sorted)?
+    var sub = ScvCiSubmissionV1(
+        operation_id: operation_id,
+        repository_id: repository_id,
+        target_branch: target_branch,
+        pinned_base: pinned_base,
+        tree_sha256: tree_digest,
+        candidate_id: candidate_id,
+        submitter_id: submitter_id,
+        policy_version: policy_version,
+        content_sha256: "",
+        files: sorted,
+        submitted_at: submitted_at
+    )
+    _ci_submission_header_valid_v1(sub)?
+    val payload = _ci_submission_digest_payload_v1(sub, sorted)?
+    sub.content_sha256 = sha256_u8_hex(payload)
+    Ok(sub)
+
+pub fn scv_ci_submission_validate_v1(sub: ScvCiSubmissionV1) -> Result<bool, text>:
+    _ci_submission_header_valid_v1(sub)?
+    val sorted = _ci_sort_files_v1(sub.files)?
+    val tree_digest = scv_ci_tree_digest_v1(sorted)?
+    if sub.tree_sha256 != tree_digest:
+        return Err("SCV_CI_TREE_DIGEST_MISMATCH")
+    val payload = _ci_submission_digest_payload_v1(sub, sorted)?
+    val content_digest = sha256_u8_hex(payload)
+    if sub.content_sha256 != content_digest:
+        return Err("SCV_CI_CONTENT_DIGEST_MISMATCH")
+    Ok(true)
+
+pub fn scv_ci_limits_validate_v1(limits: ScvCiRunLimitsV1) -> Result<bool, text>:
+    if limits.allow_untrusted_pr:
+        return Err("SCV_CI_UNTRUSTED_PR_DENIED")
+    if not limits.deny_network_egress:
+        return Err("SCV_CI_EGRESS_POLICY_DENIED")
+    if limits.timeout_ms < 1000 or limits.timeout_ms > 600000:
+        return Err("SCV_CI_LIMIT_INVALID")
+    if limits.max_output_bytes < 1024 or limits.max_output_bytes > 1048576:
+        return Err("SCV_CI_LIMIT_INVALID")
+    if limits.max_files < 1 or limits.max_files > SCV_CI_MAX_FILES_V1:
+        return Err("SCV_CI_LIMIT_INVALID")
+    if limits.max_total_bytes < 1024 or limits.max_total_bytes > SCV_CI_MAX_TOTAL_BYTES_V1:
+        return Err("SCV_CI_LIMIT_INVALID")
+    Ok(true)
+
+@allow(primitive_api)  # publication-time release gate checks exact CI+approval tuple and expiry clock
+pub fn scv_ci_release_gate_verify_v1(intake: ScvCiIntakeReceiptV1,
+        ci_run: ScvCiRunReceiptV1, approval: ScvCiApprovalReceiptV1,
+        expected_repo: text, expected_branch: text, expected_base: text,
+        expected_tree: text, expected_candidate: text,
+        expected_policy_version: text, trusted_approvers: [text],
+        now: i64) -> Result<bool, text>:
+    if intake.state != "received":
+        return Err("SCV_CI_GATE_INTAKE_INVALID")
+    if ci_run.result != "passed" or not ci_run.unit_passed or
+       not ci_run.integration_passed or not ci_run.build_passed:
+        return Err("SCV_CI_GATE_CI_FAILED")
+    if intake.repository_id != expected_repo or ci_run.repository_id != expected_repo or
+       approval.repository_id != expected_repo or
+       intake.target_branch != expected_branch or ci_run.target_branch != expected_branch or
+       approval.target_branch != expected_branch:
+        return Err("SCV_CI_GATE_SCOPE_MISMATCH")
+    if intake.pinned_base != expected_base or ci_run.pinned_base != expected_base or
+       approval.pinned_base != expected_base:
+        return Err("SCV_CI_GATE_BASE_MISMATCH")
+    if intake.tree_sha256 != expected_tree or ci_run.tree_sha256 != expected_tree or
+       approval.tree_sha256 != expected_tree:
+        return Err("SCV_CI_GATE_TREE_MISMATCH")
+    if intake.candidate_id != expected_candidate or ci_run.candidate_id != expected_candidate or
+       approval.candidate_id != expected_candidate:
+        return Err("SCV_CI_GATE_CANDIDATE_MISMATCH")
+    if intake.policy_version != expected_policy_version or
+       ci_run.policy_version != expected_policy_version or
+       approval.policy_version != expected_policy_version:
+        return Err("SCV_CI_GATE_POLICY_MISMATCH")
+    if ci_run.intake_id != intake.intake_id or approval.intake_id != intake.intake_id or
+       ci_run.operation_id != intake.operation_id or approval.operation_id != intake.operation_id or
+       approval.ci_run_id != ci_run.run_id or
+       approval.ci_evidence_sha256 != ci_run.test_evidence_sha256 or
+       not scv_ci_hex_valid_v1(ci_run.test_evidence_sha256, 64) or
+       approval.content_sha256 != intake.content_sha256:
+        return Err("SCV_CI_GATE_APPROVAL_MISMATCH")
+    if not ["trusted_approver", "repository_rule"].contains(approval.grant_source):
+        return Err("SCV_CI_GATE_APPROVER_UNTRUSTED")
+    if approval.grant_source == "trusted_approver":
+        if trusted_approvers.len() == 0 or not trusted_approvers.contains(approval.approver_id):
+            return Err("SCV_CI_GATE_APPROVER_UNTRUSTED")
+    if now < approval.approved_at or now < ci_run.checked_at or now < intake.received_at:
+        return Err("SCV_CI_GATE_CLOCK")
+    if approval.expires_at > 0 and now >= approval.expires_at:
+        return Err("SCV_CI_GATE_APPROVAL_STALE")
+    Ok(true)
+
+pub fn scv_ci_reconnect_auto_push_allowed_v1(pending: ScvCiLocalPendingV1,
+        active_policy_version: text, active_destination: text) -> bool:
+    pending.explicit_submit and pending.state == "pending_upload" and
+        active_policy_version != "" and active_destination != "" and
+        pending.policy_version == active_policy_version and
+        pending.destination == active_destination
+
+@allow(primitive_api)  # independent 5-stage pipeline status projection
+pub fn scv_ci_pipeline_status_project_v1(operation_id: text, repository_id: text,
+        local_pending: ScvCiLocalPendingV1?, intake: ScvCiIntakeReceiptV1?,
+        ci_run: ScvCiRunReceiptV1?, approval: ScvCiApprovalReceiptV1?,
+        queue_state: text, upstream_reachable: bool, now: i64) -> ScvCiPipelineStatusV1:
+    val local_saved = match local_pending:
+        case None: "none"
+        case Some(p):
+            if p.state == "pending_upload": "pending_upload" else: "saved"
+    val received_by_a = match intake:
+        case None: "none"
+        case Some(r):
+            if r.state == "received": "received" else: "conflict"
+    val ci_status = match ci_run:
+        case None: "not_run"
+        case Some(r):
+            if ["passed", "failed", "blocked_missing_object", "denied"].contains(r.result): r.result else: "denied"
+    val approved_status = match approval:
+        case None: "not_approved"
+        case Some(a):
+            if a.expires_at > 0 and now >= a.expires_at:
+                "stale"
+            elif ci_run.is_some():
+                val r = ci_run.unwrap()
+                if a.ci_run_id == r.run_id and a.tree_sha256 == r.tree_sha256 and
+                   a.pinned_base == r.pinned_base and a.candidate_id == r.candidate_id and
+                   a.policy_version == r.policy_version and r.result == "passed":
+                    "approved"
+                else:
+                    "stale"
+            else:
+                "rejected"
+    val github_status = if queue_state == "":
+        "not_submitted"
+    elif queue_state == "published":
+        "published"
+    elif queue_state == "base_conflict" or queue_state == "base_changed":
+        "base_moved_review"
+    elif queue_state == "conflict":
+        "conflict"
+    elif queue_state == "denied":
+        "denied"
+    elif queue_state == "reconcile" or queue_state == "lease_reconcile" or
+         queue_state == "paused_unknown" or queue_state == "upstream_unknown":
+        "unknown"
+    elif queue_state == "queued" or queue_state == "lease_publish" or queue_state == "paused":
+        if upstream_reachable: "queued" else: "delayed"
+    else:
+        "unknown"
+    val publication = if github_status == "published": "verified_published" else: "not_acceptance"
+    ScvCiPipelineStatusV1(
+        operation_id: operation_id,
+        repository_id: repository_id,
+        local_saved: local_saved,
+        received_by_a: received_by_a,
+        ci: ci_status,
+        approved: approved_status,
+        github: github_status,
+        publication: publication
+    )
+
+# --- Canonical SDN encode/decode pairs ---
+
+pub fn scv_ci_submission_encode_v1(sub: ScvCiSubmissionV1) -> Result<text, text>:
+    scv_ci_submission_validate_v1(sub)?
+    val sorted = _ci_sort_files_v1(sub.files)?
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_submission"),
+        "operation_id": SdnValue.String(sub.operation_id),
+        "repository_id": SdnValue.String(sub.repository_id),
+        "target_branch": SdnValue.String(sub.target_branch),
+        "pinned_base": SdnValue.String(sub.pinned_base),
+        "tree_sha256": SdnValue.String(sub.tree_sha256),
+        "candidate_id": SdnValue.String(sub.candidate_id),
+        "submitter_id": SdnValue.String(sub.submitter_id),
+        "policy_version": SdnValue.String(sub.policy_version),
+        "content_sha256": SdnValue.String(sub.content_sha256),
+        "files": _ci_files_sdn_v1(sorted),
+        "submitted_at": SdnValue.Int(sub.submitted_at)
+    }
+    val encoded = sdn_encode_canonical(SdnValue.Dict(fields))
+    if encoded.byte_len() as i64 > SCV_CI_MAX_ENVELOPE_BYTES_V1:
+        return Err("SCV_CI_ENVELOPE_QUOTA")
+    Ok(encoded)
+
+pub fn scv_ci_submission_decode_v1(bytes: [u8]) -> Result<ScvCiSubmissionV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: SCV_CI_MAX_ENVELOPE_BYTES_V1,
+        max_depth: 8, max_nodes: 16384, max_rows: 0, max_cells: 0, max_columns: 24)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "submission", [
+        "version", "record_type", "operation_id", "repository_id", "target_branch",
+        "pinned_base", "tree_sha256", "candidate_id", "submitter_id", "policy_version",
+        "content_sha256", "files", "submitted_at"
+    ])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_submission":
+        return Err("SCV_CI_ENCODING")
+    var files: [DbGitCandidateFile] = []
+    match fields["files"]:
+        case Array(items):
+            if items.len() == 0 or items.len() as i64 > SCV_CI_MAX_FILES_V1:
+                return Err("SCV_CI_FILE_LIMIT")
+            for item in items:
+                val entry = scv_config_dict_v1(item, "files[]", ["path", "content"])?
+                files.push(DbGitCandidateFile(
+                    path: scv_config_text_v1(entry["path"], "path")?,
+                    content: _ci_text_allow_empty_v1(entry["content"], "content")?
+                ))
+        case _: return Err("SCV_CI_ENCODING")
+    val sub = ScvCiSubmissionV1(
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        target_branch: scv_config_text_v1(fields["target_branch"], "target_branch")?,
+        pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
+        tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
+        candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
+        submitter_id: scv_config_text_v1(fields["submitter_id"], "submitter_id")?,
+        policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
+        content_sha256: scv_config_text_v1(fields["content_sha256"], "content_sha256")?,
+        files: files,
+        submitted_at: scv_config_int_v1(fields["submitted_at"], "submitted_at", 0, 9007199254740991)?
+    )
+    scv_ci_submission_validate_v1(sub)?
+    Ok(sub)
+
+pub fn scv_ci_local_pending_encode_v1(pending: ScvCiLocalPendingV1) -> Result<text, text>:
+    if not ["local_saved", "pending_upload", "submitted"].contains(pending.state):
+        return Err("SCV_CI_PENDING_STATE")
+    if not _ci_non_empty_safe_v1(pending.destination, 512) or pending.saved_at < 0:
+        return Err("SCV_CI_PENDING_INVALID")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_local_pending"),
+        "operation_id": SdnValue.String(pending.operation_id),
+        "repository_id": SdnValue.String(pending.repository_id),
+        "target_branch": SdnValue.String(pending.target_branch),
+        "pinned_base": SdnValue.String(pending.pinned_base),
+        "tree_sha256": SdnValue.String(pending.tree_sha256),
+        "candidate_id": SdnValue.String(pending.candidate_id),
+        "submitter_id": SdnValue.String(pending.submitter_id),
+        "policy_version": SdnValue.String(pending.policy_version),
+        "content_sha256": SdnValue.String(pending.content_sha256),
+        "destination": SdnValue.String(pending.destination),
+        "explicit_submit": SdnValue.Bool(pending.explicit_submit),
+        "state": SdnValue.String(pending.state),
+        "saved_at": SdnValue.Int(pending.saved_at)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_local_pending_decode_v1(bytes: [u8]) -> Result<ScvCiLocalPendingV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
+        max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "local_pending", [
+        "version", "record_type", "operation_id", "repository_id", "target_branch",
+        "pinned_base", "tree_sha256", "candidate_id", "submitter_id", "policy_version",
+        "content_sha256", "destination", "explicit_submit", "state", "saved_at"
+    ])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_local_pending":
+        return Err("SCV_CI_ENCODING")
+    val state = scv_config_text_v1(fields["state"], "state")?
+    if not ["local_saved", "pending_upload", "submitted"].contains(state):
+        return Err("SCV_CI_PENDING_STATE")
+    Ok(ScvCiLocalPendingV1(
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        target_branch: scv_config_text_v1(fields["target_branch"], "target_branch")?,
+        pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
+        tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
+        candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
+        submitter_id: scv_config_text_v1(fields["submitter_id"], "submitter_id")?,
+        policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
+        content_sha256: scv_config_text_v1(fields["content_sha256"], "content_sha256")?,
+        destination: scv_config_text_v1(fields["destination"], "destination")?,
+        explicit_submit: scv_config_bool_v1(fields["explicit_submit"], "explicit_submit")?,
+        state: state,
+        saved_at: scv_config_int_v1(fields["saved_at"], "saved_at", 0, 9007199254740991)?
+    ))
+
+pub fn scv_ci_intake_receipt_encode_v1(receipt: ScvCiIntakeReceiptV1) -> Result<text, text>:
+    if not scv_ci_hex_valid_v1(receipt.intake_id, 64) or receipt.state != "received" or
+       receipt.publication != "not_acceptance" or receipt.received_at < 0:
+        return Err("SCV_CI_INTAKE_INVALID")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_intake_receipt"),
+        "intake_id": SdnValue.String(receipt.intake_id),
+        "operation_id": SdnValue.String(receipt.operation_id),
+        "repository_id": SdnValue.String(receipt.repository_id),
+        "target_branch": SdnValue.String(receipt.target_branch),
+        "pinned_base": SdnValue.String(receipt.pinned_base),
+        "tree_sha256": SdnValue.String(receipt.tree_sha256),
+        "candidate_id": SdnValue.String(receipt.candidate_id),
+        "submitter_id": SdnValue.String(receipt.submitter_id),
+        "policy_version": SdnValue.String(receipt.policy_version),
+        "content_sha256": SdnValue.String(receipt.content_sha256),
+        "state": SdnValue.String(receipt.state),
+        "received_at": SdnValue.Int(receipt.received_at),
+        "publication": SdnValue.String(receipt.publication)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_intake_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiIntakeReceiptV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
+        max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "intake_receipt", [
+        "version", "record_type", "intake_id", "operation_id", "repository_id",
+        "target_branch", "pinned_base", "tree_sha256", "candidate_id", "submitter_id",
+        "policy_version", "content_sha256", "state", "received_at", "publication"
+    ])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_intake_receipt":
+        return Err("SCV_CI_ENCODING")
+    val receipt = ScvCiIntakeReceiptV1(
+        intake_id: scv_config_text_v1(fields["intake_id"], "intake_id")?,
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        target_branch: scv_config_text_v1(fields["target_branch"], "target_branch")?,
+        pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
+        tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
+        candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
+        submitter_id: scv_config_text_v1(fields["submitter_id"], "submitter_id")?,
+        policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
+        content_sha256: scv_config_text_v1(fields["content_sha256"], "content_sha256")?,
+        state: scv_config_text_v1(fields["state"], "state")?,
+        received_at: scv_config_int_v1(fields["received_at"], "received_at", 0, 9007199254740991)?,
+        publication: scv_config_text_v1(fields["publication"], "publication")?
+    )
+    if receipt.state != "received" or receipt.publication != "not_acceptance" or
+       receipt.intake_id != scv_ci_intake_id_v1(receipt.repository_id, receipt.submitter_id, receipt.operation_id):
+        return Err("SCV_CI_INTAKE_INVALID")
+    Ok(receipt)
+
+pub fn scv_ci_run_receipt_encode_v1(receipt: ScvCiRunReceiptV1) -> Result<text, text>:
+    if not ["passed", "failed", "blocked_missing_object", "denied"].contains(receipt.result):
+        return Err("SCV_CI_RUN_INVALID")
+    if receipt.publication != "not_acceptance" or receipt.checked_at < 0 or
+       not scv_ci_hex_valid_v1(receipt.run_id, 64) or not scv_ci_hex_valid_v1(receipt.intake_id, 64):
+        return Err("SCV_CI_RUN_INVALID")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_run_receipt"),
+        "run_id": SdnValue.String(receipt.run_id),
+        "intake_id": SdnValue.String(receipt.intake_id),
+        "operation_id": SdnValue.String(receipt.operation_id),
+        "repository_id": SdnValue.String(receipt.repository_id),
+        "target_branch": SdnValue.String(receipt.target_branch),
+        "pinned_base": SdnValue.String(receipt.pinned_base),
+        "tree_sha256": SdnValue.String(receipt.tree_sha256),
+        "candidate_id": SdnValue.String(receipt.candidate_id),
+        "toolchain": SdnValue.String(receipt.toolchain),
+        "image_digest": SdnValue.String(receipt.image_digest),
+        "policy_version": SdnValue.String(receipt.policy_version),
+        "result": SdnValue.String(receipt.result),
+        "unit_passed": SdnValue.Bool(receipt.unit_passed),
+        "integration_passed": SdnValue.Bool(receipt.integration_passed),
+        "build_passed": SdnValue.Bool(receipt.build_passed),
+        "test_evidence_sha256": SdnValue.String(receipt.test_evidence_sha256),
+        "checked_at": SdnValue.Int(receipt.checked_at),
+        "publication": SdnValue.String(receipt.publication)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_run_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiRunReceiptV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
+        max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "run_receipt", [
+        "version", "record_type", "run_id", "intake_id", "operation_id", "repository_id",
+        "target_branch", "pinned_base", "tree_sha256", "candidate_id", "toolchain",
+        "image_digest", "policy_version", "result", "unit_passed", "integration_passed",
+        "build_passed", "test_evidence_sha256", "checked_at", "publication"
+    ])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_run_receipt":
+        return Err("SCV_CI_ENCODING")
+    val result = scv_config_text_v1(fields["result"], "result")?
+    if not ["passed", "failed", "blocked_missing_object", "denied"].contains(result):
+        return Err("SCV_CI_RUN_INVALID")
+    val receipt = ScvCiRunReceiptV1(
+        run_id: scv_config_text_v1(fields["run_id"], "run_id")?,
+        intake_id: scv_config_text_v1(fields["intake_id"], "intake_id")?,
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        target_branch: scv_config_text_v1(fields["target_branch"], "target_branch")?,
+        pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
+        tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
+        candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
+        toolchain: _ci_text_allow_empty_v1(fields["toolchain"], "toolchain")?,
+        image_digest: _ci_text_allow_empty_v1(fields["image_digest"], "image_digest")?,
+        policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
+        result: result,
+        unit_passed: scv_config_bool_v1(fields["unit_passed"], "unit_passed")?,
+        integration_passed: scv_config_bool_v1(fields["integration_passed"], "integration_passed")?,
+        build_passed: scv_config_bool_v1(fields["build_passed"], "build_passed")?,
+        test_evidence_sha256: _ci_text_allow_empty_v1(fields["test_evidence_sha256"], "test_evidence_sha256")?,
+        checked_at: scv_config_int_v1(fields["checked_at"], "checked_at", 0, 9007199254740991)?,
+        publication: scv_config_text_v1(fields["publication"], "publication")?
+    )
+    if receipt.publication != "not_acceptance" or
+       not scv_ci_hex_valid_v1(receipt.run_id, 64) or not scv_ci_hex_valid_v1(receipt.intake_id, 64):
+        return Err("SCV_CI_RUN_INVALID")
+    Ok(receipt)
+
+pub fn scv_ci_approval_receipt_encode_v1(receipt: ScvCiApprovalReceiptV1) -> Result<text, text>:
+    if not ["trusted_approver", "repository_rule"].contains(receipt.grant_source) or
+       receipt.publication != "not_acceptance" or receipt.approved_at < 0 or receipt.expires_at < 0 or
+       not scv_ci_hex_valid_v1(receipt.approval_id, 64) or not scv_ci_hex_valid_v1(receipt.intake_id, 64):
+        return Err("SCV_CI_APPROVAL_INVALID")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_approval_receipt"),
+        "approval_id": SdnValue.String(receipt.approval_id),
+        "intake_id": SdnValue.String(receipt.intake_id),
+        "operation_id": SdnValue.String(receipt.operation_id),
+        "repository_id": SdnValue.String(receipt.repository_id),
+        "target_branch": SdnValue.String(receipt.target_branch),
+        "pinned_base": SdnValue.String(receipt.pinned_base),
+        "tree_sha256": SdnValue.String(receipt.tree_sha256),
+        "candidate_id": SdnValue.String(receipt.candidate_id),
+        "content_sha256": SdnValue.String(receipt.content_sha256),
+        "ci_run_id": SdnValue.String(receipt.ci_run_id),
+        "ci_evidence_sha256": SdnValue.String(receipt.ci_evidence_sha256),
+        "policy_version": SdnValue.String(receipt.policy_version),
+        "approver_id": SdnValue.String(receipt.approver_id),
+        "grant_source": SdnValue.String(receipt.grant_source),
+        "approved_at": SdnValue.Int(receipt.approved_at),
+        "expires_at": SdnValue.Int(receipt.expires_at),
+        "publication": SdnValue.String(receipt.publication)
+    }
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+pub fn scv_ci_approval_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiApprovalReceiptV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
+        max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "approval_receipt", [
+        "version", "record_type", "approval_id", "intake_id", "operation_id", "repository_id",
+        "target_branch", "pinned_base", "tree_sha256", "candidate_id", "content_sha256",
+        "ci_run_id", "ci_evidence_sha256", "policy_version", "approver_id", "grant_source",
+        "approved_at", "expires_at", "publication"
+    ])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_approval_receipt":
+        return Err("SCV_CI_ENCODING")
+    val grant_source = scv_config_text_v1(fields["grant_source"], "grant_source")?
+    if not ["trusted_approver", "repository_rule"].contains(grant_source):
+        return Err("SCV_CI_APPROVAL_INVALID")
+    val receipt = ScvCiApprovalReceiptV1(
+        approval_id: scv_config_text_v1(fields["approval_id"], "approval_id")?,
+        intake_id: scv_config_text_v1(fields["intake_id"], "intake_id")?,
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        target_branch: scv_config_text_v1(fields["target_branch"], "target_branch")?,
+        pinned_base: scv_config_text_v1(fields["pinned_base"], "pinned_base")?,
+        tree_sha256: scv_config_text_v1(fields["tree_sha256"], "tree_sha256")?,
+        candidate_id: scv_config_text_v1(fields["candidate_id"], "candidate_id")?,
+        content_sha256: scv_config_text_v1(fields["content_sha256"], "content_sha256")?,
+        ci_run_id: scv_config_text_v1(fields["ci_run_id"], "ci_run_id")?,
+        ci_evidence_sha256: scv_config_text_v1(fields["ci_evidence_sha256"], "ci_evidence_sha256")?,
+        policy_version: scv_config_text_v1(fields["policy_version"], "policy_version")?,
+        approver_id: scv_config_text_v1(fields["approver_id"], "approver_id")?,
+        grant_source: grant_source,
+        approved_at: scv_config_int_v1(fields["approved_at"], "approved_at", 0, 9007199254740991)?,
+        expires_at: scv_config_int_v1(fields["expires_at"], "expires_at", 0, 9007199254740991)?,
+        publication: scv_config_text_v1(fields["publication"], "publication")?
+    )
+    if receipt.publication != "not_acceptance" or
+       not scv_ci_hex_valid_v1(receipt.approval_id, 64) or not scv_ci_hex_valid_v1(receipt.intake_id, 64):
+        return Err("SCV_CI_APPROVAL_INVALID")
+    Ok(receipt)
+
+pub fn scv_ci_pipeline_status_encode_v1(status: ScvCiPipelineStatusV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "record_type": SdnValue.String("scv_ci_pipeline_status"),
+        "operation_id": SdnValue.String(status.operation_id),
+        "repository_id": SdnValue.String(status.repository_id),
+        "local_saved": SdnValue.String(status.local_saved),
+        "received_by_a": SdnValue.String(status.received_by_a),
+        "ci": SdnValue.String(status.ci),
+        "approved": SdnValue.String(status.approved),
+        "github": SdnValue.String(status.github),
+        "publication": SdnValue.String(status.publication)
+    }
+    sdn_encode_canonical(SdnValue.Dict(fields))
+
+pub fn scv_ci_pipeline_status_decode_v1(bytes: [u8]) -> Result<ScvCiPipelineStatusV1, text>:
+    val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4,
+        max_nodes: 64, max_rows: 0, max_cells: 0, max_columns: 16)
+    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val fields = scv_config_dict_v1(doc.value, "pipeline_status", [
+        "version", "record_type", "operation_id", "repository_id",
+        "local_saved", "received_by_a", "ci", "approved", "github", "publication"
+    ])?
+    if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
+        return Err("SCV_CI_ENCODING")
+    if scv_config_text_v1(fields["record_type"], "record_type")? != "scv_ci_pipeline_status":
+        return Err("SCV_CI_ENCODING")
+    Ok(ScvCiPipelineStatusV1(
+        operation_id: scv_config_text_v1(fields["operation_id"], "operation_id")?,
+        repository_id: scv_config_text_v1(fields["repository_id"], "repository_id")?,
+        local_saved: scv_config_text_v1(fields["local_saved"], "local_saved")?,
+        received_by_a: scv_config_text_v1(fields["received_by_a"], "received_by_a")?,
+        ci: scv_config_text_v1(fields["ci"], "ci")?,
+        approved: scv_config_text_v1(fields["approved"], "approved")?,
+        github: scv_config_text_v1(fields["github"], "github")?,
+        publication: scv_config_text_v1(fields["publication"], "publication")?
+    ))
+
+export ScvCiSubmissionV1, ScvCiLocalPendingV1, ScvCiIntakeReceiptV1
+export ScvCiRunLimitsV1, ScvCiRunReceiptV1, ScvCiApprovalReceiptV1, ScvCiPipelineStatusV1
+export SCV_CI_MAX_FILES_V1, SCV_CI_MAX_FILE_BYTES_V1, SCV_CI_MAX_TOTAL_BYTES_V1, SCV_CI_MAX_ENVELOPE_BYTES_V1
+export scv_ci_id_valid_v1, scv_ci_hex_valid_v1, scv_ci_branch_valid_v1
+export scv_ci_tree_digest_v1, scv_ci_intake_id_v1, scv_ci_run_id_v1, scv_ci_approval_id_v1
+export scv_ci_submission_content_digest_v1, scv_ci_submission_envelope_bytes_v1
+export scv_ci_submission_build_v1, scv_ci_submission_validate_v1
+export scv_ci_limits_validate_v1, scv_ci_release_gate_verify_v1
+export scv_ci_reconnect_auto_push_allowed_v1, scv_ci_pipeline_status_project_v1
+export scv_ci_submission_encode_v1, scv_ci_submission_decode_v1
+export scv_ci_local_pending_encode_v1, scv_ci_local_pending_decode_v1
+export scv_ci_intake_receipt_encode_v1, scv_ci_intake_receipt_decode_v1
+export scv_ci_run_receipt_encode_v1, scv_ci_run_receipt_decode_v1
+export scv_ci_approval_receipt_encode_v1, scv_ci_approval_receipt_decode_v1
+export scv_ci_pipeline_status_encode_v1, scv_ci_pipeline_status_decode_v1
