@@ -9,6 +9,7 @@ use app.llm_caret.claude_cli.{claude_cli_send}
 use app.llm_caret.local_torch.{local_torch_send}
 use std.gc_async_mut.slang.entrypoints.llm.{slang_generate, slang_generate_chat, slang_release, engine_backend_available, engine_lib_path}
 use app.llm_caret.codex_cli.{codex_cli_send}
+use app.llm_caret.agy_cli.{agy_cli_send}
 use app.llm_caret.opencode_cli.{opencode_cli_send}
 use app.llm_caret.openai_api.{openai_send}
 use app.llm_caret.openai_compat.{compat_send}
@@ -48,7 +49,7 @@ fn new_llm_error(provider: text, error_msg: text) -> LLMResponse:
 # ============================================================================
 
 fn list_providers() -> [text]:
-    ["dummy", "claude_cli", "codex_cli", "opencode_cli", "claude_api", "openai", "openai_compat", "kimi", "glm", "deepseek", "slang", "slang_local", "local_torch"]
+    ["dummy", "claude_cli", "codex_cli", "agy_cli", "opencode_cli", "claude_api", "openai", "openai_compat", "kimi", "glm", "deepseek", "slang", "slang_local", "local_torch"]
 
 fn is_valid_provider(provider: text) -> bool:
     if provider == "dummy":
@@ -56,6 +57,8 @@ fn is_valid_provider(provider: text) -> bool:
     if provider == "claude_cli":
         return true
     if provider == "codex_cli":
+        return true
+    if provider == "agy_cli":
         return true
     if provider == "opencode_cli":
         return true
@@ -135,6 +138,8 @@ fn dispatch_send_advanced(
         )
     elif provider == "codex_cli":
         return _dispatch_codex_cli(cli_path, prompt, model, session_id)
+    elif provider == "agy_cli":
+        return _dispatch_agy_cli(cli_path, prompt, model, session_id)
     elif provider == "opencode_cli":
         return _dispatch_opencode_cli(cli_path, prompt, model, session_id)
     elif provider == "claude_api":
@@ -172,6 +177,21 @@ fn _dispatch_codex_cli(cli_path: text, prompt: text, model: text, session_id: te
         content: resp.content,
         model: resp.model,
         provider: "codex_cli",
+        session_id: resp.session_id,
+        stop_reason: resp.stop_reason,
+        input_tokens: resp.input_tokens,
+        output_tokens: resp.output_tokens,
+        error: resp.error,
+        is_error: resp.is_error,
+        raw: resp.raw
+    )
+
+fn _dispatch_agy_cli(cli_path: text, prompt: text, model: text, session_id: text) -> LLMResponse:
+    val resp = agy_cli_send(cli_path, prompt, model, session_id, [])
+    LLMResponse(
+        content: resp.content,
+        model: resp.model,
+        provider: "agy_cli",
         session_id: resp.session_id,
         stop_reason: resp.stop_reason,
         input_tokens: resp.input_tokens,

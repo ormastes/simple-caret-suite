@@ -1,0 +1,56 @@
+# Caret Suite (CS) Local Slang LLM Server CLI Entrypoint
+#
+# Usage:
+#   simple run src/app/llm_caret/slang_llm_server_main.spl -- \
+#       --plaintext-development [--host=127.0.0.1] [--port=8721] \
+#       [--models=models] [--model=slang-local] [--n-ctx=4096] [--hello-fixture]
+
+use std.io_runtime.{get_args}
+use app.llm_caret.loopback_http_v1.{loopback_parse_i64}
+use app.llm_caret.slang_llm_server_v1.{SlangRunnerConfigV1, slang_llm_server_start_v1}
+use app.llm_caret.slang_llm_server_engine_v1.{slang_llm_server_start_engine_v1}
+
+fn _flag_value(args: [text], prefix: text, fallback: text) -> text:
+    for a in args:
+        if a.starts_with(prefix):
+            return a.slice(prefix.byte_len(), a.byte_len())
+    fallback
+
+fn main() -> i64:
+    val args = get_args()
+    var plaintext = false
+    var hello_fixture = false
+    for a in args:
+        if a == "--plaintext-development":
+            plaintext = true
+        elif a == "--hello-fixture":
+            hello_fixture = true
+    if not plaintext:
+        print "Error: pass --plaintext-development explicitly for loopback HTTP serving"
+        return 2
+    val host = _flag_value(args, "--host=", "127.0.0.1")
+    val port_raw = loopback_parse_i64(_flag_value(args, "--port=", "8721"))
+    val port = if port_raw > 0: port_raw else: 8721
+    val models = _flag_value(args, "--models=", "models")
+    val model = _flag_value(args, "--model=", "slang-local")
+    val n_ctx_raw = loopback_parse_i64(_flag_value(args, "--n-ctx=", "4096"))
+    val n_ctx = if n_ctx_raw > 0: n_ctx_raw else: 4096
+    val cfg = SlangRunnerConfigV1(
+        host: host,
+        port: port,
+        model_root: models,
+        default_model: model,
+        max_tokens: 512,
+        hello_fixture: hello_fixture,
+        n_ctx: n_ctx
+    )
+    print "slang_llm_server listening on http://{host}:{port} model={model} fixture={hello_fixture}"
+    val start_res = if hello_fixture:
+        slang_llm_server_start_v1(cfg)
+    else:
+        slang_llm_server_start_engine_v1(cfg)
+    match start_res:
+        Ok(_): 0
+        Err(e):
+            print "Error: " + e
+            1

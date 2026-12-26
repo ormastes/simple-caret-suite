@@ -295,6 +295,26 @@ struct _DecodedModelCatalogV1:
     selected_alias: text
     entries: [ModelCatalogEntryV1]
 
+fn _mc_parse_i64_checked(raw: text) -> Result<i64, text>:
+    val s = raw.trim()
+    if s == "":
+        return Err("model-catalog-invalid-int:" + raw)
+    var i: i64 = 0
+    var neg = false
+    if s.byte_at(0) == 45: # '-'
+        if s.byte_len() == 1:
+            return Err("model-catalog-invalid-int:" + raw)
+        neg = true
+        i = 1
+    var acc: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return Err("model-catalog-invalid-int:" + raw)
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Ok(if neg: 0 - acc else: acc)
+
 fn _mc_decode_sdn(source: text) -> Result<_DecodedModelCatalogV1, text>:
     if source.byte_len() > 262144:
         return Err("model-catalog-sdn-size-bound")
@@ -327,9 +347,9 @@ fn _mc_decode_sdn(source: text) -> Result<_DecodedModelCatalogV1, text>:
                         features.push(f.trim())
             val enabled = _mc_parse_bool(cells[8])?
             val lan_permitted = _mc_parse_bool(cells[9])?
-            val last_checked = match cells[10].to_int():
-                case Some(v): v
-                case None: return Err("model-catalog-invalid-int:" + cells[10])
+            val last_checked = match _mc_parse_i64_checked(cells[10]):
+                case Ok(v): v
+                case Err(e): return Err(e)
             val entry = ModelCatalogEntryV1(
                 alias: cells[1],
                 backend: backend,

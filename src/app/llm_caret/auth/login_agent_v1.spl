@@ -298,12 +298,22 @@ pub class CaretLoginAgentV1:
         if _is_terminal_login_state(sess.state) or sess.state == LoginHandoffStateV1.Idle:
             return Err("login-invalid-state-for-status-check:" + sub_id)
 
-        val final_state = if status_exit_code == 0:
+        val low = status_output.lower()
+        val status_says_unauth = (
+            low.contains("\"loggedin\":false") or
+            low.contains("\"logged_in\":false") or
+            low.contains("\"authenticated\":false") or
+            low.contains("not logged in")
+        )
+        val ok = status_exit_code == 0 and not status_says_unauth
+        val final_state = if ok:
             LoginHandoffStateV1.Authenticated
         else:
             LoginHandoffStateV1.Failed
-        val summary = if status_exit_code == 0:
+        val summary = if ok:
             "authenticated"
+        elif status_says_unauth:
+            "status_check_failed:not_logged_in"
         else:
             "status_check_failed:exit=" + status_exit_code.to_string()
 
@@ -341,7 +351,7 @@ pub class CaretLoginAgentV1:
         val sess_auth = match sess_opt:
             case Some(s): s.state == LoginHandoffStateV1.Authenticated
             case None: false
-        val store_auth = store.profile_status(sub_id) == LoginHandoffStateV1.Authenticated or profile.last_verified_at_ms > 0
+        val store_auth = store.profile_status(sub_id) == LoginHandoffStateV1.Authenticated
         if not (sess_auth or store_auth):
             return Err("login-not-authenticated:" + sub_id)
 

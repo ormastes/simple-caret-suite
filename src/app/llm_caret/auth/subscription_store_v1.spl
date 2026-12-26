@@ -399,18 +399,12 @@ pub class CaretSubscriptionStoreV1:
                 case Err(_):
                     ()
 
-        val wrote_main = if file_atomic_write(self.store_path, encoded):
-            true
-        else:
-            file_write(self.store_path, encoded)
+        val wrote_main = file_atomic_write(self.store_path, encoded)
         if not wrote_main:
             return Err("subscription-store-write-failed:" + self.store_path)
         val _perm_main = set_permissions(self.store_path, 0o600)
 
-        val wrote_scopes = if file_atomic_write(scopes_path, encoded_scopes):
-            true
-        else:
-            file_write(scopes_path, encoded_scopes)
+        val wrote_scopes = file_atomic_write(scopes_path, encoded_scopes)
         if not wrote_scopes:
             if had_prev_main:
                 val _restored = file_atomic_write(self.store_path, prev_main)
@@ -527,6 +521,14 @@ pub class CaretSubscriptionStoreV1:
         val sub_id = self.active_by_scope[key]
         self.find_profile(sub_id)
 
+    me clear_active_subscription_for_sub(sub_id: text):
+        var next_scopes: Dict<text, text> = {}
+        for k in self.active_by_scope.keys():
+            val v = self.active_by_scope[k]
+            if v != sub_id:
+                next_scopes[k] = v
+        self.active_by_scope = next_scopes
+
     me update_profile_status(sub_id: text, new_status: LoginHandoffStateV1, now_ms: i64) -> Result<bool, text>:
         if now_ms < 0:
             return Err("subscription-invalid-timestamp")
@@ -537,6 +539,12 @@ pub class CaretSubscriptionStoreV1:
         if new_status == LoginHandoffStateV1.Authenticated:
             var p = self.profiles[idx]
             p.last_verified_at_ms = now_ms
+            self.profiles[idx] = p
+        elif (new_status == LoginHandoffStateV1.Idle or
+                new_status == LoginHandoffStateV1.Failed or
+                new_status == LoginHandoffStateV1.Cancelled):
+            var p = self.profiles[idx]
+            p.last_verified_at_ms = 0
             self.profiles[idx] = p
         Ok(true)
 
@@ -614,6 +622,8 @@ pub fn verify_effective_account_v1(
     val profile = match store.find_profile(bound_sub_id):
         case Some(p): p
         case None: return Err("effective-account-missing:" + bound_sub_id)
+    if store.profile_status(bound_sub_id) != LoginHandoffStateV1.Authenticated:
+        return Err("effective-account-not-authenticated:" + bound_sub_id)
     val actual_prov = subscription_provider_name_v1(profile.provider)
     if expected_provider != "" and actual_prov != expected_provider:
         return Err("effective-account-provider-mismatch:" + actual_prov + "!=" + expected_provider)

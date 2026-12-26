@@ -1,0 +1,236 @@
+#![allow(primitive_api)] # HTTP server runner exposes status codes, ports, token caps, and fixture flags
+# Caret Suite (CS) Local Slang LLM Server Runner (OpenAI-Compatible, GUI-Free)
+#
+# Serves `/health`, `/v1/models`, `/v1/chat/completions`, and `/v1/completions`
+# over loopback HTTP. Keeps zero GPU/CUDA/Vulkan imports so CS server and CS
+# client builds stay compact; real ggml inference lives in the dedicated
+# adapter `app.llm_caret.slang_llm_server_engine_v1`.
+#
+# HONEST SCOPE:
+# - In production mode (`hello_fixture == false`), this core dispatcher returns
+#   HTTP 503 `model_not_runnable` naming what is missing unless paired with
+#   `slang_runner_engine_generate_v1` (via `slang_llm_server_main.spl`).
+# - Explicit `--hello-fixture` (`hello_fixture == true`) is opt-in for loopback
+#   protocol smoke tests when no GGUF model / `libslang_ggml.so` is installed.
+
+use std.io_runtime.{time_now_unix_micros}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
+use app.llm_caret.loopback_http_v1.{
+    LoopbackHttpReqV1,
+    LoopbackHttpRespV1,
+    loopback_http_serve_v1
+}
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo4, jo5, jp, js, ja, extract_json_string}
+use app.llm_caret.server.{
+    parse_chat_request_model,
+    parse_chat_request_content
+}
+
+pub struct SlangRunnerConfigV1:
+    host: text = "127.0.0.1"
+    port: i64 = 8721
+    model_root: text = "models"
+    default_model: text = "slang-local"
+    max_tokens: i64 = 512
+    hello_fixture: bool = false
+    n_ctx: i64 = 4096
+
+pub struct SlangRunnerReplyV1:
+    ok: bool
+    status_code: i64
+    model: text
+    content: text
+    backend: text
+    error: text
+
+fn _slang_default_unavailable_gen(
+    cfg: SlangRunnerConfigV1,
+    model: text,
+    prompt: text,
+    max_tokens: i64
+) -> SlangRunnerReplyV1:
+    slang_runner_default_generate_v1(cfg, model, prompt, max_tokens)
+
+var _SLANG_SRV_CFG: SlangRunnerConfigV1 = SlangRunnerConfigV1()
+var _SLANG_SRV_GEN: fn(SlangRunnerConfigV1, text, text, i64) -> SlangRunnerReplyV1 = _slang_default_unavailable_gen
+
+pub fn slang_runner_validate_bind_host_v1(host: text) -> Result<text, text>:
+    val h = host.trim()
+    if h == "127.0.0.1" or h == "localhost" or h == "::1":
+        return Ok(h)
+    Err("slang-server-non-loopback-bind-refused:" + h)
+
+fn _append_unique(items: [text], value: text) -> [text]:
+    val v = value.trim()
+    if v == "":
+        return items
+    for existing in items:
+        if existing == v:
+            return items
+    items + [v]
+
+pub fn slang_runner_models_json_v1(cfg: SlangRunnerConfigV1) -> text:
+    var ids: [text] = []
+    if cfg.default_model.trim() != "":
+        ids = _append_unique(ids, cfg.default_model)
+    if cfg.model_root.trim() != "" and is_dir(cfg.model_root):
+        for name in dir_list(cfg.model_root):
+            val full = cfg.model_root + "/" + name
+            if is_dir(full):
+                ids = _append_unique(ids, name)
+    var entries: [text] = []
+    val backend_label = if cfg.hello_fixture: "slang_hello_fixture" else: "slang_local"
+    for mid in ids:
+        entries.push(jo3(jp("id", js(mid)), jp("object", js("model")), jp("owned_by", js(backend_label))))
+    jo2(jp("object", js("list")), jp("data", ja(entries)))
+
+fn _build_chat_json(content: text, model: text) -> text:
+    val ts = (time_now_unix_micros() / 1000000).to_text()
+    val msg = jo2(jp("role", js("assistant")), jp("content", js(content)))
+    val choice = jo3(jp("index", "0"), jp("message", msg), jp("finish_reason", js("stop")))
+    val usage = jo3(jp("prompt_tokens", "0"), jp("completion_tokens", "0"), jp("total_tokens", "0"))
+    jo6(
+        jp("id", js("chatcmpl-slang")),
+        jp("object", js("chat.completion")),
+        jp("created", ts),
+        jp("model", js(model)),
+        jp("choices", ja([choice])),
+        jp("usage", usage)
+    )
+
+fn _build_text_completion_json(content: text, model: text) -> text:
+    val ts = (time_now_unix_micros() / 1000000).to_text()
+    val choice = jo3(jp("index", "0"), jp("text", js(content)), jp("finish_reason", js("stop")))
+    val usage = jo3(jp("prompt_tokens", "0"), jp("completion_tokens", "0"), jp("total_tokens", "0"))
+    jo6(
+        jp("id", js("cmpl-slang")),
+        jp("object", js("text_completion")),
+        jp("created", ts),
+        jp("model", js(model)),
+        jp("choices", ja([choice])),
+        jp("usage", usage)
+    )
+
+fn _build_err_json(msg: text, status_code: i64) -> text:
+    jo1(jp("error", jo3(jp("message", js(msg)), jp("type", js("error")), jp("code", status_code.to_text()))))
+
+pub fn slang_runner_fixture_or_refuse_generate_v1(
+    cfg: SlangRunnerConfigV1,
+    model: text,
+    prompt: text,
+    _max_tokens: i64
+) -> SlangRunnerReplyV1:
+    val use_model = if model.trim() == "": cfg.default_model else: model.trim()
+    if cfg.hello_fixture:
+        val reply_text = if prompt.lower().contains("hello"):
+            "hello world"
+        else:
+            "slang-fixture: " + prompt
+        return SlangRunnerReplyV1(
+            ok: true,
+            status_code: 200,
+            model: use_model,
+            content: reply_text,
+            backend: "slang_hello_fixture",
+            error: ""
+        )
+    SlangRunnerReplyV1(
+        ok: false,
+        status_code: 503,
+        model: use_model,
+        content: "",
+        backend: "none",
+        error: "model_not_runnable: slang ggml engine adapter not attached (use slang_llm_server_main.spl with libslang_ggml.so or pass --hello-fixture for loopback smoke)"
+    )
+
+pub fn slang_runner_default_generate_v1(
+    cfg: SlangRunnerConfigV1,
+    model: text,
+    prompt: text,
+    max_tokens: i64
+) -> SlangRunnerReplyV1:
+    slang_runner_fixture_or_refuse_generate_v1(cfg, model, prompt, max_tokens)
+
+fn _strip_query(path: text) -> text:
+    val idx = path.find("?")
+    if idx < 0:
+        return path
+    path.slice(0, idx)
+
+pub fn slang_runner_handle_v1(
+    cfg: SlangRunnerConfigV1,
+    method: text,
+    path: text,
+    body: text,
+    generate: fn(SlangRunnerConfigV1, text, text, i64) -> SlangRunnerReplyV1
+) -> (i64, text):
+    val verb = method.trim().upper()
+    val route = _strip_query(path).trim()
+    if verb == "GET" and route == "/health":
+        val backend_name = if cfg.hello_fixture: "slang_hello_fixture" else: "slang_local"
+        return (200, jo3(jp("status", js("ok")), jp("service", js("slang_llm_server")), jp("backend", js(backend_name))))
+    if verb == "GET" and route == "/v1/models":
+        return (200, slang_runner_models_json_v1(cfg))
+    if verb == "POST" and route == "/v1/chat/completions":
+        val prompt = parse_chat_request_content(body)
+        if prompt.trim() == "":
+            return (400, _build_err_json("messages required", 400))
+        val model = parse_chat_request_model(body)
+        val reply = generate(cfg, model, prompt, cfg.max_tokens)
+        if not reply.ok:
+            val code = if reply.status_code > 0: reply.status_code else: 503
+            return (code, _build_err_json(reply.error, code))
+        return (200, _build_chat_json(reply.content, reply.model))
+    if verb == "POST" and route == "/v1/completions":
+        val prompt = extract_json_string(body, "prompt")
+        if prompt.trim() == "":
+            return (400, _build_err_json("prompt required", 400))
+        val model = parse_chat_request_model(body)
+        val reply = generate(cfg, model, prompt, cfg.max_tokens)
+        if not reply.ok:
+            val code = if reply.status_code > 0: reply.status_code else: 503
+            return (code, _build_err_json(reply.error, code))
+        return (200, _build_text_completion_json(reply.content, reply.model))
+    (404, _build_err_json("not found: " + route, 404))
+
+fn _http_dispatch(req: LoopbackHttpReqV1) -> LoopbackHttpRespV1:
+    val res = slang_runner_handle_v1(
+        _SLANG_SRV_CFG,
+        req.method,
+        req.path,
+        req.body,
+        _SLANG_SRV_GEN
+    )
+    LoopbackHttpRespV1(
+        status_code: res.0,
+        content_type: "application/json; charset=utf-8",
+        body: res.1,
+        extra_headers: []
+    )
+
+pub fn slang_llm_server_start_with_generator_v1(
+    cfg: SlangRunnerConfigV1,
+    generate: fn(SlangRunnerConfigV1, text, text, i64) -> SlangRunnerReplyV1
+) -> Result<(), text>:
+    val safe_host = slang_runner_validate_bind_host_v1(cfg.host)?
+    val safe_port = if cfg.port > 0: cfg.port else: 8721
+    _SLANG_SRV_CFG = SlangRunnerConfigV1(
+        host: safe_host,
+        port: safe_port,
+        model_root: cfg.model_root,
+        default_model: cfg.default_model,
+        max_tokens: cfg.max_tokens,
+        hello_fixture: cfg.hello_fixture,
+        n_ctx: cfg.n_ctx
+    )
+    _SLANG_SRV_GEN = generate
+    loopback_http_serve_v1(safe_host, safe_port, _http_dispatch)
+
+pub fn slang_llm_server_start_v1(cfg: SlangRunnerConfigV1) -> Result<(), text>:
+    slang_llm_server_start_with_generator_v1(cfg, slang_runner_fixture_or_refuse_generate_v1)
+
+export SlangRunnerConfigV1, SlangRunnerReplyV1
+export slang_runner_validate_bind_host_v1, slang_runner_models_json_v1
+export slang_runner_fixture_or_refuse_generate_v1, slang_runner_default_generate_v1
+export slang_runner_handle_v1
+export slang_llm_server_start_with_generator_v1, slang_llm_server_start_v1

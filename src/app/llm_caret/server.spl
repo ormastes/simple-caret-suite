@@ -121,6 +121,17 @@ fn build_models_response() -> text:
     r = r + _RB()
     r
 
+fn build_models_response_with_local_v1(slang_model: text, include_agy: bool) -> text:
+    var out = build_models_response()
+    if slang_model.trim() != "":
+        val sm = "{\"id\":\"" + _escape_json(slang_model.trim()) +
+            "\",\"provider\":\"slang\"}"
+        out = out.substring(0, out.byte_len() - 2) + "," + sm + "]}"
+    if include_agy:
+        val agy = "{\"id\":\"agy-cli\",\"provider\":\"agy_cli\"}"
+        out = out.substring(0, out.byte_len() - 2) + "," + agy + "]}"
+    out
+
 fn build_models_response_with_image_v1(profile_id: text, model_id: text,
         provider: text) -> text:
     val base = build_models_response()

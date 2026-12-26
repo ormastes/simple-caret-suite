@@ -35,6 +35,11 @@ use app.llm_caret.model_catalog_v1.{
     model_backend_from_name_v1
 }
 use app.llm_caret.openai_compat.{CompatRequest}
+use app.llm_caret.cs_client_v1.{
+    CsClientConfigV1,
+    cs_client_hello_local_llm_v1,
+    cs_client_hello_agy_subscription_v1
+}
 
 # ---------------------------------------------------------------------------
 # Module-level state (single source of truth for CS profile/usage/model state)
@@ -849,6 +854,53 @@ pub fn cs_wf_model_step(d: CsDashboard, line: text, now_ms: i64 = 1000) -> (CsDa
         return (d, "model test ok: " + res.content, false)
     (d, "unknown /model subcommand '" + op + "'", false)
 
+# ---------------------------------------------------------------------------
+# /hello command handler (local LLM via CS server, or `agy` via local CLI)
+# ---------------------------------------------------------------------------
+
+pub fn cs_wf_hello_step(
+    d: CsDashboard,
+    line: text,
+    cfg: CsClientConfigV1,
+    now_ms: i64,
+    transport: fn(CompatRequest) -> (i64, text, text),
+    agy_runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> (CsDashboard, text, bool):
+    val words = _wf_shell_words(line.trim())
+    if words.len() <= 1 or words[1] == "help":
+        return (d, "usage: /hello <local [model]|agy <sub_id> [model]>", false)
+    val target = words[1]
+    if target == "local":
+        val model = if words.len() >= 3: words[2] else: "slang-local"
+        val res = cs_client_hello_local_llm_v1(cfg, model, "Say hello world", transport)
+        if not res.ok:
+            return (d, "hello local error (" + res.status_code.to_text() + "): " + res.error, false)
+        return (d, "hello[" + res.route + "] model=" + res.model + ": " + res.content, false)
+    if target == "agy":
+        if words.len() < 3:
+            return (d, "usage: /hello agy <sub_id> [model]", false)
+        match cs_wf_ensure_sub_store():
+            case Err(err):
+                return (d, "sub store error: " + err, false)
+            case Ok(_): ()
+        val sub_id = words[2]
+        val model = if words.len() >= 4: words[3] else: ""
+        val prev_usage = _wf_usage_store.clone_snapshot()
+        val (res, next_usage) = cs_client_hello_agy_subscription_v1(
+            cfg, sub_id, model, "Say hello world",
+            _wf_sub_store, _wf_usage_store, now_ms, agy_runner
+        )
+        if not res.ok:
+            return (d, "hello agy error (" + res.status_code.to_text() + "): " + res.error, false)
+        _wf_usage_store = next_usage
+        match _wf_usage_store.save():
+            case Err(se):
+                _wf_usage_store = prev_usage
+                return (d, "hello agy usage save error: " + se, false)
+            case Ok(_): ()
+        return (d, "hello[" + res.route + "] sub=" + res.subscription_id + ": " + res.content, false)
+    (d, "unknown /hello target '" + target + "' (expected local|agy)", false)
+
 export cs_wf_ensure_sub_store, cs_wf_sub_reset_store, cs_wf_sub_store_error,
     cs_wf_sub_store_snapshot, cs_wf_usage_store_snapshot, cs_wf_login_agent_snapshot,
     cs_wf_remote_table_snapshot, cs_wf_auth_scope,
@@ -862,4 +914,5 @@ export cs_wf_ensure_sub_store, cs_wf_sub_reset_store, cs_wf_sub_store_error,
     cs_wf_sub_handle_logout, cs_wf_sub_handle_remove, cs_wf_sub_handle_usage,
     cs_wf_sub_handle_rate_limit, cs_wf_sub_step,
     cs_wf_ensure_model_catalog, cs_wf_model_catalog_reset_store,
-    cs_wf_model_catalog_snapshot, cs_wf_model_catalog_error, cs_wf_model_step
+    cs_wf_model_catalog_snapshot, cs_wf_model_catalog_error, cs_wf_model_step,
+    cs_wf_hello_step

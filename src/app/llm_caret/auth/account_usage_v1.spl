@@ -159,9 +159,24 @@ fn _add_optional_counter(prev: i64, delta: i64) -> i64:
     prev + delta
 
 fn _parse_i64_checked(raw: text) -> Result<i64, text>:
-    match raw.to_int():
-        case Some(v): Ok(v)
-        case None: Err("account-usage-invalid-int:" + raw)
+    val s = raw.trim()
+    if s == "":
+        return Err("account-usage-invalid-int:" + raw)
+    var i: i64 = 0
+    var neg = false
+    if s.byte_at(0) == 45: # '-'
+        if s.byte_len() == 1:
+            return Err("account-usage-invalid-int:" + raw)
+        neg = true
+        i = 1
+    var acc: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return Err("account-usage-invalid-int:" + raw)
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Ok(if neg: 0 - acc else: acc)
 
 fn _format_optional_i64(value: i64) -> text:
     if value < 0:

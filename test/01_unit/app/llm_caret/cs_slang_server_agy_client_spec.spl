@@ -1,0 +1,199 @@
+# @cover src/app/llm_caret/agy_cli.spl 80%
+# @cover src/app/llm_caret/slang_llm_server_v1.spl 80%
+# @cover src/app/llm_caret/cs_client_v1.spl 80%
+# @cover src/app/llm_caret/cs_profile_workflow_v1.spl 80%
+"""
+## Purpose and audience
+Unit and integration verification for:
+- Local `slang` LLM runner server (`slang_llm_server_v1`): loopback bind guard,
+  `/health`, `/v1/models`, honest `503 model_not_runnable` when no backend/GGUF
+  is installed, and opt-in `--hello-fixture` hello-world response.
+- CS server local-LLM bridge + CS client (`cs_client_v1`): bearer auth guard,
+  `/v1/health`, `/v1/models`, and full `cs_client -> cs_server -> slang_server`
+  hello-world chain.
+- Local `agy` CLI subscription adapter (`agy_cli` + `cs_client_hello_agy_subscription_v1`
+  + `cs_wf_hello_step`): isolated env plan (`HOME`, `XDG_CONFIG_HOME`,
+  `CARET_SUBSCRIPTION_ID`, zero raw secrets), fail-closed account verification,
+  and `MeasuredLocal` usage persistence.
+Audience: Caret Suite engineers and operators.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    LoginHandoffStateV1,
+    subscription_profile_new
+}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.openai_compat.{CompatRequest}
+use app.llm_caret.agy_cli.{
+    build_agy_args,
+    build_agy_subscription_invocation,
+    parse_agy_response
+}
+use app.llm_caret.slang_llm_server_v1.{
+    SlangRunnerConfigV1,
+    slang_runner_validate_bind_host_v1,
+    slang_runner_default_generate_v1,
+    slang_runner_handle_v1
+}
+use app.llm_caret.cs_client_v1.{
+    CsClientConfigV1,
+    cs_server_local_llm_handle_v1,
+    cs_client_health_v1,
+    cs_client_models_v1,
+    cs_client_hello_local_llm_v1,
+    cs_client_hello_agy_subscription_v1
+}
+use app.llm_caret.cs_dashboard_model.{cs_dashboard_new}
+use app.llm_caret.cs_profile_workflow_v1.{
+    cs_wf_sub_reset_store,
+    cs_wf_sub_step,
+    cs_wf_sub_store_snapshot,
+    cs_wf_set_sub_store,
+    cs_wf_sub_save_quiet,
+    cs_wf_usage_store_snapshot,
+    cs_wf_hello_step
+}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _fixture_slang_transport(req: CompatRequest) -> (i64, text, text):
+    val cfg = SlangRunnerConfigV1(default_model: "slang-local", hello_fixture: true)
+    val path = if req.url.contains("/v1/models"): "/v1/models"
+        elif req.url.contains("/v1/chat/completions"): "/v1/chat/completions"
+        elif req.url.contains("/health"): "/health"
+        else: "/missing"
+    val (code, body) = slang_runner_handle_v1(cfg, req.method, path, req.body, slang_runner_default_generate_v1)
+    (code, body, "")
+
+fn _cs_server_transport_authed(req: CompatRequest) -> (i64, text, text):
+    val path = if req.url.contains("/v1/health"): "/v1/health"
+        elif req.url.contains("/v1/models"): "/v1/models"
+        elif req.url.contains("/v1/chat/completions"): "/v1/chat/completions"
+        else: "/missing"
+    val auth = if req.headers.contains("Bearer test-token"): "Bearer test-token" else: ""
+    val (code, body) = cs_server_local_llm_handle_v1(
+        req.method, path, auth, req.body, "test-token",
+        "http://127.0.0.1:8721", "slang-local", _fixture_slang_transport
+    )
+    (code, body, "")
+
+fn _fake_agy_runner_ok(exe: text, args: [text], env_pairs: [text]) -> (text, text, i64):
+    val joined_env = env_pairs.join(";")
+    if not joined_env.contains("HOME=") or not joined_env.contains("CARET_SUBSCRIPTION_ID=agy-main"):
+        return ("", "missing isolation env", 2)
+    ("hello world", "", 0)
+
+fn _fake_agy_runner_fail(exe: text, args: [text], env_pairs: [text]) -> (text, text, i64):
+    ("", "auth expired", 1)
+
+describe "Slang local LLM server runner":
+    it "restricts bind hosts to loopback":
+        expect(slang_runner_validate_bind_host_v1("127.0.0.1").is_ok()).to_equal(true)
+        expect(slang_runner_validate_bind_host_v1("localhost").is_ok()).to_equal(true)
+        expect(slang_runner_validate_bind_host_v1("::1").is_ok()).to_equal(true)
+        expect(slang_runner_validate_bind_host_v1("0.0.0.0").is_err()).to_equal(true)
+
+    it "serves /health, /v1/models, and honest 503 when no backend or model exists":
+        val cfg = SlangRunnerConfigV1(
+            model_root: TMP_ROOT + "/skydive_no_models_9f2",
+            default_model: "missing-gguf",
+            hello_fixture: false
+        )
+        val (hc, hb) = slang_runner_handle_v1(cfg, "GET", "/health", "", slang_runner_default_generate_v1)
+        expect(hc).to_equal(200)
+        expect(hb).to_contain("slang_llm_server")
+
+        val (mc, mb) = slang_runner_handle_v1(cfg, "GET", "/v1/models", "", slang_runner_default_generate_v1)
+        expect(mc).to_equal(200)
+        expect(mb).to_contain("missing-gguf")
+
+        val body = "{\"model\":\"missing-gguf\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello world\"}]}"
+        val (cc, cb) = slang_runner_handle_v1(cfg, "POST", "/v1/chat/completions", body, slang_runner_default_generate_v1)
+        expect(cc).to_equal(503)
+        expect(cb).to_contain("model_not_runnable")
+
+    it "answers hello world in explicit opt-in hello_fixture mode":
+        val cfg = SlangRunnerConfigV1(default_model: "slang-local", hello_fixture: true)
+        val body = "{\"model\":\"slang-local\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello world\"}]}"
+        val (code, resp) = slang_runner_handle_v1(cfg, "POST", "/v1/chat/completions", body, slang_runner_default_generate_v1)
+        expect(code).to_equal(200)
+        expect(resp).to_contain("hello world")
+
+describe "CS server local-LLM bridge and CS client":
+    it "enforces bearer auth and completes cs_client -> cs_server -> slang hello world":
+        val bad_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "")
+        expect(cs_client_health_v1(bad_cfg, _cs_server_transport_authed).is_err()).to_equal(true)
+
+        val good_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "test-token")
+        expect(cs_client_health_v1(good_cfg, _cs_server_transport_authed).unwrap()).to_contain("llm_caret")
+        val models = cs_client_models_v1(good_cfg, _cs_server_transport_authed).unwrap()
+        expect(models).to_contain("slang-local")
+
+        val hello = cs_client_hello_local_llm_v1(good_cfg, "slang-local", "Say hello world", _cs_server_transport_authed)
+        expect(hello.ok).to_equal(true)
+        expect(hello.route).to_equal("cs_client->cs_server->slang_local_llm")
+        expect(hello.content).to_contain("hello world")
+
+describe "CS client agy subscription access via local agy CLI":
+    it "builds safe args and isolated env, fails closed, and records measured usage":
+        val args = build_agy_args("hello", "gemini-2.5", "conv-1", ["--effort", "low"])
+        expect(args).to_equal(["-p", "hello", "--output-format", "text", "--disable-slash-commands", "--model", "gemini-2.5", "--conversation", "conv-1", "--effort", "low"])
+        expect(parse_agy_response("hello world\n", "gemini-2.5", "conv-1", "agy-main").content).to_equal("hello world")
+
+        val base = TMP_ROOT + "/skydive_cs_agy_spec"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        var store = CaretSubscriptionStoreV1.new(base + "/subs.sdn")
+        val agy_prof = subscription_profile_new("agy-main", ProviderCliProviderV1.Agy, "agy-main", base + "/iso/agy", SubscriptionAuthModeV1.BrowserOAuth).unwrap()
+        val codex_prof = subscription_profile_new("cx-1", ProviderCliProviderV1.Codex, "cx-1", base + "/iso/cx", SubscriptionAuthModeV1.BrowserOAuth).unwrap()
+        expect(store.add_profile(agy_prof).is_ok()).to_equal(true)
+        expect(store.add_profile(codex_prof).is_ok()).to_equal(true)
+
+        step("Reject unauthenticated and wrong-provider profiles")
+        expect(build_agy_subscription_invocation("agy", "hi", "", "", [], agy_prof, store, "local").is_err()).to_equal(true)
+        expect(build_agy_subscription_invocation("agy", "hi", "", "", [], codex_prof, store, "local").is_err()).to_equal(true)
+
+        step("Authenticate agy-main and verify isolated env + host check")
+        expect(store.update_profile_status("agy-main", LoginHandoffStateV1.Authenticated, 1000).is_ok()).to_equal(true)
+        expect(build_agy_subscription_invocation("agy", "hi", "", "", [], agy_prof, store, "worker-b").is_err()).to_equal(true)
+        val inv = build_agy_subscription_invocation("agy", "hi", "gemini-2.5", "", [], agy_prof, store, "local").unwrap()
+        expect(inv.env_pairs.join("\n")).to_contain("HOME=" + base + "/iso/agy")
+        expect(inv.env_pairs.join("\n")).to_contain("XDG_CONFIG_HOME=" + base + "/iso/agy/.config")
+        expect(inv.env_pairs.join("\n")).to_contain("CARET_SUBSCRIPTION_ID=agy-main")
+
+        step("Run CS client hello via agy runner and verify usage only recorded on success")
+        val cfg = CsClientConfigV1(agy_cli_path: "agy", expected_host: "local")
+        val usage0 = CaretAccountUsageStoreV1.new(base + "/usage.sdn")
+        val (fail_res, usage_after_fail) = cs_client_hello_agy_subscription_v1(
+            cfg, "agy-main", "gemini-2.5", "Say hello world", store, usage0, 1010, _fake_agy_runner_fail
+        )
+        expect(fail_res.ok).to_equal(false)
+        expect(usage_after_fail.format_account_usage("agy-main")).to_contain("measured_requests=0")
+
+        val (ok_res, usage_after_ok) = cs_client_hello_agy_subscription_v1(
+            cfg, "agy-main", "gemini-2.5", "Say hello world", store, usage_after_fail, 1020, _fake_agy_runner_ok
+        )
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.content).to_equal("hello world")
+        expect(usage_after_ok.format_account_usage("agy-main")).to_contain("measured_requests=1")
+
+        step("Verify /hello workflow command for local and agy")
+        cs_wf_sub_reset_store(base + "/wf_subs.sdn")
+        val d = cs_dashboard_new("hello-wf")
+        expect(cs_wf_sub_step(d, "/sub add agy-main agy " + base + "/iso/agy").1).to_contain("added subscription agy-main")
+        var wf_store = cs_wf_sub_store_snapshot()
+        expect(wf_store.update_profile_status("agy-main", LoginHandoffStateV1.Authenticated, 2000).is_ok()).to_equal(true)
+        cs_wf_set_sub_store(wf_store)
+        expect(cs_wf_sub_save_quiet()).to_equal("")
+        val wf_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "test-token", agy_cli_path: "agy")
+        expect(cs_wf_hello_step(d, "/hello local slang-local", wf_cfg, 2010, _cs_server_transport_authed, _fake_agy_runner_ok).1).to_contain("hello world")
+        expect(cs_wf_hello_step(d, "/hello agy agy-main", wf_cfg, 2020, _cs_server_transport_authed, _fake_agy_runner_ok).1).to_contain("hello world")
+        expect(cs_wf_usage_store_snapshot().format_account_usage("agy-main")).to_contain("measured_requests=1")
+
+        val _c1 = dir_remove_all(base)

@@ -1,0 +1,742 @@
+#![allow(primitive_api)] # CS client/server bridge exposes HTTP status codes, timestamps, and flags
+# Caret Suite (CS) Local-LLM Server Bridge & Client (Local LLM + `agy` Subscription)
+#
+# Provides:
+#   1. Pure CS server handler + loopback server bridging `/v1/health`, `/v1/models`,
+#      and `/v1/chat/completions` to the local `slang` LLM server (`slang_llm_server_v1`).
+#   2. CS client helpers calling the CS server over OpenAI-compatible HTTP for
+#      local LLM hello-world.
+#   3. CS client helper invoking the local `agy` CLI with verified Caret
+#      subscription isolation and recording honest `MeasuredLocal` usage.
+
+use std.nogc_sync_mut.io.http_client_core.{http_request_raw_timeout}
+use app.llm_caret.loopback_http_v1.{
+    LoopbackHttpReqV1,
+    LoopbackHttpRespV1,
+    loopback_http_serve_v1
+}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use app.llm_caret.json_helpers.{jo3, jo4, jo5, jo6, jp, js, ja, build_message_json}
+use app.llm_caret.openai_compat.{
+    CompatRequest,
+    compat_models_url,
+    build_compat_headers,
+    build_compat_request,
+    parse_compat_models_response,
+    parse_compat_response
+}
+use app.llm_caret.server.{
+    build_health_response,
+    build_models_response_with_local_v1,
+    build_chat_completion_response,
+    build_error_response,
+    parse_chat_request_model,
+    parse_chat_request_content
+}
+use app.llm_caret.slang_llm_server_v1.{slang_runner_validate_bind_host_v1}
+use app.llm_caret.agy_cli.{
+    build_agy_subscription_invocation,
+    agy_cli_send_with_runner,
+    agy_cli_host_runner
+}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{
+    UsageSourceV1,
+    AccountUsageEventV1,
+    CaretAccountUsageStoreV1
+}
+
+pub struct CsClientConfigV1:
+    cs_server_url: text = "http://127.0.0.1:8317"
+    bearer_token: text = ""
+    slang_server_url: text = "http://127.0.0.1:8721"
+    agy_cli_path: text = "agy"
+    expected_host: text = "local"
+
+pub struct CsHelloResultV1:
+    ok: bool
+    route: text
+    provider: text
+    model: text
+    content: text
+    subscription_id: text
+    status_code: i64
+    error: text
+
+var _CS_LOCAL_LLM_SLANG_URL: text = "http://127.0.0.1:8721"
+var _CS_LOCAL_LLM_DEFAULT_MODEL: text = "slang-local"
+var _CS_LOCAL_LLM_TOKEN: text = ""
+
+fn _trim_trailing_slash(url: text) -> text:
+    var out = url.trim()
+    while out.ends_with("/") and out.byte_len() > 1:
+        out = out.slice(0, out.byte_len() - 1)
+    out
+
+fn _bearer_ok(auth_header: text, required: text) -> bool:
+    if required == "":
+        return true
+    val prefix = "Bearer "
+    if not auth_header.starts_with(prefix):
+        return false
+    auth_header.slice(prefix.byte_len(), auth_header.byte_len()) == required
+
+pub fn cs_client_http_transport_v1(req: CompatRequest) -> (i64, text, text):
+    http_request_raw_timeout(req.method, req.url, req.headers, req.body, 30000)
+
+# ---------------------------------------------------------------------------
+# CS Server Local-LLM Bridge
+# ---------------------------------------------------------------------------
+
+pub fn cs_server_local_llm_handle_v1(
+    method: text,
+    path: text,
+    auth_header: text,
+    body: text,
+    required_token: text,
+    slang_url: text,
+    default_model: text,
+    downstream_transport: fn(CompatRequest) -> (i64, text, text)
+) -> (i64, text):
+    if not _bearer_ok(auth_header, required_token):
+        return (401, build_error_response("missing or invalid bearer token", 401))
+    val verb = method.trim().upper()
+    val qidx = path.find("?")
+    val route = (if qidx < 0: path else: path.slice(0, qidx)).trim()
+    if verb == "GET" and route == "/v1/health":
+        return (200, build_health_response())
+    if verb == "GET" and route == "/v1/models":
+        val req = CompatRequest(
+            method: "GET",
+            url: compat_models_url(slang_url),
+            headers: build_compat_headers(""),
+            body: ""
+        )
+        val res = downstream_transport(req)
+        if res.0 == 200 and res.1.trim() != "":
+            return (200, res.1)
+        return (200, build_models_response_with_local_v1(default_model, true))
+    if verb == "POST" and route == "/v1/chat/completions":
+        val prompt = parse_chat_request_content(body)
+        if prompt.trim() == "":
+            return (400, build_error_response("messages required", 400))
+        val requested_model = parse_chat_request_model(body)
+        val use_model = if requested_model.trim() == "": default_model else: requested_model.trim()
+        val messages_json = ja([build_message_json("user", prompt)])
+        val req = build_compat_request(slang_url, "", use_model, messages_json, 512, -1.0)
+        val res = downstream_transport(req)
+        if res.0 != 200:
+            val detail = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "upstream error " + res.0.to_text()
+            return (502, build_error_response("slang upstream failed: " + detail, 502))
+        val parsed = parse_compat_response(res.1)
+        if parsed.is_error:
+            return (502, build_error_response("slang upstream error: " + parsed.error, 502))
+        val out_model = if parsed.model.trim() == "": use_model else: parsed.model
+        val finish = if parsed.finish_reason.trim() == "": "stop" else: parsed.finish_reason
+        return (200, build_chat_completion_response(parsed.content, out_model, finish, parsed.prompt_tokens, parsed.completion_tokens))
+    (404, build_error_response("not found: " + route, 404))
+
+fn _cs_local_llm_http_dispatch(req: LoopbackHttpReqV1) -> LoopbackHttpRespV1:
+    val res = cs_server_local_llm_handle_v1(
+        req.method,
+        req.path,
+        req.header("Authorization"),
+        req.body,
+        _CS_LOCAL_LLM_TOKEN,
+        _CS_LOCAL_LLM_SLANG_URL,
+        _CS_LOCAL_LLM_DEFAULT_MODEL,
+        cs_client_http_transport_v1
+    )
+    LoopbackHttpRespV1(
+        status_code: res.0,
+        content_type: "application/json; charset=utf-8",
+        body: res.1,
+        extra_headers: []
+    )
+
+pub fn cs_server_local_llm_start_v1(
+    host: text,
+    port: i64,
+    slang_url: text,
+    default_model: text,
+    required_token: text
+) -> Result<(), text>:
+    val safe_host = slang_runner_validate_bind_host_v1(host)?
+    val safe_port = if port > 0: port else: 8317
+    _CS_LOCAL_LLM_SLANG_URL = _trim_trailing_slash(slang_url)
+    _CS_LOCAL_LLM_DEFAULT_MODEL = if default_model.trim() == "": "slang-local" else: default_model.trim()
+    _CS_LOCAL_LLM_TOKEN = required_token
+    loopback_http_serve_v1(safe_host, safe_port, _cs_local_llm_http_dispatch)
+
+# ---------------------------------------------------------------------------
+# CS Client API (local LLM via CS server, and `agy` via local `agy` CLI)
+# ---------------------------------------------------------------------------
+
+pub fn cs_client_health_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val url = _trim_trailing_slash(cfg.cs_server_url) + "/v1/health"
+    val req = CompatRequest(
+        method: "GET",
+        url: url,
+        headers: build_compat_headers(cfg.bearer_token),
+        body: ""
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        val err = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+        return Err("cs-health-failed:" + res.0.to_text() + ":" + err)
+    Ok(res.1)
+
+pub fn cs_client_models_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<[text], text>:
+    val url = _trim_trailing_slash(cfg.cs_server_url) + "/v1/models"
+    val req = CompatRequest(
+        method: "GET",
+        url: url,
+        headers: build_compat_headers(cfg.bearer_token),
+        body: ""
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        val err = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+        return Err("cs-models-failed:" + res.0.to_text() + ":" + err)
+    parse_compat_models_response(res.1)
+
+pub fn cs_client_hello_local_llm_v1(
+    cfg: CsClientConfigV1,
+    model: text,
+    prompt: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> CsHelloResultV1:
+    val use_model = if model.trim() == "": "slang-local" else: model.trim()
+    val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val messages_json = ja([build_message_json("user", use_prompt)])
+    val req = build_compat_request(cfg.cs_server_url, cfg.bearer_token, use_model, messages_json, 128, -1.0)
+    val res = transport(req)
+    if res.0 != 200:
+        val err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
+        return CsHelloResultV1(
+            ok: false,
+            route: "cs_client->cs_server->slang_local_llm",
+            provider: "slang",
+            model: use_model,
+            content: "",
+            subscription_id: "",
+            status_code: res.0,
+            error: err
+        )
+    val parsed = parse_compat_response(res.1)
+    if parsed.is_error:
+        return CsHelloResultV1(
+            ok: false,
+            route: "cs_client->cs_server->slang_local_llm",
+            provider: "slang",
+            model: use_model,
+            content: "",
+            subscription_id: "",
+            status_code: 502,
+            error: parsed.error
+        )
+    CsHelloResultV1(
+        ok: true,
+        route: "cs_client->cs_server->slang_local_llm",
+        provider: "slang",
+        model: if parsed.model.trim() == "": use_model else: parsed.model,
+        content: parsed.content,
+        subscription_id: "",
+        status_code: 200,
+        error: ""
+    )
+
+pub fn cs_client_hello_agy_subscription_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    model: text,
+    prompt: text,
+    store: CaretSubscriptionStoreV1,
+    usage_store: CaretAccountUsageStoreV1,
+    now_ms: i64,
+    runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> (CsHelloResultV1, CaretAccountUsageStoreV1):
+    var next_usage = usage_store
+    val profile = match store.find_profile(sub_id):
+        case Some(p): p
+        case None:
+            return (CsHelloResultV1(
+                ok: false,
+                route: "cs_client->local_agy_cli",
+                provider: "agy_cli",
+                model: model,
+                content: "",
+                subscription_id: sub_id,
+                status_code: 404,
+                error: "agy-subscription-not-found:" + sub_id
+            ), next_usage)
+    if profile.provider != ProviderCliProviderV1.Agy:
+        return (CsHelloResultV1(
+            ok: false,
+            route: "cs_client->local_agy_cli",
+            provider: "agy_cli",
+            model: model,
+            content: "",
+            subscription_id: sub_id,
+            status_code: 400,
+            error: "agy-subscription-provider-mismatch:" + sub_id
+        ), next_usage)
+    val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val inv = match build_agy_subscription_invocation(
+        cfg.agy_cli_path, use_prompt, model, "", [], profile, store, cfg.expected_host
+    ):
+        case Ok(i): i
+        case Err(e):
+            return (CsHelloResultV1(
+                ok: false,
+                route: "cs_client->local_agy_cli",
+                provider: "agy_cli",
+                model: model,
+                content: "",
+                subscription_id: sub_id,
+                status_code: 403,
+                error: e
+            ), next_usage)
+    val resp = agy_cli_send_with_runner(inv, model, "", sub_id, runner)
+    if resp.is_error:
+        return (CsHelloResultV1(
+            ok: false,
+            route: "cs_client->local_agy_cli",
+            provider: "agy_cli",
+            model: model,
+            content: "",
+            subscription_id: sub_id,
+            status_code: 502,
+            error: resp.error
+        ), next_usage)
+    val ev = AccountUsageEventV1(
+        event_id: "cs-agy-hello-" + sub_id + "-" + now_ms.to_text(),
+        sub_id: sub_id,
+        source: UsageSourceV1.MeasuredLocal,
+        sessions_delta: 0,
+        active_duration_ms_delta: 0,
+        requests_delta: 1,
+        input_tokens_delta: 0,
+        output_tokens_delta: 0,
+        recorded_at_ms: now_ms
+    )
+    val _rec = next_usage.record_event(ev)
+    (CsHelloResultV1(
+        ok: true,
+        route: "cs_client->local_agy_cli",
+        provider: "agy_cli",
+        model: if resp.model.trim() == "": model else: resp.model,
+        content: resp.content,
+        subscription_id: sub_id,
+        status_code: 200,
+        error: ""
+    ), next_usage)
+
+pub fn cs_client_hello_local_llm_live_v1(cfg: CsClientConfigV1, model: text, prompt: text) -> CsHelloResultV1:
+    cs_client_hello_local_llm_v1(cfg, model, prompt, cs_client_http_transport_v1)
+
+pub fn cs_client_hello_agy_subscription_live_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    model: text,
+    prompt: text,
+    store: CaretSubscriptionStoreV1,
+    usage_store: CaretAccountUsageStoreV1,
+    now_ms: i64
+) -> (CsHelloResultV1, CaretAccountUsageStoreV1):
+    cs_client_hello_agy_subscription_v1(
+        cfg, sub_id, model, prompt, store, usage_store, now_ms, agy_cli_host_runner
+    )
+
+# ---------------------------------------------------------------------------
+# CS Server multi-backend routing & management client API
+# ---------------------------------------------------------------------------
+
+fn _cs_json_headers(cfg: CsClientConfigV1, server_id: text = "", account_id: text = "") -> text:
+    var h = build_compat_headers(cfg.bearer_token)
+    if server_id.trim() != "":
+        h = "X-Caret-Server: " + server_id.trim() + "\n" + h
+    if account_id.trim() != "":
+        h = "X-Caret-Account: " + account_id.trim() + "\n" + h
+    h
+
+fn _cs_http_json(
+    cfg: CsClientConfigV1,
+    method: text,
+    path: text,
+    body: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val req = CompatRequest(
+        method: method,
+        url: _trim_trailing_slash(cfg.cs_server_url) + path,
+        headers: _cs_json_headers(cfg, "", ""),
+        body: body
+    )
+    val res = transport(req)
+    if res.0 < 200 or res.0 >= 300:
+        val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+        return Err("cs-http-" + res.0.to_text() + ":" + detail)
+    Ok(res.1)
+
+pub fn cs_client_chat_via_server_v1(
+    cfg: CsClientConfigV1,
+    server_id: text,
+    account_id: text,
+    model: text,
+    prompt: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> CsHelloResultV1:
+    val use_model = if model.trim() == "": server_id.trim() else: model.trim()
+    val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val messages_json = ja([build_message_json("user", use_prompt)])
+    val req_body = jo4(
+        jp("model", js(use_model)),
+        jp("server", js(server_id.trim())),
+        jp("account", js(account_id.trim())),
+        jp("messages", messages_json)
+    )
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/v1/chat/completions",
+        headers: _cs_json_headers(cfg, server_id, account_id),
+        body: req_body
+    )
+    val res = transport(req)
+    val route = "cs_client->cs_server->" + server_id
+    if res.0 != 200:
+        val err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
+        return CsHelloResultV1(
+            ok: false,
+            route: route,
+            provider: server_id,
+            model: use_model,
+            content: "",
+            subscription_id: account_id,
+            status_code: res.0,
+            error: err
+        )
+    val parsed = parse_compat_response(res.1)
+    if parsed.is_error:
+        return CsHelloResultV1(
+            ok: false,
+            route: route,
+            provider: server_id,
+            model: use_model,
+            content: "",
+            subscription_id: account_id,
+            status_code: 502,
+            error: parsed.error
+        )
+    CsHelloResultV1(
+        ok: true,
+        route: route,
+        provider: server_id,
+        model: if parsed.model.trim() == "": use_model else: parsed.model,
+        content: parsed.content,
+        subscription_id: account_id,
+        status_code: 200,
+        error: ""
+    )
+
+pub fn cs_client_add_account_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    provider: text,
+    config_dir: text,
+    auth_mode: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo4(
+        jp("sub_id", js(sub_id)),
+        jp("provider", js(provider)),
+        jp("config_dir", js(config_dir)),
+        jp("auth_mode", js(auth_mode))
+    )
+    _cs_http_json(cfg, "POST", "/v1/accounts", body, transport)
+
+pub fn cs_client_authenticate_account_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo3(jp("sub_id", js(sub_id)), jp("action", js("authenticate")), jp("scope", js("local")))
+    _cs_http_json(cfg, "POST", "/v1/accounts/authenticate", body, transport)
+
+pub fn cs_client_list_accounts_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "GET", "/v1/accounts", "", transport)
+
+pub fn cs_client_account_usage_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val path = if sub_id.trim() == "": "/v1/accounts/usage" else: "/v1/accounts/usage?sub_id=" + sub_id.trim()
+    _cs_http_json(cfg, "GET", path, "", transport)
+
+pub fn cs_client_register_server_v1(
+    cfg: CsClientConfigV1,
+    server_id: text,
+    kind: text,
+    endpoint: text,
+    default_model: text,
+    default_account: text,
+    lan_permitted: bool,
+    trust_ref: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val lan_txt = if lan_permitted: "true" else: "false"
+    val body = jo6(
+        jp("server_id", js(server_id)),
+        jp("kind", js(kind)),
+        jp("endpoint", js(endpoint)),
+        jp("default_model", js(default_model)),
+        jp("default_account", js(default_account)),
+        jp("lan_permitted", lan_txt)
+    )
+    val full_body = if trust_ref.trim() != "":
+        body.substring(0, body.byte_len() - 1) + "," + jp("trust_ref", js(trust_ref)) + "," + jp("enabled", "true") + body.substring(body.byte_len() - 1)
+    else:
+        body.substring(0, body.byte_len() - 1) + "," + jp("enabled", "true") + body.substring(body.byte_len() - 1)
+    _cs_http_json(cfg, "POST", "/v1/servers", full_body, transport)
+
+pub fn cs_client_list_servers_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "GET", "/v1/servers", "", transport)
+
+pub fn cs_client_add_principal_v1(
+    cfg: CsClientConfigV1,
+    principal_id: text,
+    role: text,
+    token: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo4(
+        jp("kind", js("principal")),
+        jp("principal_id", js(principal_id)),
+        jp("role", js(role)),
+        jp("token", js(token))
+    )
+    _cs_http_json(cfg, "POST", "/v1/access", body, transport)
+
+pub fn cs_client_grant_access_v1(
+    cfg: CsClientConfigV1,
+    grant_id: text,
+    principal_id: text,
+    server_id: text,
+    account_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo6(
+        jp("kind", js("grant")),
+        jp("grant_id", js(grant_id)),
+        jp("principal_id", js(principal_id)),
+        jp("server_id", js(server_id)),
+        jp("account_id", js(account_id)),
+        jp("allow_manage", "false")
+    )
+    _cs_http_json(cfg, "POST", "/v1/access", body, transport)
+
+pub fn cs_client_revoke_access_v1(
+    cfg: CsClientConfigV1,
+    grant_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "DELETE", "/v1/access/" + grant_id.trim(), "", transport)
+
+pub fn cs_client_setup_html_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "GET", "/setup", "", transport)
+
+pub fn cs_client_add_principal_with_scopes_v1(
+    cfg: CsClientConfigV1,
+    principal_id: text,
+    role: text,
+    token: text,
+    scopes: [text],
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo5(
+        jp("kind", js("principal")),
+        jp("principal_id", js(principal_id)),
+        jp("role", js(role)),
+        jp("token", js(token)),
+        jp("scopes", js(scopes.join("|")))
+    )
+    _cs_http_json(cfg, "POST", "/v1/access", body, transport)
+
+pub fn cs_client_issue_pairing_code_v1(
+    cfg: CsClientConfigV1,
+    owner_id: text,
+    code: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo3(jp("owner_id", js(owner_id)), jp("code", js(code)), jp("kind", js("pairing")))
+    _cs_http_json(cfg, "POST", "/cs/v1/devices/pairing-code", body, transport)
+
+pub fn cs_client_pair_device_v1(
+    cfg: CsClientConfigV1,
+    code: text,
+    device_id: text,
+    label: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo3(jp("code", js(code)), jp("device_id", js(device_id)), jp("label", js(label)))
+    _cs_http_json(cfg, "POST", "/cs/v1/devices/pair", body, transport)
+
+pub fn cs_client_start_account_login_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    owner_id: text,
+    verification_uri: text,
+    user_code: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo4(
+        jp("owner_id", js(owner_id)),
+        jp("profile_label", js(sub_id)),
+        jp("verification_uri", js(verification_uri)),
+        jp("user_code", js(user_code))
+    )
+    _cs_http_json(cfg, "POST", "/cs/v1/accounts/" + sub_id.trim() + "/login", body, transport)
+
+pub fn cs_client_logout_account_v1(
+    cfg: CsClientConfigV1,
+    sub_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "POST", "/cs/v1/accounts/" + sub_id.trim() + "/logout", jo3(jp("sub_id", js(sub_id)), jp("action", js("logout")), jp("scope", js("local"))), transport)
+
+pub fn cs_client_list_approvals_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "GET", "/cs/v1/approvals", "", transport)
+
+pub fn cs_client_claim_approval_v1(
+    cfg: CsClientConfigV1,
+    approval_id: text,
+    device_id: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val hdrs = "X-Caret-Device: " + device_id.trim() + "\n" + _cs_json_headers(cfg, "", "")
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/approvals/" + approval_id.trim() + "/claim",
+        headers: hdrs,
+        body: jo3(jp("approval_id", js(approval_id)), jp("device_id", js(device_id)), jp("action", js("claim")))
+    )
+    val res = transport(req)
+    if res.0 < 200 or res.0 >= 300:
+        val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+        return Err("cs-http-" + res.0.to_text() + ":" + detail)
+    Ok(res.1)
+
+pub fn cs_client_config_validate_v1(
+    cfg: CsClientConfigV1,
+    policy_sdn: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val body = jo3(jp("policy_sdn", js(policy_sdn)), jp("action", js("validate")), jp("mode", js("dry-run")))
+    _cs_http_json(cfg, "POST", "/cs/v1/config/validate", body, transport)
+
+pub fn cs_client_config_apply_v1(
+    cfg: CsClientConfigV1,
+    expected_revision: i64,
+    policy_sdn: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val hdrs = "If-Match: " + expected_revision.to_text() + "\n" + _cs_json_headers(cfg, "", "")
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/config/apply",
+        headers: hdrs,
+        body: jo3(jp("policy_sdn", js(policy_sdn)), jp("action", js("apply")), jp("expected_revision", expected_revision.to_text()))
+    )
+    val res = transport(req)
+    if res.0 < 200 or res.0 >= 300:
+        val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
+        return Err("cs-http-" + res.0.to_text() + ":" + detail)
+    Ok(res.1)
+
+pub fn cs_client_config_rollback_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    _cs_http_json(cfg, "POST", "/cs/v1/config/rollback", jo3(jp("action", js("rollback")), jp("mode", js("restore")), jp("target", js("previous"))), transport)
+
+pub fn cs_client_chat_with_idempotency_v1(
+    cfg: CsClientConfigV1,
+    server_id: text,
+    account_id: text,
+    model: text,
+    prompt: text,
+    idempotency_key: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> CsHelloResultV1:
+    val use_model = if model.trim() == "": server_id.trim() else: model.trim()
+    val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val messages_json = ja([build_message_json("user", use_prompt)])
+    val req_body = jo4(
+        jp("model", js(use_model)),
+        jp("server", js(server_id.trim())),
+        jp("account", js(account_id.trim())),
+        jp("messages", messages_json)
+    )
+    var hdrs = _cs_json_headers(cfg, server_id, account_id)
+    if idempotency_key.trim() != "":
+        hdrs = "Idempotency-Key: " + idempotency_key.trim() + "\n" + hdrs
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/v1/chat/completions",
+        headers: hdrs,
+        body: req_body
+    )
+    val res = transport(req)
+    val route = "cs_client->cs_server->" + server_id
+    if res.0 != 200:
+        val err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
+        return CsHelloResultV1(
+            ok: false, route: route, provider: server_id, model: use_model,
+            content: "", subscription_id: account_id, status_code: res.0, error: err
+        )
+    val parsed = parse_compat_response(res.1)
+    if parsed.is_error:
+        return CsHelloResultV1(
+            ok: false, route: route, provider: server_id, model: use_model,
+            content: "", subscription_id: account_id, status_code: 502, error: parsed.error
+        )
+    CsHelloResultV1(
+        ok: true, route: route, provider: server_id,
+        model: if parsed.model.trim() == "": use_model else: parsed.model,
+        content: parsed.content, subscription_id: account_id, status_code: 200, error: ""
+    )
+
+export CsClientConfigV1, CsHelloResultV1, cs_client_http_transport_v1
+export cs_server_local_llm_handle_v1, cs_server_local_llm_start_v1
+export cs_client_health_v1, cs_client_models_v1
+export cs_client_hello_local_llm_v1, cs_client_hello_agy_subscription_v1
+export cs_client_hello_local_llm_live_v1, cs_client_hello_agy_subscription_live_v1
+export cs_client_chat_via_server_v1, cs_client_chat_with_idempotency_v1
+export cs_client_add_account_v1, cs_client_authenticate_account_v1
+export cs_client_list_accounts_v1, cs_client_account_usage_v1
+export cs_client_register_server_v1, cs_client_list_servers_v1
+export cs_client_add_principal_v1, cs_client_add_principal_with_scopes_v1
+export cs_client_grant_access_v1, cs_client_revoke_access_v1
+export cs_client_setup_html_v1, cs_client_issue_pairing_code_v1, cs_client_pair_device_v1
+export cs_client_start_account_login_v1, cs_client_logout_account_v1
+export cs_client_list_approvals_v1, cs_client_claim_approval_v1
+export cs_client_config_validate_v1, cs_client_config_apply_v1, cs_client_config_rollback_v1
