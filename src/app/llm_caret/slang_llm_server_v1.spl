@@ -14,13 +14,14 @@
 #   protocol smoke tests when no GGUF model / `libslang_ggml.so` is installed.
 
 use std.io_runtime.{time_now_unix_micros}
+use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
 use app.llm_caret.loopback_http_v1.{
     LoopbackHttpReqV1,
     LoopbackHttpRespV1,
     loopback_http_serve_v1
 }
-use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo4, jo5, jp, js, ja, extract_json_string}
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo4, jo5, jo6, jp, js, ja, extract_json_string}
 use app.llm_caret.server.{
     parse_chat_request_model,
     parse_chat_request_content
@@ -34,6 +35,10 @@ pub struct SlangRunnerConfigV1:
     max_tokens: i64 = 512
     hello_fixture: bool = false
     n_ctx: i64 = 4096
+    process_generation: i64 = 1
+    max_inflight: i64 = 1
+    stream_mode: text = "none"
+    kv_mode: text = "contiguous"
 
 pub struct SlangRunnerReplyV1:
     ok: bool
@@ -157,6 +162,31 @@ fn _strip_query(path: text) -> text:
         return path
     path.slice(0, idx)
 
+pub fn slang_runner_capabilities_json_v1(cfg: SlangRunnerConfigV1) -> text:
+    val runner_name = if cfg.hello_fixture: "slang_hello_fixture" else: "unattached"
+    val device_name = if cfg.hello_fixture: "cpu-fixture" else: "unknown"
+    val digest = if cfg.hello_fixture:
+        "fixture:" + sha256_text(cfg.default_model).slice(0, 16)
+    else:
+        sha256_text(cfg.default_model + ":" + cfg.model_root).slice(0, 16)
+    val last_refusal = if cfg.hello_fixture: "" else: "model_not_runnable"
+    val p1 = jo6(
+        jp("schema_version", "1"),
+        jp("process_generation", cfg.process_generation.to_text()),
+        jp("resident_model", js(cfg.default_model)),
+        jp("artifact_digest", js(digest)),
+        jp("runner", js(runner_name)),
+        jp("device", js(device_name))
+    )
+    p1.substring(0, p1.byte_len() - 1) +
+        "," + jp("n_ctx", cfg.n_ctx.to_text()) +
+        "," + jp("stream_mode", js(cfg.stream_mode)) +
+        "," + jp("active_slots", "0") +
+        "," + jp("max_inflight", cfg.max_inflight.to_text()) +
+        "," + jp("queue_depth", "0") +
+        "," + jp("kv_mode", js(cfg.kv_mode)) +
+        "," + jp("last_refusal", js(last_refusal)) + "}"
+
 pub fn slang_runner_handle_v1(
     cfg: SlangRunnerConfigV1,
     method: text,
@@ -169,6 +199,8 @@ pub fn slang_runner_handle_v1(
     if verb == "GET" and route == "/health":
         val backend_name = if cfg.hello_fixture: "slang_hello_fixture" else: "slang_local"
         return (200, jo3(jp("status", js("ok")), jp("service", js("slang_llm_server")), jp("backend", js(backend_name))))
+    if verb == "GET" and route == "/v1/slang/capabilities":
+        return (200, slang_runner_capabilities_json_v1(cfg))
     if verb == "GET" and route == "/v1/models":
         return (200, slang_runner_models_json_v1(cfg))
     if verb == "POST" and route == "/v1/chat/completions":
@@ -221,7 +253,11 @@ pub fn slang_llm_server_start_with_generator_v1(
         default_model: cfg.default_model,
         max_tokens: cfg.max_tokens,
         hello_fixture: cfg.hello_fixture,
-        n_ctx: cfg.n_ctx
+        n_ctx: cfg.n_ctx,
+        process_generation: cfg.process_generation,
+        max_inflight: cfg.max_inflight,
+        stream_mode: cfg.stream_mode,
+        kv_mode: cfg.kv_mode
     )
     _SLANG_SRV_GEN = generate
     loopback_http_serve_v1(safe_host, safe_port, _http_dispatch)
@@ -231,6 +267,7 @@ pub fn slang_llm_server_start_v1(cfg: SlangRunnerConfigV1) -> Result<(), text>:
 
 export SlangRunnerConfigV1, SlangRunnerReplyV1
 export slang_runner_validate_bind_host_v1, slang_runner_models_json_v1
+export slang_runner_capabilities_json_v1
 export slang_runner_fixture_or_refuse_generate_v1, slang_runner_default_generate_v1
 export slang_runner_handle_v1
 export slang_llm_server_start_with_generator_v1, slang_llm_server_start_v1

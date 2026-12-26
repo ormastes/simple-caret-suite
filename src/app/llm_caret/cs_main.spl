@@ -552,6 +552,11 @@ fn _cs_sub_handle_input(words: [text], now_ms: i64) -> text:
             "queued user input for " + sub_id + " (state=" + _cs_handoff_state_label(sess.state) +
                 ", queue_len=" + sess.queued_inputs.len().to_text() + ")"
 
+var _cs_allow_fixture_confirm: bool = false
+
+pub fn cs_sub_set_allow_fixture_confirm_v1(enabled: bool):
+    _cs_allow_fixture_confirm = enabled
+
 fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
     if words.len() < 3:
         return "usage: /sub confirm <sub_id> [--exit-code <n>] [--status-output <text>]"
@@ -566,6 +571,8 @@ fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
             return "sub confirm error: missing value for " + flag
         val v = words[i + 1]
         if flag == "--exit-code":
+            if not _cs_allow_fixture_confirm:
+                return "sub confirm error: synthetic_confirmation_refused (--exit-code is restricted to test fixtures)"
             exit_code = v.to_int() ?? -1
             if exit_code < 0:
                 return "sub confirm error: invalid --exit-code " + v
@@ -2143,4 +2150,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_native_keys_via, cs_native_keys_modal_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_sub_store_error_snapshot, cs_usage_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step, cs_model_catalog_reset_store, cs_model_catalog_snapshot, cs_model_catalog_error_snapshot, cs_model_step
+export cs_terminal_keys_via, cs_native_keys_via, cs_native_keys_modal_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_set_allow_fixture_confirm_v1, cs_sub_store_snapshot, cs_sub_store_error_snapshot, cs_usage_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step, cs_model_catalog_reset_store, cs_model_catalog_snapshot, cs_model_catalog_error_snapshot, cs_model_step

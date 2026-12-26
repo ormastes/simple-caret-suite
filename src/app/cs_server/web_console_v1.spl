@@ -1,0 +1,208 @@
+#![allow(primitive_api)] # Web console renders timestamps, revisions, and counts into HTML
+# CS Server 7-Page Server-Rendered HTML Web Console (Zero Secrets, Strict Escaping)
+#
+# Pages:
+#   - `/setup`           Overview (host, revision, active counts, quick links)
+#   - `/setup/accounts`  Accounts & Provider Capability Table (Kimi doctor, Gemini retired)
+#   - `/setup/usage`     Normalized usage, shared windows, UTC + KST (Asia/Seoul) resets
+#   - `/setup/approvals` Redacted approval inbox (NO challenge URLs or device codes)
+#   - `/setup/servers`   Registered endpoints, ownership mode, staged probe & Slang caps
+#   - `/setup/api`       Access grants & scoped inference routes (NO bearer tokens/hashes)
+#   - `/setup/config`    Effective policy revision, redacted SDN snapshot & rollback guide
+#
+# Designed as a pure leaf module with zero dependency on `router_v1.spl` (clean DAG).
+
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
+    subscription_provider_name_v1
+}
+use app.cs_server.access_policy_v1.{
+    CsServerPolicyStoreV1,
+    cs_backend_kind_name_v1
+}
+use app.cs_server.approvals_v1.{CsApprovalInboxV1}
+use app.cs_server.provider_caps_v1.{
+    cs_provider_capabilities_all_v1,
+    provider_cap_state_name_v1
+}
+use app.cs_server.usage_collector_v1.{
+    CsUsageCollectorStoreV1,
+    cs_window_freshness_v1,
+    cs_format_utc_iso_v1,
+    cs_format_kst_v1,
+    cs_format_countdown_v1
+}
+use app.cs_server.server_probe_v1.{
+    CsServerProbeRecordV1,
+    cs_probe_state_name_v1
+}
+
+fn _html_esc(raw: text) -> text:
+    var out = raw.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out = out.replace("'", "&#39;")
+    out
+
+fn _page_shell(title: text, active_route: text, expected_host: text, revision: i64, body_html: text) -> text:
+    var nav = "<nav>"
+    for item in [
+        ("/setup", "Overview"),
+        ("/setup/accounts", "Accounts"),
+        ("/setup/usage", "Usage"),
+        ("/setup/approvals", "Approvals"),
+        ("/setup/servers", "Servers"),
+        ("/setup/api", "API Access"),
+        ("/setup/config", "Config")
+    ]:
+        val cls = if item.0 == active_route: "active" else: "link"
+        nav = nav + "<a class=\"" + cls + "\" href=\"" + item.0 + "\">" + item.1 + "</a> "
+    nav = nav + "</nav>"
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>" + _html_esc(title) +
+        " — CS Server</title></head><body>" +
+        "<header><h1>Caret Suite Server</h1>" +
+        "<p>Host: " + _html_esc(expected_host) + " | Revision: " + revision.to_text() + "</p>" +
+        nav + "</header><main>" + body_html + "</main></body></html>"
+
+pub fn cs_web_console_is_route_v1(route: text) -> bool:
+    (route == "/" or route == "/setup" or route == "/setup/accounts" or
+        route == "/setup/usage" or route == "/setup/approvals" or
+        route == "/setup/servers" or route == "/setup/api" or route == "/setup/config")
+
+pub fn cs_web_console_render_v1(
+    route: text,
+    expected_host: text,
+    policy_store: CsServerPolicyStoreV1,
+    profiles: [SubscriptionProfileV1],
+    profile_states: Dict<text, text>,
+    profile_gens: Dict<text, i64>,
+    approvals: CsApprovalInboxV1,
+    usage_collector: CsUsageCollectorStoreV1,
+    server_probes: Dict<text, CsServerProbeRecordV1>,
+    server_owners: Dict<text, text>,
+    now_ms: i64
+) -> Result<text, text>:
+    val rev = policy_store.revision
+    val servers = policy_store.list_servers()
+    val pending_approvals = approvals.list_public_json("", true)
+
+    if route == "/" or route == "/setup":
+        val body = "<h2>Overview</h2>" +
+            "<ul>" +
+            "<li>Registered servers: " + servers.len().to_text() + "</li>" +
+            "<li>Accounts: " + profiles.len().to_text() + "</li>" +
+            "<li>Pending approvals: " + pending_approvals.len().to_text() + "</li>" +
+            "<li>Active usage windows: " + usage_collector.windows.keys().len().to_text() + "</li>" +
+            "<li>Server time (UTC): " + _html_esc(cs_format_utc_iso_v1(now_ms)) + "</li>" +
+            "<li>Server time (KST): " + _html_esc(cs_format_kst_v1(now_ms)) + "</li>" +
+            "</ul>" +
+            "<p>Standalone local mode remains available when CS Server is stopped.</p>"
+        return Ok(_page_shell("Overview", "/setup", expected_host, rev, body))
+
+    if route == "/setup/accounts":
+        var rows = "<table><thead><tr><th>Profile</th><th>Provider</th><th>State</th><th>Generation</th></tr></thead><tbody>"
+        for p in profiles:
+            val st = if profile_states.contains_key(p.sub_id): profile_states[p.sub_id] else: "idle"
+            val gn = if profile_gens.contains_key(p.sub_id): profile_gens[p.sub_id] else: 1
+            rows = rows + "<tr><td>" + _html_esc(p.sub_id) + "</td><td>" +
+                _html_esc(subscription_provider_name_v1(p.provider)) + "</td><td>" +
+                _html_esc(st) + "</td><td>" + gn.to_text() + "</td></tr>"
+        rows = rows + "</tbody></table>"
+        var caps = "<h3>Provider Capabilities</h3><table><thead><tr><th>Provider</th><th>Expected Version</th><th>inspect_identity</th><th>login</th><th>inference_api</th></tr></thead><tbody>"
+        for rec in cs_provider_capabilities_all_v1():
+            var ins = "unavailable"
+            var lgn = "unavailable"
+            var inf = "unavailable"
+            for a in rec.actions:
+                if a.action == "inspect_identity": ins = provider_cap_state_name_v1(a.state)
+                elif a.action == "login": lgn = provider_cap_state_name_v1(a.state)
+                elif a.action == "inference_api": inf = provider_cap_state_name_v1(a.state)
+            caps = caps + "<tr><td>" + _html_esc(rec.provider) + "</td><td>" +
+                _html_esc(rec.expected_version) + "</td><td>" + ins + "</td><td>" + lgn + "</td><td>" + inf + "</td></tr>"
+        caps = caps + "</tbody></table>"
+        return Ok(_page_shell("Accounts", "/setup/accounts", expected_host, rev, "<h2>Accounts</h2>" + rows + caps))
+
+    if route == "/setup/usage":
+        var obs_rows = "<table><thead><tr><th>Profile</th><th>Provider</th><th>Model</th><th>Plan / Payer</th><th>Input / Output</th><th>Limit Refs</th></tr></thead><tbody>"
+        for obs in usage_collector.list_observations(""):
+            val in_t = if obs.input_tokens >= 0: obs.input_tokens.to_text() else: "unknown"
+            val out_t = if obs.output_tokens >= 0: obs.output_tokens.to_text() else: "unknown"
+            obs_rows = obs_rows + "<tr><td>" + _html_esc(obs.profile_id) + "</td><td>" +
+                _html_esc(obs.provider) + "</td><td>" + _html_esc(obs.model_id) + "</td><td>" +
+                _html_esc(obs.billing.plan_label + " / " + obs.billing.payer) + "</td><td>" +
+                in_t + " / " + out_t + "</td><td>" + _html_esc(obs.limit_refs.join(", ")) + "</td></tr>"
+        obs_rows = obs_rows + "</tbody></table>"
+        var win_rows = "<h3>Shared Allowance Windows</h3><table><thead><tr><th>Window Key</th><th>Unit</th><th>Remaining</th><th>Next Reset (UTC / KST)</th><th>Countdown</th><th>Freshness</th></tr></thead><tbody>"
+        for win in usage_collector.list_windows():
+            val rem_t = if win.remaining >= 0: win.remaining.to_text() else: "unknown"
+            val rst_t = if win.reset_at_ms > 0:
+                cs_format_utc_iso_v1(win.reset_at_ms) + " / " + cs_format_kst_v1(win.reset_at_ms)
+            else:
+                "unknown"
+            win_rows = win_rows + "<tr><td>" + _html_esc(win.window_key) + "</td><td>" +
+                _html_esc(win.unit) + "</td><td>" + rem_t + "</td><td>" + _html_esc(rst_t) +
+                "</td><td>" + _html_esc(cs_format_countdown_v1(win.reset_at_ms, now_ms)) +
+                "</td><td>" + _html_esc(cs_window_freshness_v1(win, now_ms)) + "</td></tr>"
+        win_rows = win_rows + "</tbody></table>"
+        return Ok(_page_shell("Usage", "/setup/usage", expected_host, rev, "<h2>Usage &amp; Resets</h2>" + obs_rows + win_rows))
+
+    if route == "/setup/approvals":
+        var body = "<h2>Approval Inbox (Redacted)</h2><p>Private challenge URIs and user codes are withheld from this shared view. Claim via an authorized paired device on <code>POST /cs/v1/approvals/&lt;id&gt;/claim</code>.</p><ul>"
+        if pending_approvals.len() == 0:
+            body = body + "<li>No pending approvals.</li>"
+        else:
+            for item in pending_approvals:
+                body = body + "<li><code>" + _html_esc(item) + "</code></li>"
+        body = body + "</ul>"
+        return Ok(_page_shell("Approvals", "/setup/approvals", expected_host, rev, body))
+
+    if route == "/setup/servers":
+        var rows = "<table><thead><tr><th>Server ID</th><th>Kind</th><th>Owner</th><th>Probe State</th><th>Resident / Listed</th><th>Stream</th><th>Last Error</th></tr></thead><tbody>"
+        for s in servers:
+            val owner_mode = if server_owners.contains_key(s.server_id): server_owners[s.server_id] else: "external"
+            var st_txt = "unprobed"
+            var mod_txt = s.default_model
+            var str_txt = "unknown"
+            var err_txt = ""
+            if server_probes.contains_key(s.server_id):
+                val pr = server_probes[s.server_id]
+                st_txt = cs_probe_state_name_v1(pr.state)
+                mod_txt = if pr.resident_model != "": pr.resident_model else: pr.listed_models.join(", ")
+                str_txt = pr.stream_mode
+                err_txt = pr.last_error
+            rows = rows + "<tr><td>" + _html_esc(s.server_id) + "</td><td>" +
+                _html_esc(cs_backend_kind_name_v1(s.kind)) + "</td><td>" +
+                _html_esc(owner_mode) + "</td><td>" + _html_esc(st_txt) + "</td><td>" +
+                _html_esc(mod_txt) + "</td><td>" + _html_esc(str_txt) + "</td><td>" +
+                _html_esc(err_txt) + "</td></tr>"
+        rows = rows + "</tbody></table>"
+        return Ok(_page_shell("Servers", "/setup/servers", expected_host, rev, "<h2>Local &amp; Remote Servers</h2>" + rows))
+
+    if route == "/setup/api":
+        var rows = "<table><thead><tr><th>Grant ID</th><th>Principal</th><th>Server</th><th>Account</th></tr></thead><tbody>"
+        for g in policy_store.list_grants():
+            rows = rows + "<tr><td>" + _html_esc(g.grant_id) + "</td><td>" +
+                _html_esc(g.principal_id) + "</td><td>" + _html_esc(g.server_id) +
+                "</td><td>" + _html_esc(g.account_id) + "</td></tr>"
+        rows = rows + "</tbody></table>"
+        val note = "<p>Bearer tokens and SHA-256 digests are never displayed in the web console.</p>"
+        return Ok(_page_shell("API Access", "/setup/api", expected_host, rev, "<h2>API Access &amp; Grants</h2>" + note + rows))
+
+    if route == "/setup/config":
+        val raw_sdn = policy_store.encoded_snapshot().unwrap_or("")
+        var redacted_lines: [text] = []
+        for line in raw_sdn.split("\n"):
+            val low = line.lower()
+            if low.contains("token") or low.contains("secret") or low.contains("sha256"):
+                redacted_lines.push("    # [redacted credential/digest entry]")
+            else:
+                redacted_lines.push(line)
+        val body = "<h2>Configuration (Revision " + rev.to_text() + ")</h2>" +
+            "<p>Validate via <code>POST /cs/v1/config/validate</code>, apply with <code>If-Match</code> on <code>POST /cs/v1/config/apply</code>, and rollback via <code>POST /cs/v1/config/rollback</code>.</p>" +
+            "<pre>" + _html_esc(redacted_lines.join("\n")) + "</pre>"
+        return Ok(_page_shell("Configuration", "/setup/config", expected_host, rev, body))
+
+    Err("not-found:unknown_setup_route:" + route)
+
+export cs_web_console_is_route_v1, cs_web_console_render_v1

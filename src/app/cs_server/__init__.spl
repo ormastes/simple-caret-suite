@@ -6,5 +6,9 @@
 
 export use app.cs_server.access_policy_v1.*
 export use app.cs_server.approvals_v1.*
+export use app.cs_server.provider_caps_v1.*
+export use app.cs_server.usage_collector_v1.*
+export use app.cs_server.server_probe_v1.*
+export use app.cs_server.web_console_v1.*
 export use app.cs_server.router_v1.*
 export use app.cs_server.http_server_v1.*

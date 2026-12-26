@@ -725,6 +725,86 @@ pub fn cs_client_chat_with_idempotency_v1(
         content: parsed.content, subscription_id: account_id, status_code: 200, error: ""
     )
 
+pub fn cs_client_setup_page_v1(
+    cfg: CsClientConfigV1,
+    route: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val path = if route.trim() == "": "/setup" else: route.trim()
+    val req = CompatRequest(
+        method: "GET",
+        url: _trim_trailing_slash(cfg.cs_server_url) + path,
+        headers: _cs_json_headers(cfg, "", ""),
+        body: ""
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
+    Ok(res.1)
+
+pub fn cs_client_provider_capabilities_v1(
+    cfg: CsClientConfigV1,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val req = CompatRequest(
+        method: "GET",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/providers/capabilities",
+        headers: _cs_json_headers(cfg, "", ""),
+        body: ""
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
+    Ok(res.1)
+
+pub fn cs_client_usage_ingest_v1(
+    cfg: CsClientConfigV1,
+    body_json: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/usage/ingest",
+        headers: _cs_json_headers(cfg, "", ""),
+        body: body_json
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
+    Ok(res.1)
+
+pub fn cs_client_server_action_v1(
+    cfg: CsClientConfigV1,
+    server_id: text,
+    action: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val req = CompatRequest(
+        method: "POST",
+        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/servers/" + server_id.trim() + "/actions",
+        headers: _cs_json_headers(cfg, "", ""),
+        body: "{\"action\":\"" + action.trim() + "\"}"
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
+    Ok(res.1)
+
+pub fn cs_client_slang_capabilities_v1(
+    slang_url: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val req = CompatRequest(
+        method: "GET",
+        url: _trim_trailing_slash(slang_url) + "/v1/slang/capabilities",
+        headers: "",
+        body: ""
+    )
+    val res = transport(req)
+    if res.0 != 200:
+        return Err("slang-http-" + res.0.to_text() + ":" + res.1)
+    Ok(res.1)
+
 export CsClientConfigV1, CsHelloResultV1, cs_client_http_transport_v1
 export cs_server_local_llm_handle_v1, cs_server_local_llm_start_v1
 export cs_client_health_v1, cs_client_models_v1
@@ -740,3 +820,5 @@ export cs_client_setup_html_v1, cs_client_issue_pairing_code_v1, cs_client_pair_
 export cs_client_start_account_login_v1, cs_client_logout_account_v1
 export cs_client_list_approvals_v1, cs_client_claim_approval_v1
 export cs_client_config_validate_v1, cs_client_config_apply_v1, cs_client_config_rollback_v1
+export cs_client_setup_page_v1, cs_client_provider_capabilities_v1
+export cs_client_usage_ingest_v1, cs_client_server_action_v1, cs_client_slang_capabilities_v1
