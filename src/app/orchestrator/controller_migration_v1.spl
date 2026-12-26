@@ -1,0 +1,627 @@
+# Pure controller migration fencing, generation handoff, and strict canonical SDN codec.
+# No filesystem, network, or subprocess I/O.
+use std.common.crypto.sha256.{sha256_text}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use compiler.driver.scv.scv_config_fields_v1.{
+    scv_config_dict_v1, scv_config_text_v1, scv_config_bool_v1,
+    scv_config_int_v1, scv_config_enum_v1
+}
+
+val CONTROLLER_MIGRATION_SCHEMA_VERSION_V1: i64 = 1
+val CONTROLLER_MIGRATION_MAX_GEN_V1: i64 = 9007199254740991
+val CONTROLLER_MIGRATION_MAX_CLOCK_V1: i64 = 9007199254740991
+val CONTROLLER_MIGRATION_MAX_ITEMS_V1: i64 = 1024
+val CONTROLLER_MIGRATION_MAX_ID_LEN_V1: i64 = 128
+val CONTROLLER_MIGRATION_MAX_SDN_BYTES_V1: i64 = 262144
+
+@allow(primitive_api)
+pub struct ControllerSuccessorTrustV1:
+    old_controller_id: text
+    new_controller_id: text
+    new_host_fqdn: text
+    new_key_fingerprint: text
+    namespace: text
+    github_publish_allowed: bool
+    approved_at: i64
+
+@allow(primitive_api)
+pub struct ControllerLeadershipStateV1:
+    controller_id: text
+    generation: i64
+    admission_frozen: bool
+    fenced_generations: [i64]
+    active_sessions: [text]
+    uncertain_uids: [text]
+    state: text
+
+@allow(primitive_api)
+pub struct ControllerMigrationCheckpointV1:
+    checkpoint_id: text
+    from_controller_id: text
+    to_controller_id: text
+    old_generation: i64
+    new_generation: i64
+    registry_sha256: text
+    journal_sha256: text
+    outstanding_uids: [text]
+    scheduling_enabled: bool
+    created_at: i64
+
+fn _is_ascii_alnum(code: i64) -> bool:
+    (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+
+fn _is_lower_hex(value: text, expected_len: i64) -> bool:
+    if value.byte_len() != expected_len:
+        return false
+    var i: i64 = 0
+    while i < value.byte_len():
+        val code = value.byte_at(i)
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_controller_id(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > CONTROLLER_MIGRATION_MAX_ID_LEN_V1 or value == "." or value == "..":
+        return false
+    var i: i64 = 0
+    while i < n:
+        val code = value.byte_at(i)
+        if not (_is_ascii_alnum(code) or code == 45 or code == 46 or code == 95):
+            return false
+        i = i + 1
+    true
+
+fn _is_valid_namespace(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > CONTROLLER_MIGRATION_MAX_ID_LEN_V1:
+        return false
+    if value.starts_with("/") or value.ends_with("/"):
+        return false
+    for part in value.split("/"):
+        if not _is_valid_controller_id(part):
+            return false
+    true
+
+fn _is_valid_fqdn(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 253 or not value.contains("."):
+        return false
+    if value.contains(" ") or value.contains("\t") or value.contains("\n") or value.contains("\r"):
+        return false
+    if value.contains("/") or value.contains("\\") or value.contains(":"):
+        return false
+    if value.contains("?") or value.contains("#") or value.contains("@"):
+        return false
+    if value.starts_with(".") or value.ends_with(".") or value.contains(".."):
+        return false
+    for label in value.split("."):
+        val ln = label.byte_len()
+        if ln == 0 or ln > 63:
+            return false
+        if label.starts_with("-") or label.ends_with("-"):
+            return false
+        var i: i64 = 0
+        while i < ln:
+            val code = label.byte_at(i)
+            if not (_is_ascii_alnum(code) or code == 45):
+                return false
+            i = i + 1
+    true
+
+fn _is_valid_fingerprint(value: text) -> bool:
+    if value.starts_with("SHA256:"):
+        val suffix = value.substring(7, value.len())
+        val n = suffix.byte_len()
+        if n == 0 or n > 128:
+            return false
+        var i: i64 = 0
+        while i < n:
+            val code = suffix.byte_at(i)
+            val ok = _is_ascii_alnum(code) or code == 43 or code == 47 or code == 61 or code == 95 or code == 45
+            if not ok:
+                return false
+            i = i + 1
+        return true
+    _is_lower_hex(value, 64)
+
+fn _is_valid_opaque_id(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > CONTROLLER_MIGRATION_MAX_ID_LEN_V1:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val code = value.byte_at(i)
+        if code < 33 or code > 126:
+            return false
+        i = i + 1
+    true
+
+fn _dedup_sort_i64(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for item in values:
+        if not out.contains(item):
+            out.push(item)
+    var i: i64 = 1
+    while i < out.len():
+        val key = out[i]
+        var j = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j = j - 1
+        out[j + 1] = key
+        i = i + 1
+    out
+
+fn _validate_id_list(values: [text], err_code: text) -> Result<bool, text>:
+    if values.len() > CONTROLLER_MIGRATION_MAX_ITEMS_V1:
+        return Err(err_code)
+    var seen: [text] = []
+    for item in values:
+        if not _is_valid_opaque_id(item):
+            return Err(err_code)
+        if seen.contains(item):
+            return Err(err_code)
+        seen.push(item)
+    Ok(true)
+
+fn _validate_fenced_list(values: [i64]) -> Result<bool, text>:
+    if values.len() > CONTROLLER_MIGRATION_MAX_ITEMS_V1:
+        return Err("controller_migration_invalid_fenced_generations")
+    var seen: [i64] = []
+    for g in values:
+        if g < 0 or g > CONTROLLER_MIGRATION_MAX_GEN_V1:
+            return Err("controller_migration_invalid_fenced_generations")
+        if seen.contains(g):
+            return Err("controller_migration_invalid_fenced_generations")
+        seen.push(g)
+    Ok(true)
+
+fn _validate_leadership_state(state: ControllerLeadershipStateV1) -> Result<bool, text>:
+    if not _is_valid_controller_id(state.controller_id):
+        return Err("controller_migration_invalid_controller_id")
+    if state.generation < 0 or state.generation > CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_invalid_generation")
+    if state.state != "active" and state.state != "frozen" and state.state != "fenced":
+        return Err("controller_migration_invalid_state")
+    if (state.state == "frozen" or state.state == "fenced") and not state.admission_frozen:
+        return Err("controller_migration_invalid_state")
+    _validate_fenced_list(state.fenced_generations)?
+    if state.state == "fenced" and not state.fenced_generations.contains(state.generation):
+        return Err("controller_migration_invalid_state")
+    _validate_id_list(state.active_sessions, "controller_migration_invalid_session_id")?
+    _validate_id_list(state.uncertain_uids, "controller_migration_invalid_uid")?
+    Ok(true)
+
+@allow(primitive_api)
+pub fn controller_migration_checkpoint_id_v1(
+    from_controller_id: text,
+    to_controller_id: text,
+    old_generation: i64,
+    new_generation: i64,
+    registry_sha256: text,
+    journal_sha256: text,
+    outstanding_uids: [text],
+    scheduling_enabled: bool,
+    created_at: i64
+) -> text:
+    val sched = if scheduling_enabled: "true" else: "false"
+    val uids = outstanding_uids.join(",")
+    val payload = "controller-migration-checkpoint-v1\n{from_controller_id}\n{to_controller_id}\n{old_generation}\n{new_generation}\n{registry_sha256}\n{journal_sha256}\n{uids}\n{sched}\n{created_at}\n"
+    sha256_text(payload)
+
+fn _validate_checkpoint(cp: ControllerMigrationCheckpointV1) -> Result<bool, text>:
+    if not _is_valid_controller_id(cp.from_controller_id) or not _is_valid_controller_id(cp.to_controller_id):
+        return Err("controller_migration_invalid_controller_id")
+    if cp.from_controller_id == cp.to_controller_id:
+        return Err("controller_migration_identical_controller_ids")
+    if cp.old_generation < 0 or cp.old_generation > CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_invalid_generation")
+    if cp.new_generation <= cp.old_generation or cp.new_generation > CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_invalid_generation")
+    if not _is_lower_hex(cp.registry_sha256, 64):
+        return Err("controller_migration_invalid_registry_sha256")
+    if not _is_lower_hex(cp.journal_sha256, 64):
+        return Err("controller_migration_invalid_journal_sha256")
+    _validate_id_list(cp.outstanding_uids, "controller_migration_invalid_uid")?
+    if cp.created_at < 0 or cp.created_at > CONTROLLER_MIGRATION_MAX_CLOCK_V1:
+        return Err("controller_migration_invalid_timestamp")
+    val expected = controller_migration_checkpoint_id_v1(
+        cp.from_controller_id, cp.to_controller_id, cp.old_generation, cp.new_generation,
+        cp.registry_sha256, cp.journal_sha256, cp.outstanding_uids, cp.scheduling_enabled, cp.created_at
+    )
+    if not _is_lower_hex(cp.checkpoint_id, 64) or cp.checkpoint_id != expected:
+        return Err("controller_migration_checkpoint_id_mismatch")
+    Ok(true)
+
+pub fn controller_migration_validate_prestage_v1(trust: ControllerSuccessorTrustV1) -> Result<bool, text>:
+    if trust.github_publish_allowed:
+        return Err("controller_migration_publish_secret_forbidden")
+    if not _is_valid_controller_id(trust.old_controller_id) or not _is_valid_controller_id(trust.new_controller_id):
+        return Err("controller_migration_invalid_controller_id")
+    if trust.old_controller_id == trust.new_controller_id:
+        return Err("controller_migration_identical_controller_ids")
+    if not _is_valid_fqdn(trust.new_host_fqdn):
+        return Err("controller_migration_invalid_fqdn")
+    if not _is_valid_fingerprint(trust.new_key_fingerprint):
+        return Err("controller_migration_invalid_fingerprint")
+    if not _is_valid_namespace(trust.namespace):
+        return Err("controller_migration_invalid_namespace")
+    if trust.approved_at < 0 or trust.approved_at > CONTROLLER_MIGRATION_MAX_CLOCK_V1:
+        return Err("controller_migration_invalid_timestamp")
+    Ok(true)
+
+pub fn controller_migration_freeze_admission_v1(state: ControllerLeadershipStateV1) -> Result<ControllerLeadershipStateV1, text>:
+    _validate_leadership_state(state)?
+    if state.state == "fenced":
+        return Err("controller_migration_already_fenced")
+    Ok(ControllerLeadershipStateV1(
+        controller_id: state.controller_id,
+        generation: state.generation,
+        admission_frozen: true,
+        fenced_generations: state.fenced_generations,
+        active_sessions: state.active_sessions,
+        uncertain_uids: state.uncertain_uids,
+        state: "frozen"
+    ))
+
+@allow(primitive_api)
+pub fn controller_migration_checkpoint_v1(
+    state: ControllerLeadershipStateV1,
+    trust: ControllerSuccessorTrustV1,
+    registry_sha256: text,
+    journal_sha256: text,
+    now: i64
+) -> Result<ControllerMigrationCheckpointV1, text>:
+    controller_migration_validate_prestage_v1(trust)?
+    _validate_leadership_state(state)?
+    if state.state == "fenced":
+        return Err("controller_migration_already_fenced")
+    if not state.admission_frozen:
+        return Err("controller_migration_not_frozen")
+    if state.active_sessions.len() > 0:
+        return Err("controller_migration_active_sessions_remain")
+    if state.uncertain_uids.len() > 0:
+        return Err("controller_migration_uncertain_uids_remain")
+    if state.controller_id != trust.old_controller_id:
+        return Err("controller_migration_controller_mismatch")
+    if not _is_lower_hex(registry_sha256, 64):
+        return Err("controller_migration_invalid_registry_sha256")
+    if not _is_lower_hex(journal_sha256, 64):
+        return Err("controller_migration_invalid_journal_sha256")
+    if now < 0 or now > CONTROLLER_MIGRATION_MAX_CLOCK_V1:
+        return Err("controller_migration_invalid_timestamp")
+    if state.generation >= CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_generation_overflow")
+    val new_generation = state.generation + 1
+    val empty_uids: [text] = []
+    val cp_id = controller_migration_checkpoint_id_v1(
+        trust.old_controller_id, trust.new_controller_id, state.generation, new_generation,
+        registry_sha256, journal_sha256, empty_uids, false, now
+    )
+    Ok(ControllerMigrationCheckpointV1(
+        checkpoint_id: cp_id,
+        from_controller_id: trust.old_controller_id,
+        to_controller_id: trust.new_controller_id,
+        old_generation: state.generation,
+        new_generation: new_generation,
+        registry_sha256: registry_sha256,
+        journal_sha256: journal_sha256,
+        outstanding_uids: empty_uids,
+        scheduling_enabled: false,
+        created_at: now
+    ))
+
+@allow(primitive_api)
+pub fn controller_migration_fence_old_v1(
+    state: ControllerLeadershipStateV1,
+    new_generation: i64
+) -> Result<ControllerLeadershipStateV1, text>:
+    _validate_leadership_state(state)?
+    if new_generation <= state.generation or new_generation > CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_invalid_generation")
+    var next_fenced: [i64] = []
+    for g in state.fenced_generations:
+        next_fenced.push(g)
+    next_fenced.push(state.generation)
+    val deduped = _dedup_sort_i64(next_fenced)
+    Ok(ControllerLeadershipStateV1(
+        controller_id: state.controller_id,
+        generation: state.generation,
+        admission_frozen: true,
+        fenced_generations: deduped,
+        active_sessions: state.active_sessions,
+        uncertain_uids: state.uncertain_uids,
+        state: "fenced"
+    ))
+
+@allow(primitive_api)
+pub fn controller_migration_promote_successor_v1(
+    checkpoint: ControllerMigrationCheckpointV1,
+    trust: ControllerSuccessorTrustV1,
+    old_fenced: bool,
+    restore_verified: bool
+) -> Result<ControllerLeadershipStateV1, text>:
+    controller_migration_validate_prestage_v1(trust)?
+    if not old_fenced:
+        return Err("controller_migration_old_not_fenced")
+    if not restore_verified:
+        return Err("controller_migration_restore_unverified")
+    if checkpoint.from_controller_id != trust.old_controller_id:
+        return Err("controller_migration_controller_mismatch")
+    if checkpoint.to_controller_id != trust.new_controller_id:
+        return Err("controller_migration_controller_mismatch")
+    if checkpoint.new_generation <= checkpoint.old_generation or checkpoint.new_generation > CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_invalid_generation")
+    if checkpoint.scheduling_enabled:
+        return Err("controller_migration_scheduling_must_be_disabled")
+    if checkpoint.outstanding_uids.len() > 0:
+        return Err("controller_migration_uncertain_uids_remain")
+    _validate_checkpoint(checkpoint)?
+    val empty_sessions: [text] = []
+    val empty_uids: [text] = []
+    Ok(ControllerLeadershipStateV1(
+        controller_id: trust.new_controller_id,
+        generation: checkpoint.new_generation,
+        admission_frozen: false,
+        fenced_generations: [checkpoint.old_generation],
+        active_sessions: empty_sessions,
+        uncertain_uids: empty_uids,
+        state: "active"
+    ))
+
+@allow(primitive_api)
+pub fn controller_migration_worker_accept_leader_v1(
+    worker_min_generation: i64,
+    fenced_generations: [i64],
+    leader_generation: i64,
+    leader_controller_id: text,
+    expected_controller_id: text
+) -> Result<bool, text>:
+    if leader_generation < worker_min_generation:
+        return Err("controller_migration_stale_leader")
+    if fenced_generations.contains(leader_generation):
+        return Err("controller_migration_fenced_leader")
+    if leader_controller_id != expected_controller_id:
+        return Err("controller_migration_unexpected_leader")
+    Ok(true)
+
+@allow(primitive_api)
+pub fn controller_migration_rollback_v1(
+    p_state: ControllerLeadershipStateV1,
+    old_a_id: text,
+    reconciled_journal_sha256: text,
+    now: i64
+) -> Result<(ControllerLeadershipStateV1, ControllerLeadershipStateV1), text>:
+    _validate_leadership_state(p_state)?
+    if not _is_valid_controller_id(old_a_id):
+        return Err("controller_migration_invalid_controller_id")
+    if p_state.controller_id == old_a_id:
+        return Err("controller_migration_identical_controller_ids")
+    if not _is_lower_hex(reconciled_journal_sha256, 64):
+        return Err("controller_migration_invalid_journal_sha256")
+    if now < 0 or now > CONTROLLER_MIGRATION_MAX_CLOCK_V1:
+        return Err("controller_migration_invalid_timestamp")
+    if p_state.generation >= CONTROLLER_MIGRATION_MAX_GEN_V1:
+        return Err("controller_migration_generation_overflow")
+    val next_gen = p_state.generation + 1
+    # Freeze and fence successor P FIRST before promoting A at next_gen so two
+    # writers can never restart against an older backup.
+    val frozen_p = if p_state.state == "fenced":
+        p_state
+    else:
+        controller_migration_freeze_admission_v1(p_state)?
+    val fenced_p = controller_migration_fence_old_v1(frozen_p, next_gen)?
+    val empty_sessions: [text] = []
+    val empty_uids: [text] = []
+    val promoted_a = ControllerLeadershipStateV1(
+        controller_id: old_a_id,
+        generation: next_gen,
+        admission_frozen: false,
+        fenced_generations: fenced_p.fenced_generations,
+        active_sessions: empty_sessions,
+        uncertain_uids: empty_uids,
+        state: "active"
+    )
+    Ok((fenced_p, promoted_a))
+
+# ---- Canonical strict SDN codecs ----
+
+fn _strict_limits_v1() -> SdnStrictLimitsV1:
+    SdnStrictLimitsV1(
+        max_source_bytes: CONTROLLER_MIGRATION_MAX_SDN_BYTES_V1,
+        max_depth: 6,
+        max_nodes: 4096,
+        max_rows: 0,
+        max_cells: 0,
+        max_columns: 32
+    )
+
+fn _parse_strict_doc_v1(encoded: text) -> Result<SdnValue, text>:
+    if encoded.byte_len() > CONTROLLER_MIGRATION_MAX_SDN_BYTES_V1:
+        return Err("controller_migration_sdn_limit")
+    match sdn_parse_strict_bytes_v1(text_to_utf8_bytes(encoded), _strict_limits_v1()):
+        case Ok(doc): Ok(doc.value)
+        case Err(_): Err("controller_migration_sdn_invalid")
+
+fn _encode_i64_array(values: [i64]) -> SdnValue:
+    var items: [SdnValue] = []
+    for item in values:
+        items.push(SdnValue.Int(item))
+    SdnValue.Array(items)
+
+fn _encode_text_array(values: [text]) -> SdnValue:
+    var items: [SdnValue] = []
+    for item in values:
+        items.push(SdnValue.String(item))
+    SdnValue.Array(items)
+
+fn _decode_i64_array(value: SdnValue, path: text) -> Result<[i64], text>:
+    match value:
+        case Array(items):
+            if items.len() > CONTROLLER_MIGRATION_MAX_ITEMS_V1:
+                return Err("array_limit: " + path)
+            var out: [i64] = []
+            for item in items:
+                val num = scv_config_int_v1(item, path, 0, CONTROLLER_MIGRATION_MAX_GEN_V1)?
+                if out.contains(num):
+                    return Err("duplicate_value: " + path)
+                out.push(num)
+            Ok(out)
+        case _: Err("wrong_type: " + path + " requires array")
+
+fn _decode_text_array(value: SdnValue, path: text) -> Result<[text], text>:
+    match value:
+        case Array(items):
+            if items.len() > CONTROLLER_MIGRATION_MAX_ITEMS_V1:
+                return Err("array_limit: " + path)
+            var out: [text] = []
+            for item in items:
+                val s = scv_config_text_v1(item, path)?
+                if out.contains(s):
+                    return Err("duplicate_value: " + path)
+                out.push(s)
+            Ok(out)
+        case _: Err("wrong_type: " + path + " requires array")
+
+pub fn controller_successor_trust_encode_v1(trust: ControllerSuccessorTrustV1) -> Result<text, text>:
+    controller_migration_validate_prestage_v1(trust)?
+    val value = SdnValue.Dict({
+        "version": SdnValue.Int(CONTROLLER_MIGRATION_SCHEMA_VERSION_V1),
+        "old_controller_id": SdnValue.String(trust.old_controller_id),
+        "new_controller_id": SdnValue.String(trust.new_controller_id),
+        "new_host_fqdn": SdnValue.String(trust.new_host_fqdn),
+        "new_key_fingerprint": SdnValue.String(trust.new_key_fingerprint),
+        "namespace": SdnValue.String(trust.namespace),
+        "github_publish_allowed": SdnValue.Bool(trust.github_publish_allowed),
+        "approved_at": SdnValue.Int(trust.approved_at)
+    })
+    val encoded = sdn_encode_canonical(value)
+    if encoded.byte_len() > CONTROLLER_MIGRATION_MAX_SDN_BYTES_V1:
+        return Err("controller_migration_sdn_limit")
+    Ok(encoded)
+
+pub fn controller_successor_trust_decode_v1(encoded: text) -> Result<ControllerSuccessorTrustV1, text>:
+    val root = _parse_strict_doc_v1(encoded)?
+    val fields = scv_config_dict_v1(root, "trust", [
+        "version", "old_controller_id", "new_controller_id", "new_host_fqdn",
+        "new_key_fingerprint", "namespace", "github_publish_allowed", "approved_at"
+    ])?
+    val version = scv_config_int_v1(fields["version"], "trust.version",
+        CONTROLLER_MIGRATION_SCHEMA_VERSION_V1, CONTROLLER_MIGRATION_SCHEMA_VERSION_V1)?
+    val trust = ControllerSuccessorTrustV1(
+        old_controller_id: scv_config_text_v1(fields["old_controller_id"], "trust.old_controller_id")?,
+        new_controller_id: scv_config_text_v1(fields["new_controller_id"], "trust.new_controller_id")?,
+        new_host_fqdn: scv_config_text_v1(fields["new_host_fqdn"], "trust.new_host_fqdn")?,
+        new_key_fingerprint: scv_config_text_v1(fields["new_key_fingerprint"], "trust.new_key_fingerprint")?,
+        namespace: scv_config_text_v1(fields["namespace"], "trust.namespace")?,
+        github_publish_allowed: scv_config_bool_v1(fields["github_publish_allowed"], "trust.github_publish_allowed")?,
+        approved_at: scv_config_int_v1(fields["approved_at"], "trust.approved_at", 0, CONTROLLER_MIGRATION_MAX_CLOCK_V1)?
+    )
+    controller_migration_validate_prestage_v1(trust)?
+    if controller_successor_trust_encode_v1(trust)? != encoded:
+        return Err("controller_migration_sdn_noncanonical")
+    Ok(trust)
+
+pub fn controller_leadership_state_encode_v1(state: ControllerLeadershipStateV1) -> Result<text, text>:
+    _validate_leadership_state(state)?
+    val value = SdnValue.Dict({
+        "version": SdnValue.Int(CONTROLLER_MIGRATION_SCHEMA_VERSION_V1),
+        "controller_id": SdnValue.String(state.controller_id),
+        "generation": SdnValue.Int(state.generation),
+        "admission_frozen": SdnValue.Bool(state.admission_frozen),
+        "fenced_generations": _encode_i64_array(state.fenced_generations),
+        "active_sessions": _encode_text_array(state.active_sessions),
+        "uncertain_uids": _encode_text_array(state.uncertain_uids),
+        "state": SdnValue.String(state.state)
+    })
+    val encoded = sdn_encode_canonical(value)
+    if encoded.byte_len() > CONTROLLER_MIGRATION_MAX_SDN_BYTES_V1:
+        return Err("controller_migration_sdn_limit")
+    Ok(encoded)
+
+pub fn controller_leadership_state_decode_v1(encoded: text) -> Result<ControllerLeadershipStateV1, text>:
+    val root = _parse_strict_doc_v1(encoded)?
+    val fields = scv_config_dict_v1(root, "state", [
+        "version", "controller_id", "generation", "admission_frozen",
+        "fenced_generations", "active_sessions", "uncertain_uids", "state"
+    ])?
+    val version = scv_config_int_v1(fields["version"], "state.version",
+        CONTROLLER_MIGRATION_SCHEMA_VERSION_V1, CONTROLLER_MIGRATION_SCHEMA_VERSION_V1)?
+    val state = ControllerLeadershipStateV1(
+        controller_id: scv_config_text_v1(fields["controller_id"], "state.controller_id")?,
+        generation: scv_config_int_v1(fields["generation"], "state.generation", 0, CONTROLLER_MIGRATION_MAX_GEN_V1)?,
+        admission_frozen: scv_config_bool_v1(fields["admission_frozen"], "state.admission_frozen")?,
+        fenced_generations: _decode_i64_array(fields["fenced_generations"], "state.fenced_generations")?,
+        active_sessions: _decode_text_array(fields["active_sessions"], "state.active_sessions")?,
+        uncertain_uids: _decode_text_array(fields["uncertain_uids"], "state.uncertain_uids")?,
+        state: scv_config_enum_v1(fields["state"], "state.state", ["active", "frozen", "fenced"])?
+    )
+    _validate_leadership_state(state)?
+    if controller_leadership_state_encode_v1(state)? != encoded:
+        return Err("controller_migration_sdn_noncanonical")
+    Ok(state)
+
+pub fn controller_migration_checkpoint_encode_v1(cp: ControllerMigrationCheckpointV1) -> Result<text, text>:
+    _validate_checkpoint(cp)?
+    val value = SdnValue.Dict({
+        "version": SdnValue.Int(CONTROLLER_MIGRATION_SCHEMA_VERSION_V1),
+        "checkpoint_id": SdnValue.String(cp.checkpoint_id),
+        "from_controller_id": SdnValue.String(cp.from_controller_id),
+        "to_controller_id": SdnValue.String(cp.to_controller_id),
+        "old_generation": SdnValue.Int(cp.old_generation),
+        "new_generation": SdnValue.Int(cp.new_generation),
+        "registry_sha256": SdnValue.String(cp.registry_sha256),
+        "journal_sha256": SdnValue.String(cp.journal_sha256),
+        "outstanding_uids": _encode_text_array(cp.outstanding_uids),
+        "scheduling_enabled": SdnValue.Bool(cp.scheduling_enabled),
+        "created_at": SdnValue.Int(cp.created_at)
+    })
+    val encoded = sdn_encode_canonical(value)
+    if encoded.byte_len() > CONTROLLER_MIGRATION_MAX_SDN_BYTES_V1:
+        return Err("controller_migration_sdn_limit")
+    Ok(encoded)
+
+pub fn controller_migration_checkpoint_decode_v1(encoded: text) -> Result<ControllerMigrationCheckpointV1, text>:
+    val root = _parse_strict_doc_v1(encoded)?
+    val fields = scv_config_dict_v1(root, "checkpoint", [
+        "version", "checkpoint_id", "from_controller_id", "to_controller_id",
+        "old_generation", "new_generation", "registry_sha256", "journal_sha256",
+        "outstanding_uids", "scheduling_enabled", "created_at"
+    ])?
+    val version = scv_config_int_v1(fields["version"], "checkpoint.version",
+        CONTROLLER_MIGRATION_SCHEMA_VERSION_V1, CONTROLLER_MIGRATION_SCHEMA_VERSION_V1)?
+    val cp = ControllerMigrationCheckpointV1(
+        checkpoint_id: scv_config_text_v1(fields["checkpoint_id"], "checkpoint.checkpoint_id")?,
+        from_controller_id: scv_config_text_v1(fields["from_controller_id"], "checkpoint.from_controller_id")?,
+        to_controller_id: scv_config_text_v1(fields["to_controller_id"], "checkpoint.to_controller_id")?,
+        old_generation: scv_config_int_v1(fields["old_generation"], "checkpoint.old_generation", 0, CONTROLLER_MIGRATION_MAX_GEN_V1)?,
+        new_generation: scv_config_int_v1(fields["new_generation"], "checkpoint.new_generation", 0, CONTROLLER_MIGRATION_MAX_GEN_V1)?,
+        registry_sha256: scv_config_text_v1(fields["registry_sha256"], "checkpoint.registry_sha256")?,
+        journal_sha256: scv_config_text_v1(fields["journal_sha256"], "checkpoint.journal_sha256")?,
+        outstanding_uids: _decode_text_array(fields["outstanding_uids"], "checkpoint.outstanding_uids")?,
+        scheduling_enabled: scv_config_bool_v1(fields["scheduling_enabled"], "checkpoint.scheduling_enabled")?,
+        created_at: scv_config_int_v1(fields["created_at"], "checkpoint.created_at", 0, CONTROLLER_MIGRATION_MAX_CLOCK_V1)?
+    )
+    _validate_checkpoint(cp)?
+    if controller_migration_checkpoint_encode_v1(cp)? != encoded:
+        return Err("controller_migration_sdn_noncanonical")
+    Ok(cp)
+
+export ControllerSuccessorTrustV1, ControllerLeadershipStateV1, ControllerMigrationCheckpointV1
+export controller_migration_checkpoint_id_v1
+export controller_migration_validate_prestage_v1
+export controller_migration_freeze_admission_v1
+export controller_migration_checkpoint_v1
+export controller_migration_fence_old_v1
+export controller_migration_promote_successor_v1
+export controller_migration_worker_accept_leader_v1
+export controller_migration_rollback_v1
+export controller_successor_trust_encode_v1, controller_successor_trust_decode_v1
+export controller_leadership_state_encode_v1, controller_leadership_state_decode_v1
+export controller_migration_checkpoint_encode_v1, controller_migration_checkpoint_decode_v1

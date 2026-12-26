@@ -1,0 +1,277 @@
+# @cover src/app/orchestrator/controller_migration_v1.spl
+use std.spec.{describe, it, expect}
+use app.orchestrator.controller_migration_v1.*
+
+fn _sample_trust() -> ControllerSuccessorTrustV1:
+    ControllerSuccessorTrustV1(
+        old_controller_id: "ctrl-a",
+        new_controller_id: "ctrl-p",
+        new_host_fqdn: "ctrl-p.internal.example",
+        new_key_fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+        namespace: "prod/control-plane",
+        github_publish_allowed: false,
+        approved_at: 1700000100
+    )
+
+fn _sample_active_state() -> ControllerLeadershipStateV1:
+    ControllerLeadershipStateV1(
+        controller_id: "ctrl-a",
+        generation: 7,
+        admission_frozen: false,
+        fenced_generations: [5, 6],
+        active_sessions: ["sess-1"],
+        uncertain_uids: ["uid-99"],
+        state: "active"
+    )
+
+fn _sample_drained_frozen() -> ControllerLeadershipStateV1:
+    val empty_sessions: [text] = []
+    val empty_uids: [text] = []
+    ControllerLeadershipStateV1(
+        controller_id: "ctrl-a",
+        generation: 7,
+        admission_frozen: true,
+        fenced_generations: [5, 6],
+        active_sessions: empty_sessions,
+        uncertain_uids: empty_uids,
+        state: "frozen"
+    )
+
+describe "Controller migration fencing and leadership handoff (unit)":
+    it "accepts valid prestage trust with both SHA256: and 64-hex fingerprints":
+        val trust = _sample_trust()
+        expect(controller_migration_validate_prestage_v1(trust).unwrap()).to_equal(true)
+        val hex_trust = ControllerSuccessorTrustV1(
+            old_controller_id: trust.old_controller_id,
+            new_controller_id: trust.new_controller_id,
+            new_host_fqdn: trust.new_host_fqdn,
+            new_key_fingerprint: "a".repeat(64),
+            namespace: trust.namespace,
+            github_publish_allowed: false,
+            approved_at: 0
+        )
+        expect(controller_migration_validate_prestage_v1(hex_trust).unwrap()).to_equal(true)
+
+    it "rejects invalid prestage trust including github_publish_allowed true":
+        val base = _sample_trust()
+        val with_publish = ControllerSuccessorTrustV1(
+            old_controller_id: base.old_controller_id,
+            new_controller_id: base.new_controller_id,
+            new_host_fqdn: base.new_host_fqdn,
+            new_key_fingerprint: base.new_key_fingerprint,
+            namespace: base.namespace,
+            github_publish_allowed: true,
+            approved_at: base.approved_at
+        )
+        expect(controller_migration_validate_prestage_v1(with_publish).unwrap_err()).to_equal("controller_migration_publish_secret_forbidden")
+
+        val same_id = ControllerSuccessorTrustV1(
+            old_controller_id: "ctrl-a",
+            new_controller_id: "ctrl-a",
+            new_host_fqdn: base.new_host_fqdn,
+            new_key_fingerprint: base.new_key_fingerprint,
+            namespace: base.namespace,
+            github_publish_allowed: false,
+            approved_at: base.approved_at
+        )
+        expect(controller_migration_validate_prestage_v1(same_id).unwrap_err()).to_equal("controller_migration_identical_controller_ids")
+
+        val bad_id = ControllerSuccessorTrustV1(
+            old_controller_id: "../escape",
+            new_controller_id: base.new_controller_id,
+            new_host_fqdn: base.new_host_fqdn,
+            new_key_fingerprint: base.new_key_fingerprint,
+            namespace: base.namespace,
+            github_publish_allowed: false,
+            approved_at: base.approved_at
+        )
+        expect(controller_migration_validate_prestage_v1(bad_id).unwrap_err()).to_equal("controller_migration_invalid_controller_id")
+
+        for bad_fqdn in ["localhost", "https://ctrl-p.example", "ctrl-p.example/path", "ctrl p.example"]:
+            val t = ControllerSuccessorTrustV1(
+                old_controller_id: base.old_controller_id,
+                new_controller_id: base.new_controller_id,
+                new_host_fqdn: bad_fqdn,
+                new_key_fingerprint: base.new_key_fingerprint,
+                namespace: base.namespace,
+                github_publish_allowed: false,
+                approved_at: base.approved_at
+            )
+            expect(controller_migration_validate_prestage_v1(t).unwrap_err()).to_equal("controller_migration_invalid_fqdn")
+
+        for bad_fp in ["", "SHA256:", "md5:1234", "z".repeat(64), "a".repeat(63)]:
+            val t = ControllerSuccessorTrustV1(
+                old_controller_id: base.old_controller_id,
+                new_controller_id: base.new_controller_id,
+                new_host_fqdn: base.new_host_fqdn,
+                new_key_fingerprint: bad_fp,
+                namespace: base.namespace,
+                github_publish_allowed: false,
+                approved_at: base.approved_at
+            )
+            expect(controller_migration_validate_prestage_v1(t).unwrap_err()).to_equal("controller_migration_invalid_fingerprint")
+
+        val empty_ns = ControllerSuccessorTrustV1(
+            old_controller_id: base.old_controller_id,
+            new_controller_id: base.new_controller_id,
+            new_host_fqdn: base.new_host_fqdn,
+            new_key_fingerprint: base.new_key_fingerprint,
+            namespace: "",
+            github_publish_allowed: false,
+            approved_at: base.approved_at
+        )
+        expect(controller_migration_validate_prestage_v1(empty_ns).unwrap_err()).to_equal("controller_migration_invalid_namespace")
+
+        val neg_ts = ControllerSuccessorTrustV1(
+            old_controller_id: base.old_controller_id,
+            new_controller_id: base.new_controller_id,
+            new_host_fqdn: base.new_host_fqdn,
+            new_key_fingerprint: base.new_key_fingerprint,
+            namespace: base.namespace,
+            github_publish_allowed: false,
+            approved_at: -1
+        )
+        expect(controller_migration_validate_prestage_v1(neg_ts).unwrap_err()).to_equal("controller_migration_invalid_timestamp")
+
+    it "freezes admission and refuses freezing an already-fenced controller":
+        val frozen = controller_migration_freeze_admission_v1(_sample_active_state()).unwrap()
+        expect(frozen.admission_frozen).to_equal(true)
+        expect(frozen.state).to_equal("frozen")
+        expect(frozen.generation).to_equal(7)
+        val fenced = controller_migration_fence_old_v1(frozen, 8).unwrap()
+        expect(controller_migration_freeze_admission_v1(fenced).unwrap_err()).to_equal("controller_migration_already_fenced")
+
+    it "enforces freeze, drained sessions, empty uncertain UIDs, digests, and controller match on checkpoint":
+        val trust = _sample_trust()
+        val reg = "1".repeat(64)
+        val jrn = "2".repeat(64)
+        val empty_uids: [text] = []
+        val empty_sessions: [text] = []
+
+        expect(controller_migration_checkpoint_v1(_sample_active_state(), trust, reg, jrn, 1700000200).unwrap_err()).to_equal("controller_migration_not_frozen")
+
+        val with_sessions = ControllerLeadershipStateV1(
+            controller_id: "ctrl-a", generation: 7, admission_frozen: true,
+            fenced_generations: [5, 6], active_sessions: ["sess-1"], uncertain_uids: empty_uids, state: "frozen"
+        )
+        expect(controller_migration_checkpoint_v1(with_sessions, trust, reg, jrn, 1700000200).unwrap_err()).to_equal("controller_migration_active_sessions_remain")
+
+        val with_uncertain = ControllerLeadershipStateV1(
+            controller_id: "ctrl-a", generation: 7, admission_frozen: true,
+            fenced_generations: [5, 6], active_sessions: empty_sessions, uncertain_uids: ["uid-1"], state: "frozen"
+        )
+        expect(controller_migration_checkpoint_v1(with_uncertain, trust, reg, jrn, 1700000200).unwrap_err()).to_equal("controller_migration_uncertain_uids_remain")
+
+        val wrong_ctrl = ControllerLeadershipStateV1(
+            controller_id: "ctrl-other", generation: 7, admission_frozen: true,
+            fenced_generations: [5, 6], active_sessions: empty_sessions, uncertain_uids: empty_uids, state: "frozen"
+        )
+        expect(controller_migration_checkpoint_v1(wrong_ctrl, trust, reg, jrn, 1700000200).unwrap_err()).to_equal("controller_migration_controller_mismatch")
+
+        val drained = _sample_drained_frozen()
+        expect(controller_migration_checkpoint_v1(drained, trust, "short", jrn, 1700000200).unwrap_err()).to_equal("controller_migration_invalid_registry_sha256")
+        expect(controller_migration_checkpoint_v1(drained, trust, reg, "SHORT", 1700000200).unwrap_err()).to_equal("controller_migration_invalid_journal_sha256")
+        expect(controller_migration_checkpoint_v1(drained, trust, reg, jrn, -5).unwrap_err()).to_equal("controller_migration_invalid_timestamp")
+
+        val cp1 = controller_migration_checkpoint_v1(drained, trust, reg, jrn, 1700000200).unwrap()
+        val cp2 = controller_migration_checkpoint_v1(drained, trust, reg, jrn, 1700000200).unwrap()
+        expect(cp1.checkpoint_id).to_equal(cp2.checkpoint_id)
+        expect(cp1.checkpoint_id.len()).to_equal(64)
+        expect(cp1.new_generation).to_equal(8)
+        expect(cp1.scheduling_enabled).to_equal(false)
+
+    it "fences the old controller and dedups fenced generations":
+        val drained = _sample_drained_frozen()
+        expect(controller_migration_fence_old_v1(drained, 7).unwrap_err()).to_equal("controller_migration_invalid_generation")
+        val fenced = controller_migration_fence_old_v1(drained, 8).unwrap()
+        expect(fenced.state).to_equal("fenced")
+        expect(fenced.admission_frozen).to_equal(true)
+        expect(fenced.fenced_generations).to_equal([5, 6, 7])
+        val refenced = controller_migration_fence_old_v1(fenced, 9).unwrap()
+        expect(refenced.fenced_generations).to_equal([5, 6, 7])
+
+    it "requires old_fenced, restore_verified, and disabled scheduling to promote successor":
+        val trust = _sample_trust()
+        val cp = controller_migration_checkpoint_v1(_sample_drained_frozen(), trust, "1".repeat(64), "2".repeat(64), 1700000200).unwrap()
+        expect(controller_migration_promote_successor_v1(cp, trust, false, true).unwrap_err()).to_equal("controller_migration_old_not_fenced")
+        expect(controller_migration_promote_successor_v1(cp, trust, true, false).unwrap_err()).to_equal("controller_migration_restore_unverified")
+
+        val enabled_cp = ControllerMigrationCheckpointV1(
+            checkpoint_id: cp.checkpoint_id,
+            from_controller_id: cp.from_controller_id,
+            to_controller_id: cp.to_controller_id,
+            old_generation: cp.old_generation,
+            new_generation: cp.new_generation,
+            registry_sha256: cp.registry_sha256,
+            journal_sha256: cp.journal_sha256,
+            outstanding_uids: cp.outstanding_uids,
+            scheduling_enabled: true,
+            created_at: cp.created_at
+        )
+        expect(controller_migration_promote_successor_v1(enabled_cp, trust, true, true).unwrap_err()).to_equal("controller_migration_scheduling_must_be_disabled")
+
+        val promoted = controller_migration_promote_successor_v1(cp, trust, true, true).unwrap()
+        expect(promoted.controller_id).to_equal("ctrl-p")
+        expect(promoted.generation).to_equal(8)
+        expect(promoted.state).to_equal("active")
+        expect(promoted.admission_frozen).to_equal(false)
+        expect(promoted.fenced_generations).to_equal([7])
+
+    it "rejects stale, fenced, and unexpected leaders on workers (stale DNS cache simulation)":
+        expect(controller_migration_worker_accept_leader_v1(8, [7], 8, "ctrl-p", "ctrl-p").unwrap()).to_equal(true)
+        # Stale DNS still resolves to ctrl-a at generation 7
+        expect(controller_migration_worker_accept_leader_v1(8, [7], 7, "ctrl-a", "ctrl-p").unwrap_err()).to_equal("controller_migration_stale_leader")
+        # Fenced generation rejected even if min generation was lower
+        expect(controller_migration_worker_accept_leader_v1(5, [7], 7, "ctrl-a", "ctrl-p").unwrap_err()).to_equal("controller_migration_fenced_leader")
+        # Unexpected controller ID rejected even at fresh generation
+        expect(controller_migration_worker_accept_leader_v1(8, [7], 8, "ctrl-a", "ctrl-p").unwrap_err()).to_equal("controller_migration_unexpected_leader")
+
+    it "rolls back safely by fencing P first before promoting A at gen + 1":
+        val empty_sessions: [text] = []
+        val empty_uids: [text] = []
+        val p_state = ControllerLeadershipStateV1(
+            controller_id: "ctrl-p",
+            generation: 8,
+            admission_frozen: false,
+            fenced_generations: [7],
+            active_sessions: empty_sessions,
+            uncertain_uids: empty_uids,
+            state: "active"
+        )
+        expect(controller_migration_rollback_v1(p_state, "ctrl-p", "3".repeat(64), 1700000300).unwrap_err()).to_equal("controller_migration_identical_controller_ids")
+        expect(controller_migration_rollback_v1(p_state, "ctrl-a", "bad", 1700000300).unwrap_err()).to_equal("controller_migration_invalid_journal_sha256")
+        expect(controller_migration_rollback_v1(p_state, "ctrl-a", "3".repeat(64), -1).unwrap_err()).to_equal("controller_migration_invalid_timestamp")
+
+        val (fenced_p, promoted_a) = controller_migration_rollback_v1(p_state, "ctrl-a", "3".repeat(64), 1700000300).unwrap()
+        expect(fenced_p.controller_id).to_equal("ctrl-p")
+        expect(fenced_p.state).to_equal("fenced")
+        expect(fenced_p.admission_frozen).to_equal(true)
+        expect(fenced_p.fenced_generations).to_equal([7, 8])
+        expect(promoted_a.controller_id).to_equal("ctrl-a")
+        expect(promoted_a.state).to_equal("active")
+        expect(promoted_a.generation).to_equal(9)
+        expect(promoted_a.fenced_generations).to_equal([7, 8])
+
+    it "round-trips all three structs through canonical strict SDN and rejects noncanonical input":
+        val trust = _sample_trust()
+        val trust_sdn = controller_successor_trust_encode_v1(trust).unwrap()
+        val trust_back = controller_successor_trust_decode_v1(trust_sdn).unwrap()
+        expect(trust_back.new_controller_id).to_equal("ctrl-p")
+        expect(trust_back.new_key_fingerprint).to_equal(trust.new_key_fingerprint)
+        expect(controller_successor_trust_decode_v1(trust_sdn + " ").unwrap_err()).to_equal("controller_migration_sdn_noncanonical")
+
+        val state = _sample_active_state()
+        val state_sdn = controller_leadership_state_encode_v1(state).unwrap()
+        val state_back = controller_leadership_state_decode_v1(state_sdn).unwrap()
+        expect(state_back.controller_id).to_equal("ctrl-a")
+        expect(state_back.fenced_generations).to_equal([5, 6])
+        expect(state_back.active_sessions).to_equal(["sess-1"])
+        expect(state_back.uncertain_uids).to_equal(["uid-99"])
+
+        val cp = controller_migration_checkpoint_v1(_sample_drained_frozen(), trust, "1".repeat(64), "2".repeat(64), 1700000200).unwrap()
+        val cp_sdn = controller_migration_checkpoint_encode_v1(cp).unwrap()
+        val cp_back = controller_migration_checkpoint_decode_v1(cp_sdn).unwrap()
+        expect(cp_back.checkpoint_id).to_equal(cp.checkpoint_id)
+        expect(cp_back.old_generation).to_equal(7)
+        expect(cp_back.new_generation).to_equal(8)
+        expect(cp_back.scheduling_enabled).to_equal(false)
