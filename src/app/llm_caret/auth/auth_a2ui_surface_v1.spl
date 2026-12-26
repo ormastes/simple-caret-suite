@@ -411,9 +411,9 @@ pub fn caret_auth_a2ui_sync(
     match login_agent.find_session(selected_sub_id):
         case Some(sess):
             if sess.challenge.auth_url != "":
-                challenge_url = sess.challenge.auth_url
+                challenge_url = "[redacted — claim via private approval]"
             if sess.challenge.device_code != "":
-                device_code = sess.challenge.device_code
+                device_code = "[redacted — claim via private approval]"
             if sess.tunnel_suggestion != "":
                 tunnel_summary = sess.tunnel_suggestion
             elif sess.is_remote:

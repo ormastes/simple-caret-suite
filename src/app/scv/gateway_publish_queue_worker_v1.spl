@@ -49,6 +49,28 @@ fn _queue_worker_observation_v1(root: text, job: ScvGatewayPublishQueueJobV1,
     val delay = if outcome == "confirmed_absent": retry_delay else: 0
     _queue_worker_finish_v1(root, job, clock, outcome, observed.oid, digest, delay)
 
+var _gwq_blocked_root: text = ""
+var _gwq_blocked_key: text = ""
+var _gwq_blocked_owner: text = ""
+var _gwq_blocked_fence: i64 = 0
+var _gwq_blocked_state: text = ""
+var _gwq_blocked_clock: fn() -> i64 = _gwq_default_clock_v1
+var _gwq_blocked_local_held: fn() -> bool = _gwq_default_not_held_v1
+
+fn _gwq_default_clock_v1() -> i64:
+    0
+
+fn _gwq_default_not_held_v1() -> bool:
+    false
+
+fn _gwq_eligible_all_v1(repository: text, principal: text) -> bool:
+    true
+
+fn _gwq_blocked_check_v1() -> bool:
+    _gwq_blocked_local_held() or not scv_gateway_queue_store_lease_current_v1(_gwq_blocked_root,
+        _gwq_blocked_key, _gwq_blocked_owner, _gwq_blocked_fence, _gwq_blocked_state,
+        _gwq_blocked_clock())
+
 @allow(primitive_api)  # host policy supplies bounded TTL, repository capacity and retry duration
 pub fn scv_gateway_queue_worker_tick_v1(root: text, expected_head: text, owner: text,
         ttl: i64, repository_limit: i64, retry_delay: i64,
@@ -56,7 +78,7 @@ pub fn scv_gateway_queue_worker_tick_v1(root: text, expected_head: text, owner: 
         clock: fn() -> i64, local_writer_held: fn() -> bool,
         port: ScvGatewayGithubTopicPortV1) -> Result<ScvGatewayQueueWorkerResultV1, text>:
     scv_gateway_queue_worker_tick_scoped_v1(root, expected_head, owner, ttl, repository_limit, retry_delay,
-        \repository, principal: true, resolve, clock, local_writer_held, port)
+        _gwq_eligible_all_v1, resolve, clock, local_writer_held, port)
 
 @allow(primitive_api)  # host policy supplies bounded TTL, repository capacity and retry duration
 pub fn scv_gateway_queue_worker_tick_scoped_v1(root: text, expected_head: text, owner: text,
@@ -99,16 +121,21 @@ pub fn scv_gateway_queue_worker_tick_scoped_v1(root: text, expected_head: text, 
     # The existing transport callback refuses network effects when true.
     # Revalidate the bounded durable queue at each mutation/read admission:
     # an expired or superseded worker cannot rely on its old local snapshot.
-    val blocked = \: local_writer_held() or not scv_gateway_queue_store_lease_current_v1(root,
-        job.key, job.lease_owner, job.fence, job.state, clock())
-    if blocked(): return Err("SCV_GHQ_STALE_LEASE")
+    _gwq_blocked_root = root
+    _gwq_blocked_key = job.key
+    _gwq_blocked_owner = job.lease_owner
+    _gwq_blocked_fence = job.fence
+    _gwq_blocked_state = job.state
+    _gwq_blocked_clock = clock
+    _gwq_blocked_local_held = local_writer_held
+    if _gwq_blocked_check_v1(): return Err("SCV_GHQ_STALE_LEASE")
     if job.state == "lease_reconcile":
         # An uncertain or expired job performs only authenticated ref readback.
         val read_ref = port.read_ref
-        val observed = match read_ref(binding.policy.github, job.topic_ref, blocked):
+        val observed = match read_ref(binding.policy.github, job.topic_ref, _gwq_blocked_check_v1):
             case Ok(value): value
             case Err(_): return _queue_worker_finish_v1(root, job, clock, "reconcile_retry", "", "", retry_delay)
-        if blocked(): return Err("SCV_GHQ_STALE_LEASE")
+        if _gwq_blocked_check_v1(): return Err("SCV_GHQ_STALE_LEASE")
         val outcome = if not observed.exists:
             "confirmed_absent"
         elif observed.oid == job.candidate_oid:
@@ -129,10 +156,10 @@ pub fn scv_gateway_queue_worker_tick_scoped_v1(root: text, expected_head: text, 
     # and guarded empty-ref create. Any failed/unknown result is ambiguous;
     # never schedule another write before reconciliation.
     val result = match scv_gateway_github_topic_publish_observed_v1(binding.policy, binding.scope,
-            request, job.content_sha256, port, blocked):
+            request, job.content_sha256, port, _gwq_blocked_check_v1):
         case Ok(value): value
         case Err(_): return _queue_worker_finish_v1(root, job, clock, "uncertain", "", "", retry_delay)
-    if blocked(): return Err("SCV_GHQ_STALE_LEASE")
+    if _gwq_blocked_check_v1(): return Err("SCV_GHQ_STALE_LEASE")
     val outcome = if result.result.state == "topic_branch_published":
         "published"
     elif result.result.state == "topic_ref_conflict":

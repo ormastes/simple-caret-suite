@@ -9,7 +9,7 @@
 
 use std.io_runtime.{env_get, file_read_result}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, is_dir}
-use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write, file_write}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write}
 use std.nogc_sync_mut.package_sffi.{set_permissions}
 use app.llm_caret.openai_compat.{
     CompatRequest,
@@ -437,11 +437,7 @@ pub class ModelCatalogStoreV1:
             if not dir_create_all(parent):
                 return Err("model-catalog-dir-create-failed:" + parent)
         val encoded = _mc_encode_sdn(self.selected_alias, self.entries)?
-        val wrote = if file_atomic_write(self.store_path, encoded):
-            true
-        else:
-            file_write(self.store_path, encoded)
-        if not wrote:
+        if not file_atomic_write(self.store_path, encoded):
             return Err("model-catalog-write-failed:" + self.store_path)
         val _perm = set_permissions(self.store_path, 0o600)
         Ok(true)

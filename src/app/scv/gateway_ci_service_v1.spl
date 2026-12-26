@@ -723,6 +723,59 @@ pub fn scv_gateway_ci_client_call_v1(endpoint: text, timeout_ms: i64,
         case Dict(fields): Ok(fields)
         case _: Err("ci_client_response_invalid")
 
+var _ci_comb_config: ScvGatewayConfigV1? = None
+var _ci_comb_policy: ScvGatewayGithubPublishPolicyV2? = None
+var _ci_comb_token: text = ""
+var _ci_comb_scratch: text = ""
+var _ci_comb_signer: ScvGatewayCiSignerConfigV1? = None
+var _ci_comb_executor: ScvCiCheckExecutorV1? = None
+var _ci_comb_limits: ScvCiRunLimitsV1? = None
+var _ci_comb_read: (fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>)? = None
+var _ci_comb_landing: ScvGatewayGithubLandingPortV1? = None
+var _ci_comb_lease_held: (fn() -> bool)? = None
+var _ci_comb_clock: (fn() -> i64)? = None
+var _ci_comb_source_root: text = ""
+
+fn _ci_combined_lease_held_v1() -> bool:
+    scv_sj_lease_is_held(_ci_comb_source_root)
+
+fn _ci_combined_dispatch_v1(http: HttpRequest) -> HttpResponse:
+    val cfg = match _ci_comb_config:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val pol = match _ci_comb_policy:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val signer = match _ci_comb_signer:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val executor = match _ci_comb_executor:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val limits = match _ci_comb_limits:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val read = match _ci_comb_read:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val landing = match _ci_comb_landing:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val lease_held = match _ci_comb_lease_held:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    val clock_micros = match _ci_comb_clock:
+        case Some(v): v
+        case None: return _ci_http_error_v1(HttpStatus.InternalError, "gateway_not_initialized")
+    if http.path == "/scv/v2/ci":
+        scv_gateway_ci_handle_with_signer_v1(cfg, pol, _ci_comb_token, http,
+            _ci_comb_scratch, signer, executor, limits, clock_micros)
+    elif http.path == "/scv/v2/publish":
+        scv_gateway_publish_handle_with_landing_port_v2(cfg, pol, _ci_comb_token,
+            http, read, landing, lease_held)
+    else:
+        _ci_http_error_v1(HttpStatus.BadRequest, "gateway_endpoint_denied")
+
 pub fn scv_gateway_ci_combined_router_v1(config: ScvGatewayConfigV1,
         policy: ScvGatewayGithubPublishPolicyV2, token: text,
         ci_scratch_parent: text, signer: ScvGatewayCiSignerConfigV1,
@@ -730,17 +783,19 @@ pub fn scv_gateway_ci_combined_router_v1(config: ScvGatewayConfigV1,
         read: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>,
         landing_port: ScvGatewayGithubLandingPortV1,
         lease_held: fn() -> bool, clock_micros: fn() -> i64) -> Router:
+    _ci_comb_config = Some(config)
+    _ci_comb_policy = Some(policy)
+    _ci_comb_token = token
+    _ci_comb_scratch = ci_scratch_parent
+    _ci_comb_signer = Some(signer)
+    _ci_comb_executor = Some(executor)
+    _ci_comb_limits = Some(limits)
+    _ci_comb_read = Some(read)
+    _ci_comb_landing = Some(landing_port)
+    _ci_comb_lease_held = Some(lease_held)
+    _ci_comb_clock = Some(clock_micros)
     var router = Router.new()
-    val handler: fn(HttpRequest) -> HttpResponse = \http:
-        if http.path == "/scv/v2/ci":
-            scv_gateway_ci_handle_with_signer_v1(config, policy, token, http,
-                ci_scratch_parent, signer, executor, limits, clock_micros)
-        elif http.path == "/scv/v2/publish":
-            scv_gateway_publish_handle_with_landing_port_v2(config, policy, token,
-                http, read, landing_port, lease_held)
-        else:
-            _ci_http_error_v1(HttpStatus.BadRequest, "gateway_endpoint_denied")
-    router.set_not_found(handler)
+    router.set_not_found(_ci_combined_dispatch_v1)
     router
 
 pub fn scv_gateway_ci_serve_combined_v1(config: ScvGatewayConfigV1,
@@ -768,9 +823,10 @@ pub fn scv_gateway_ci_serve_combined_v1(config: ScvGatewayConfigV1,
     val capability = plaintext_development_capability(reason)?
     var server_policy = scv_gateway_publish_server_policy_v2(reason)?
     server_policy.max_response_bytes = 65536
+    _ci_comb_source_root = policy.source_root
     val router = scv_gateway_ci_combined_router_v1(config, policy, token,
         ci_scratch_parent, signer, executor, limits, read, landing_port,
-        \: scv_sj_lease_is_held(policy.source_root), time_sample_unix_micros_or_failure)
+        _ci_combined_lease_held_v1, time_sample_unix_micros_or_failure)
     var server = SimpleHttpServer.new(config.listen_host, config.listen_port, router)
     server = server.with_policy(server_policy)
     server = server.with_inline_accept()

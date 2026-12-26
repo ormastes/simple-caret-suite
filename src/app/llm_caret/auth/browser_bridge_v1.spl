@@ -326,6 +326,7 @@ pub fn login_browser_hook_script_v1(capture_file: text) -> Result<text, text>:
     val script = (
         "#!/bin/sh\n" +
         "set -eu\n" +
+        "umask 077\n" +
         "if [ \"$#\" -lt 1 ] || [ -z \"$1\" ]; then\n" +
         "    exit 1\n" +
         "fi\n" +

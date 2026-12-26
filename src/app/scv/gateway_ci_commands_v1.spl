@@ -201,6 +201,14 @@ fn _ci_cmd_serve_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
         case Ok(_): _ci_cmd_result_v1(0, "stopped", "Combined CI+publish loopback service stopped")
         case Err(reason): _ci_cmd_result_v1(1, "service_refused", reason)
 
+var _ci_cmd_client_token_env: text = ""
+
+fn _ci_cmd_client_credentials_v1() -> Result<text, text>:
+    val token = env_get(_ci_cmd_client_token_env)
+    if not scv_gateway_bearer_valid_v1(token):
+        return Err("ci_client_credentials_unavailable")
+    Ok(token)
+
 fn _ci_cmd_client_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
     if args.len() < 2:
         return _ci_cmd_result_v1(1, "invalid_request", scv_gateway_ci_command_help_v1())
@@ -335,12 +343,8 @@ fn _ci_cmd_client_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
         case Err(reason): return _ci_cmd_result_v1(1, "invalid_request", reason)
     val endpoint = scv_gateway_ci_client_normalize_url_v1(values["--url"])
     val allow_loopback = development or endpoint.starts_with("http://127.0.0.1:")
-    val credentials: fn() -> Result<text, text> = \:
-        val token = env_get(token_env)
-        if not scv_gateway_bearer_valid_v1(token):
-            return Err("ci_client_credentials_unavailable")
-        Ok(token)
-    match scv_gateway_ci_client_call_v1(endpoint, 60000, allow_loopback, wire, credentials):
+    _ci_cmd_client_token_env = token_env
+    match scv_gateway_ci_client_call_v1(endpoint, 60000, allow_loopback, wire, _ci_cmd_client_credentials_v1):
         case Err(reason): _ci_cmd_result_v1(1, "transfer_failed", reason)
         case Ok(fields):
             val encoded = sdn_encode_canonical(SdnValue.Dict(fields))
