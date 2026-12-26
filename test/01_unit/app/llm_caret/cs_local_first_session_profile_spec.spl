@@ -1,0 +1,463 @@
+# @cover src/app/llm_caret/auth/subscription_store_v1.spl 80%
+# @cover src/app/llm_caret/auth/account_usage_v1.spl 80%
+# @cover src/app/llm_caret/model_catalog_v1.spl 80%
+# @cover src/app/llm_caret/openai_compat.spl 80%
+# @cover src/app/llm_caret/workbench/session_launcher.spl 80%
+# @cover src/app/llm_caret/cs_dashboard.spl 80%
+# @cover src/app/llm_caret/cs_main.spl 80%
+"""
+## Purpose and audience
+Purpose: Unit and acceptance verification for Sky Dive Section 7 CS local-first
+session and profile workflow (L05, M01):
+- Multi-profile isolation, persistence across restart, metadata persistence
+- Transactional rollback and explicit save-error propagation on local and remote /sub switch
+- Fail-closed behavior on unreadable/empty/corrupt stores and missing private home (no /tmp fallback)
+- Per-account local usage, provider allowance separation, event deduplication, opt-in aggregation
+- Rate-limit offer preserving running pane without auto-switching
+- Per-user model catalog (slang_local, openai_compat, ollama, container & subnet guards, cancellation, no fallback)
+- New Session dialog effective host and data destination display and launch lines
+Audience: Caret Suite engineers and operators.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{env_get, env_set, file_delete}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all, is_dir}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_write}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    LoginHandoffStateV1,
+    subscription_profile_new
+}
+use app.llm_caret.auth.subscription_store_v1.{
+    CaretSubscriptionStoreV1,
+    CaretProfileMetadataV1,
+    check_concurrent_profile_isolation_v1,
+    verify_effective_account_v1
+}
+use app.llm_caret.auth.account_usage_v1.{
+    UsageSourceV1,
+    AccountUsageEventV1,
+    CaretAccountUsageStoreV1
+}
+use app.llm_caret.model_catalog_v1.{
+    ModelBackendKindV1,
+    ModelCatalogEntryV1,
+    ModelCatalogStoreV1,
+    model_endpoint_is_loopback_v1,
+    model_endpoint_is_subnet_probe_v1,
+    validate_model_entry_v1,
+    validate_model_for_container_v1
+}
+use app.llm_caret.openai_compat.{
+    CompatRequest,
+    compat_models_url,
+    ollama_tags_url,
+    parse_compat_models_response,
+    parse_ollama_tags_response
+}
+use app.llm_caret.workbench.session_launcher.{
+    new_session_launcher_state_v1,
+    launcher_set_account_v1,
+    launcher_set_model_v1,
+    launcher_set_workspace_v1,
+    launcher_set_data_destination_v1,
+    launcher_effective_target_summary_v1,
+    launcher_launch_lines_v1,
+    render_new_session_dialog_v1
+}
+use app.llm_caret.workbench.host_picker.{new_host_picker_state_v1}
+use app.llm_caret.workbench.mouse_router.{caret_rect_v1}
+use app.llm_caret.cs_dashboard.{
+    CsAgent,
+    CsDashboard,
+    cs_dashboard_new,
+    cs_verify_agent_account_before_prompt_v1,
+    cs_rate_limit_offer_v1
+}
+use app.llm_caret.cs_main.{
+    cs_sub_reset_store,
+    cs_sub_store_snapshot,
+    cs_sub_store_error_snapshot,
+    cs_sub_step,
+    cs_model_catalog_reset_store,
+    cs_model_catalog_snapshot,
+    cs_model_catalog_error_snapshot,
+    cs_model_step
+}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _mk_codex(sub_id: text, dir_path: text, mode: SubscriptionAuthModeV1):
+    subscription_profile_new(sub_id, ProviderCliProviderV1.Codex, sub_id, dir_path, mode).unwrap()
+
+fn _transport_ok(req: CompatRequest) -> (i64, text, text):
+    (200, "{\"content\":\"pong\",\"model\":\"qwen-local\",\"finish_reason\":\"stop\",\"prompt_tokens\":3,\"completion_tokens\":1}", "")
+
+fn _transport_down(req: CompatRequest) -> (i64, text, text):
+    (0, "", "connection refused")
+
+describe "L05: local-first multi-profile store, rollback, and fail-closed safety":
+    it "keeps running session bound while switching default and persists metadata across restart":
+        val base = TMP_ROOT + "/skydive_cs_l05_persist"
+        val _c0 = dir_remove_all(base)
+        val store_path = base + "/subs.sdn"
+        cs_sub_reset_store(store_path)
+        var d = cs_dashboard_new("l05-sess")
+
+        step("Add two isolated codex profiles with execution metadata and authenticate both")
+        val r_add_a = cs_sub_step(d, "/sub add codex-a codex " + base + "/iso/a --exec-host local --exec-user alice --cred-ref env:CODEX_A_KEY --default")
+        expect(r_add_a.1).to_contain("added subscription codex-a")
+        val r_add_b = cs_sub_step(d, "/sub add codex-b codex " + base + "/iso/b --exec-host local --exec-user alice --cred-ref keychain:codex-b")
+        expect(r_add_b.1).to_contain("added subscription codex-b")
+        val _ca0 = cs_sub_step(d, "/sub login codex-a")
+        val _ca1 = cs_sub_step(d, "/sub confirm codex-a --exit-code 0 --status-output ok")
+        val _cb0 = cs_sub_step(d, "/sub login codex-b")
+        val _cb1 = cs_sub_step(d, "/sub confirm codex-b --exit-code 0 --status-output ok")
+
+        step("Simulate a running agent bound to codex-a, then switch next-launch default to codex-b")
+        val a1 = CsAgent(
+            agent_id: "a1",
+            spec: "codex@codex-a",
+            status: "running",
+            pid: 101,
+            pane_id: "p1",
+            cpu_pct: -1.0,
+            rss_mb: -1,
+            detail: "bound",
+            subscription_id: "codex-a"
+        )
+        d = CsDashboard(
+            session: d.session,
+            manager_status: d.manager_status,
+            agents: [a1],
+            selected: 0,
+            input: "",
+            log: [],
+            screen: [],
+            pins: [],
+            mru: []
+        )
+        val r_sw = cs_sub_step(d, "/sub switch codex-b --scope local")
+        expect(r_sw.1).to_contain("switched codex (scope=local) -> codex-b")
+        expect(d.agents[0].subscription_id).to_equal("codex-a")
+
+        step("Simulate restart and verify active selection and metadata persist")
+        cs_sub_reset_store(store_path)
+        val snap = cs_sub_store_snapshot()
+        expect(snap.active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-b")
+        val meta_a = snap.profile_metadata("codex-a")
+        expect(meta_a.execution_host).to_equal("local")
+        expect(meta_a.execution_user).to_equal("alice")
+        expect(meta_a.credential_ref).to_equal("env:CODEX_A_KEY")
+        expect(meta_a.isolation_supported).to_equal(true)
+
+        step("Verify effective account check and rate-limit offer never auto-switch")
+        expect(cs_verify_agent_account_before_prompt_v1(d, "a1", snap, "local").unwrap()).to_equal("codex-a")
+        expect(cs_verify_agent_account_before_prompt_v1(d, "a1", snap, "worker-b").is_err()).to_equal(true)
+        val offer = cs_rate_limit_offer_v1(d, snap, "a1")
+        expect(offer).to_contain("NOT auto-switched")
+        expect(offer).to_contain("/sub open codex-b")
+        expect(snap.active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-b")
+
+        val _c1 = dir_remove_all(base)
+
+    it "rolls back in-memory state on failed save for both local and remote /sub switch":
+        val base = TMP_ROOT + "/skydive_cs_l05_rollback"
+        val _c0 = dir_remove_all(base)
+        val store_path = base + "/subs.sdn"
+        cs_sub_reset_store(store_path)
+        val d = cs_dashboard_new("l05-rb")
+
+        expect(cs_sub_step(d, "/sub add codex-1 codex " + base + "/iso/1 --default").1).to_contain("added subscription codex-1")
+        expect(cs_sub_step(d, "/sub add codex-2 codex " + base + "/iso/2").1).to_contain("added subscription codex-2")
+        expect(cs_sub_step(d, "/sub switch codex-1 --scope local").1).to_contain("-> codex-1")
+        expect(cs_sub_step(d, "/sub switch codex-1 --host worker-b").1).to_contain("-> codex-1")
+
+        step("Force deterministic save failure by replacing .scopes.sdn with a directory")
+        val scopes_path = store_path + ".scopes.sdn"
+        val _rm = file_delete(scopes_path)
+        expect(dir_create_all(scopes_path)).to_equal(true)
+        expect(is_dir(scopes_path)).to_equal(true)
+
+        val local_fail = cs_sub_step(d, "/sub switch codex-2 --scope local")
+        expect(local_fail.1).to_contain("sub switch save error")
+        expect(cs_sub_store_snapshot().active_subscription("local", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-1")
+
+        val remote_fail = cs_sub_step(d, "/sub switch codex-2 --host worker-b")
+        expect(remote_fail.1).to_contain("sub switch save error (remote)")
+        expect(cs_sub_store_snapshot().active_subscription("worker-b", ProviderCliProviderV1.Codex).unwrap().sub_id).to_equal("codex-1")
+
+        val _c1 = dir_remove_all(base)
+
+    it "fails closed on corrupt, empty, and directory stores and refuses missing private home":
+        val base = TMP_ROOT + "/skydive_cs_l05_failclosed"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+
+        step("Corrupt store is never treated as empty or overwritten")
+        val corrupt_path = base + "/corrupt.sdn"
+        expect(file_write(corrupt_path, "not a valid sdn registry")).to_equal(true)
+        expect(CaretSubscriptionStoreV1.load_or_new(corrupt_path).is_err()).to_equal(true)
+        expect(file_read_text(corrupt_path)).to_equal("not a valid sdn registry")
+
+        step("Empty existing store is rejected as corrupt")
+        val empty_path = base + "/empty.sdn"
+        expect(file_write(empty_path, "")).to_equal(true)
+        expect(CaretSubscriptionStoreV1.load_or_new(empty_path).is_err()).to_equal(true)
+
+        step("Directory path is rejected")
+        val dir_path = base + "/dir_store"
+        expect(dir_create_all(dir_path)).to_equal(true)
+        expect(CaretSubscriptionStoreV1.load_or_new(dir_path).is_err()).to_equal(true)
+
+        step("Missing HOME/USERPROFILE/CARET_SUB_STORE_PATH refuses /tmp fallback")
+        val prev_home = env_get("HOME") ?? ""
+        val prev_user = env_get("USERPROFILE") ?? ""
+        val prev_sub = env_get("CARET_SUB_STORE_PATH") ?? ""
+        env_set("HOME", "")
+        env_set("USERPROFILE", "")
+        env_set("CARET_SUB_STORE_PATH", "")
+        cs_sub_reset_store("")
+        expect(cs_sub_store_error_snapshot()).to_contain("private-home-unavailable")
+        env_set("HOME", prev_home)
+        env_set("USERPROFILE", prev_user)
+        env_set("CARET_SUB_STORE_PATH", prev_sub)
+
+        val _c1 = dir_remove_all(base)
+
+    it "enforces concurrent profile isolation and rejects raw secrets in metadata":
+        val base = TMP_ROOT + "/skydive_cs_l05_iso"
+        val _c0 = dir_remove_all(base)
+        var store = CaretSubscriptionStoreV1.new(base + "/subs.sdn")
+        val p1 = _mk_codex("c1", base + "/iso/c1", SubscriptionAuthModeV1.BrowserOAuth)
+        val p2 = _mk_codex("c2", base + "/iso/c2", SubscriptionAuthModeV1.BrowserOAuth)
+        expect(store.add_profile(p1).is_ok()).to_equal(true)
+        expect(store.add_profile(p2).is_ok()).to_equal(true)
+
+        step("Reject raw secret values in metadata")
+        val bad_meta = CaretProfileMetadataV1(execution_host: "local", execution_user: "alice", credential_ref: "sk-live12345", isolation_supported: true)
+        expect(store.set_profile_metadata("c1", bad_meta).is_err()).to_equal(true)
+
+        step("Refuse concurrent non-isolated profiles for same user; allow for distinct users")
+        expect(store.set_profile_metadata("c1", CaretProfileMetadataV1(execution_host: "local", execution_user: "alice", credential_ref: "env:C1", isolation_supported: false)).is_ok()).to_equal(true)
+        expect(store.set_profile_metadata("c2", CaretProfileMetadataV1(execution_host: "local", execution_user: "alice", credential_ref: "env:C2", isolation_supported: false)).is_ok()).to_equal(true)
+        expect(check_concurrent_profile_isolation_v1(["c1"], "c2", store).is_err()).to_equal(true)
+
+        expect(store.set_profile_metadata("c2", CaretProfileMetadataV1(execution_host: "local", execution_user: "bob", credential_ref: "env:C2", isolation_supported: false)).is_ok()).to_equal(true)
+        expect(check_concurrent_profile_isolation_v1(["c1"], "c2", store).is_ok()).to_equal(true)
+
+        val _c1 = dir_remove_all(base)
+
+describe "L05: per-account local usage and allowance tracking":
+    it "distinguishes measured, estimated, provider allowance, and unknown; deduplicates and gates aggregation":
+        val base = TMP_ROOT + "/skydive_cs_l05_usage"
+        val _c0 = dir_remove_all(base)
+        val usage_path = base + "/usage.sdn"
+        var usage = CaretAccountUsageStoreV1.new(usage_path)
+
+        val ev1 = AccountUsageEventV1(
+            event_id: "ev-1",
+            sub_id: "codex-a",
+            source: UsageSourceV1.MeasuredLocal,
+            sessions_delta: 1,
+            active_duration_ms_delta: 5000,
+            requests_delta: 2,
+            input_tokens_delta: 100,
+            output_tokens_delta: 40,
+            recorded_at_ms: 1000
+        )
+        expect(usage.record_event(ev1).unwrap()).to_equal(true)
+        expect(usage.record_event(ev1).unwrap()).to_equal(false)
+
+        val est_ev = AccountUsageEventV1(
+            event_id: "ev-est-1",
+            sub_id: "codex-a",
+            source: UsageSourceV1.Estimated,
+            sessions_delta: 0,
+            active_duration_ms_delta: 0,
+            requests_delta: 1,
+            input_tokens_delta: 50,
+            output_tokens_delta: 20,
+            recorded_at_ms: 1100
+        )
+        expect(usage.record_event(est_ev).unwrap()).to_equal(true)
+
+        step("Unavailable provider allowance stays unknown and is never inferred from token counts")
+        expect(usage.record_provider_allowance("codex-a", "", -1, 1200, "offline").is_ok()).to_equal(true)
+        val txt = usage.format_account_usage("codex-a")
+        expect(txt).to_contain("measured_sessions=1")
+        expect(txt).to_contain("measured_requests=2")
+        expect(txt).to_contain("estimated_tokens=70")
+        expect(txt).to_contain("remaining=unknown")
+        expect(txt).to_contain("unavailable_reason=offline")
+
+        step("Aggregation requires explicit opt-in")
+        expect(usage.aggregate_summary().is_err()).to_equal(true)
+        usage.set_aggregation_opt_in(true)
+        val agg = usage.aggregate_summary().unwrap()
+        expect(agg.total_measured_sessions).to_equal(1)
+        expect(agg.total_measured_tokens).to_equal(140)
+        expect(agg.total_estimated_tokens).to_equal(70)
+
+        step("Save and reload cleanly")
+        expect(usage.save().is_ok()).to_equal(true)
+        val reloaded = CaretAccountUsageStoreV1.load_or_new(usage_path).unwrap()
+        expect(reloaded.opt_in_aggregation).to_equal(true)
+        expect(reloaded.record_event(ev1).unwrap()).to_equal(false)
+
+        val _c1 = dir_remove_all(base)
+
+describe "M01: per-user model catalog and discovery helpers":
+    it "parses OpenAI /v1/models and Ollama /api/tags and builds proper URLs":
+        expect(compat_models_url("http://127.0.0.1:8000")).to_equal("http://127.0.0.1:8000/v1/models")
+        expect(compat_models_url("http://127.0.0.1:8000/v1/")).to_equal("http://127.0.0.1:8000/v1/models")
+        val models = parse_compat_models_response("{\"data\":[{\"id\":\"qwen-2.5\"},{\"id\":\"llama-3\"}]}").unwrap()
+        expect(models).to_equal(["qwen-2.5", "llama-3"])
+
+        expect(ollama_tags_url("http://127.0.0.1:11434")).to_equal("http://127.0.0.1:11434/api/tags")
+        expect(ollama_tags_url("http://127.0.0.1:11434/api/tags/")).to_equal("http://127.0.0.1:11434/api/tags")
+        val tags = parse_ollama_tags_response("{\"models\":[{\"name\":\"qwen2.5:1.5b\"},{\"model\":\"phi4:mini\"}]}").unwrap()
+        expect(tags).to_equal(["qwen2.5:1.5b", "phi4:mini"])
+
+    it "validates loopback, LAN policy, subnet probes, and container rules":
+        expect(model_endpoint_is_loopback_v1("http://127.0.0.1:8000/v1")).to_equal(true)
+        expect(model_endpoint_is_loopback_v1("http://localhost:11434")).to_equal(true)
+        expect(model_endpoint_is_loopback_v1("http://192.168.1.129:8000")).to_equal(false)
+        expect(model_endpoint_is_subnet_probe_v1("http://192.168.1.0/24")).to_equal(true)
+        expect(model_endpoint_is_subnet_probe_v1("http://*.home.arpa")).to_equal(true)
+
+        val bad_lan = ModelCatalogEntryV1(
+            alias: "lan-unauth",
+            backend: ModelBackendKindV1.OpenAiCompat,
+            endpoint_or_path: "https://llm-01.server.home.arpa",
+            model_id: "qwen",
+            supported_features: [],
+            trust_ref: "",
+            lan_permitted: false
+        )
+        expect(validate_model_entry_v1(bad_lan).is_err()).to_equal(true)
+
+        val good_lan = ModelCatalogEntryV1(
+            alias: "lan-ok",
+            backend: ModelBackendKindV1.OpenAiCompat,
+            endpoint_or_path: "https://llm-01.server.home.arpa",
+            model_id: "qwen",
+            supported_features: ["chat"],
+            trust_ref: "ca:home-internal",
+            lan_permitted: true
+        )
+        expect(validate_model_entry_v1(good_lan).is_ok()).to_equal(true)
+
+        val loopback_vllm = ModelCatalogEntryV1(
+            alias: "local-vllm",
+            backend: ModelBackendKindV1.OpenAiCompat,
+            endpoint_or_path: "http://127.0.0.1:8000",
+            model_id: "qwen",
+            supported_features: ["chat"],
+            trust_ref: "",
+            intended_host: "local"
+        )
+        expect(validate_model_for_container_v1(loopback_vllm, "none").is_err()).to_equal(true)
+        expect(validate_model_for_container_v1(loopback_vllm, "private").is_err()).to_equal(true)
+
+        val slang = ModelCatalogEntryV1(
+            alias: "local-gguf",
+            backend: ModelBackendKindV1.SlangLocal,
+            endpoint_or_path: "/models/qwen.gguf",
+            model_id: "qwen-1.5b",
+            supported_features: ["offline"],
+            trust_ref: ""
+        )
+        expect(validate_model_for_container_v1(slang, "none").is_ok()).to_equal(true)
+
+    it "handles offline slang check, sleeping ollama, cancel, and server loss without switching":
+        val base = TMP_ROOT + "/skydive_cs_m01_catalog"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        val model_file = base + "/tiny.gguf"
+        expect(file_write(model_file, "gguf-fixture")).to_equal(true)
+
+        val cat_path = base + "/models.sdn"
+        var cat = ModelCatalogStoreV1.new(cat_path)
+        expect(cat.add_entry(ModelCatalogEntryV1(
+            alias: "gguf",
+            backend: ModelBackendKindV1.SlangLocal,
+            endpoint_or_path: model_file,
+            model_id: "tiny",
+            supported_features: ["offline"],
+            trust_ref: ""
+        )).is_ok()).to_equal(true)
+        expect(cat.add_entry(ModelCatalogEntryV1(
+            alias: "vllm-local",
+            backend: ModelBackendKindV1.OpenAiCompat,
+            endpoint_or_path: "http://127.0.0.1:8000",
+            model_id: "qwen",
+            supported_features: ["chat"],
+            trust_ref: ""
+        )).is_ok()).to_equal(true)
+        expect(cat.add_entry(ModelCatalogEntryV1(
+            alias: "ollama-local",
+            backend: ModelBackendKindV1.Ollama,
+            endpoint_or_path: "http://127.0.0.1:11434",
+            model_id: "phi4",
+            supported_features: ["chat"],
+            trust_ref: ""
+        )).is_ok()).to_equal(true)
+
+        expect(cat.select_alias("vllm-local").is_ok()).to_equal(true)
+        expect(cat.refresh_local_slang("gguf", 100).unwrap().last_status).to_equal("ready")
+
+        step("Ollama sleeping keeps catalog entry intact")
+        expect(cat.refresh_from_http_response("ollama-local", 0, "", "connection refused", 101).is_err()).to_equal(true)
+        expect(cat.find_entry("ollama-local").unwrap().last_status).to_equal("sleeping")
+
+        step("OpenAI-compat test success, cancellation, and server loss never switch selected alias")
+        val ok_res = cat.test_entry_with_transport("vllm-local", "hi", false, _transport_ok, 102)
+        expect(ok_res.ok).to_equal(true)
+        expect(ok_res.content).to_equal("pong")
+        val cancel_res = cat.test_entry_with_transport("vllm-local", "hi", true, _transport_ok, 103)
+        expect(cancel_res.cancelled).to_equal(true)
+        val down_res = cat.test_entry_with_transport("vllm-local", "hi", false, _transport_down, 104)
+        expect(down_res.ok).to_equal(false)
+        expect(cat.selected_alias).to_equal("vllm-local")
+
+        step("Persist and reload catalog cleanly")
+        expect(cat.save().is_ok()).to_equal(true)
+        val reloaded = ModelCatalogStoreV1.load_or_new(cat_path).unwrap()
+        expect(reloaded.selected_alias).to_equal("vllm-local")
+        expect(reloaded.list_entries().len()).to_equal(3)
+
+        step("Missing private home fails closed on /model")
+        val prev_home = env_get("HOME") ?? ""
+        val prev_user = env_get("USERPROFILE") ?? ""
+        val prev_cat = env_get("CARET_MODEL_CATALOG_PATH") ?? ""
+        env_set("HOME", "")
+        env_set("USERPROFILE", "")
+        env_set("CARET_MODEL_CATALOG_PATH", "")
+        cs_model_catalog_reset_store("")
+        expect(cs_model_catalog_error_snapshot()).to_contain("private-home-unavailable")
+        env_set("HOME", prev_home)
+        env_set("USERPROFILE", prev_user)
+        env_set("CARET_MODEL_CATALOG_PATH", prev_cat)
+
+        val _c1 = dir_remove_all(base)
+
+describe "Session launcher effective host and data destination":
+    it "displays effective host and destination and emits bound launch specs without breaking defaults":
+        val picker = new_host_picker_state_v1("dev-a", [])
+        val base_state = new_session_launcher_state_v1("")
+        expect(launcher_effective_target_summary_v1(base_state, picker)).to_contain("Host: local")
+        expect(launcher_effective_target_summary_v1(base_state, picker)).to_contain("Dest: local")
+        expect(launcher_launch_lines_v1(base_state)).to_equal(["/launch codex"])
+
+        var configured = launcher_set_account_v1(base_state, "codex-b")
+        configured = launcher_set_model_v1(configured, "gpt-5")
+        configured = launcher_set_workspace_v1(configured, "/work/repo")
+        configured = launcher_set_data_destination_v1(configured, "local-store")
+        expect(launcher_launch_lines_v1(configured)).to_equal(["/launch codex@codex-b/gpt-5 --workspace /work/repo"])
+        val (rows, _controls) = render_new_session_dialog_v1(configured, picker, caret_rect_v1(0, 0, 96, 10))
+        expect(rows[1]).to_contain("Host: local")
+        expect(rows[1]).to_contain("Dest: local-store")
+        expect(rows[1]).to_contain("Acct: codex-b")

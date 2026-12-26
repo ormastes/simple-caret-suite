@@ -30,6 +30,10 @@ pub struct CaretSessionLauncherStateV1:
     provider_slots: [CaretProviderSlotV1]
     dialog_open: bool
     dialog_focus_index: i64
+    account_id: text = ""
+    model_ref: text = ""
+    workspace: text = ""
+    data_destination: text = "local"
 
 pub fn default_provider_slots_v1() -> [CaretProviderSlotV1]:
     [
@@ -47,7 +51,11 @@ pub fn new_session_launcher_state_v1(image_ref: text) -> CaretSessionLauncherSta
         image_ref: image_ref,
         provider_slots: default_provider_slots_v1(),
         dialog_open: false,
-        dialog_focus_index: 0
+        dialog_focus_index: 0,
+        account_id: "",
+        model_ref: "",
+        workspace: "",
+        data_destination: "local"
     )
 
 fn _with(state: CaretSessionLauncherStateV1, environment: text, slots: [CaretProviderSlotV1],
@@ -57,8 +65,76 @@ fn _with(state: CaretSessionLauncherStateV1, environment: text, slots: [CaretPro
         image_ref: state.image_ref,
         provider_slots: slots,
         dialog_open: dialog_open,
-        dialog_focus_index: focus
+        dialog_focus_index: focus,
+        account_id: state.account_id,
+        model_ref: state.model_ref,
+        workspace: state.workspace,
+        data_destination: state.data_destination
     )
+
+pub fn launcher_set_account_v1(state: CaretSessionLauncherStateV1, account_id: text) -> CaretSessionLauncherStateV1:
+    CaretSessionLauncherStateV1(
+        environment: state.environment,
+        image_ref: state.image_ref,
+        provider_slots: state.provider_slots,
+        dialog_open: state.dialog_open,
+        dialog_focus_index: state.dialog_focus_index,
+        account_id: account_id.trim(),
+        model_ref: state.model_ref,
+        workspace: state.workspace,
+        data_destination: state.data_destination
+    )
+
+pub fn launcher_set_model_v1(state: CaretSessionLauncherStateV1, model_ref: text) -> CaretSessionLauncherStateV1:
+    CaretSessionLauncherStateV1(
+        environment: state.environment,
+        image_ref: state.image_ref,
+        provider_slots: state.provider_slots,
+        dialog_open: state.dialog_open,
+        dialog_focus_index: state.dialog_focus_index,
+        account_id: state.account_id,
+        model_ref: model_ref.trim(),
+        workspace: state.workspace,
+        data_destination: state.data_destination
+    )
+
+pub fn launcher_set_workspace_v1(state: CaretSessionLauncherStateV1, workspace: text) -> CaretSessionLauncherStateV1:
+    CaretSessionLauncherStateV1(
+        environment: state.environment,
+        image_ref: state.image_ref,
+        provider_slots: state.provider_slots,
+        dialog_open: state.dialog_open,
+        dialog_focus_index: state.dialog_focus_index,
+        account_id: state.account_id,
+        model_ref: state.model_ref,
+        workspace: workspace.trim(),
+        data_destination: state.data_destination
+    )
+
+pub fn launcher_set_data_destination_v1(state: CaretSessionLauncherStateV1, destination: text) -> CaretSessionLauncherStateV1:
+    val clean_dest = if destination.trim() == "": "local" else: destination.trim()
+    CaretSessionLauncherStateV1(
+        environment: state.environment,
+        image_ref: state.image_ref,
+        provider_slots: state.provider_slots,
+        dialog_open: state.dialog_open,
+        dialog_focus_index: state.dialog_focus_index,
+        account_id: state.account_id,
+        model_ref: state.model_ref,
+        workspace: state.workspace,
+        data_destination: clean_dest
+    )
+
+pub fn launcher_effective_target_summary_v1(state: CaretSessionLauncherStateV1, picker: CaretHostPickerStateV1) -> text:
+    val dest = if state.data_destination.trim() == "": "local" else: state.data_destination.trim()
+    var summary = "Host: " + picker.creation_target_id + "  Dest: " + dest
+    if state.account_id != "":
+        summary = summary + "  Acct: " + state.account_id
+    if state.model_ref != "":
+        summary = summary + "  Model: " + state.model_ref
+    if state.workspace != "":
+        summary = summary + "  Ws: " + state.workspace
+    summary
 
 # ============================================================================
 # Carbon 2-char provider badges (icon_guide.md §2.1)
@@ -228,19 +304,25 @@ pub fn launcher_apply_action_v1(state: CaretSessionLauncherStateV1, action: Care
             return state
 
 # The dashboard command lines a confirmed dialog runs: one
-# `/launch <provider>` per enabled slot instance, with `--container <image>`
-# when the environment is container. Empty when nothing is enabled, and when
+# `/launch <provider>[@account][/model] [--workspace <ws>] [--container <image>]`
+# per enabled slot instance. Empty when nothing is enabled, and when
 # the environment is container with no image (never fall back to native).
 pub fn launcher_launch_lines_v1(state: CaretSessionLauncherStateV1) -> [text]:
     if state.environment == "container" and state.image_ref == "":
         return []
-    val suffix = if state.environment == "container": " --container " + state.image_ref else: ""
+    var suffix = ""
+    if state.workspace != "":
+        suffix = suffix + " --workspace " + state.workspace
+    if state.environment == "container":
+        suffix = suffix + " --container " + state.image_ref
+    val acct_part = if state.account_id != "": "@" + state.account_id else: ""
+    val model_part = if state.model_ref != "": "/" + state.model_ref else: ""
     var out: [text] = []
     for s in state.provider_slots:
         if s.enabled:
             var k = 0
             while k < s.count:
-                out.push("/launch " + s.provider + suffix)
+                out.push("/launch " + s.provider + acct_part + model_part + suffix)
                 k = k + 1
     out
 
@@ -349,7 +431,7 @@ pub fn render_new_session_dialog_v1(
 
     val border = "+" + _repeat_ch("-", w - 2) + "+"
     rows.push(border)
-    rows.push("| " + clip_and_pad_cells_v1("New CLI sessions   [Host: " + picker.creation_target_id + "]", w - 4) + " |")
+    rows.push("| " + clip_and_pad_cells_v1("New CLI sessions   [" + launcher_effective_target_summary_v1(state, picker) + "]", w - 4) + " |")
 
     if state.image_ref != "":
         val env_label = if state.environment == "container": "[Container]" else: "[Native]"
@@ -419,6 +501,8 @@ pub fn render_new_session_dialog_v1(
 
 export CaretProviderSlotV1, CaretSessionLauncherStateV1,
     default_provider_slots_v1, new_session_launcher_state_v1, carbon_badge_glyph_v1,
+    launcher_set_account_v1, launcher_set_model_v1, launcher_set_workspace_v1,
+    launcher_set_data_destination_v1, launcher_effective_target_summary_v1,
     launcher_open_new_session_dialog_v1, launcher_dialog_control_ids_v1,
     launcher_dialog_key_action_v1, launcher_apply_action_v1, launcher_launch_lines_v1,
     launcher_overlay_rows_v1, render_new_session_dialog_v1

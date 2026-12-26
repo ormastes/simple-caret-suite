@@ -159,6 +159,133 @@ fn compat_endpoint_url(base_url: text) -> text:
         return base + "/chat/completions"
     base + "/v1/chat/completions"
 
+fn compat_models_url(base_url: text) -> text:
+    var base = base_url
+    while base.len() > 0 and base.ends_with("/"):
+        base = base.substring(0, base.byte_len() - 1)
+    if _ends_with_version(base):
+        return base + "/models"
+    base + "/v1/models"
+
+fn ollama_tags_url(base_url: text) -> text:
+    var base = base_url
+    while base.len() > 0 and base.ends_with("/"):
+        base = base.substring(0, base.byte_len() - 1)
+    if base.ends_with("/api/tags"):
+        return base
+    base + "/api/tags"
+
+fn build_compat_models_request(base_url: text, api_key: text) -> CompatRequest:
+    CompatRequest(
+        method: "GET",
+        url: compat_models_url(base_url),
+        headers: build_compat_headers(api_key),
+        body: ""
+    )
+
+fn build_ollama_tags_request(base_url: text) -> CompatRequest:
+    CompatRequest(
+        method: "GET",
+        url: ollama_tags_url(base_url),
+        headers: "Accept: application/json",
+        body: ""
+    )
+
+fn _extract_json_array_object_strings(json: text, array_key: text, field_keys: [text]) -> Result<[text], text>:
+    val trimmed = json.trim()
+    if trimmed == "":
+        return Err("empty response")
+    if not trimmed.starts_with(_LB()) or not trimmed.ends_with(_RB()):
+        return Err("malformed response")
+    val err_msg = _extract_json_string(trimmed, "message")
+    val arr_marker = _Q() + array_key + _Q() + ":"
+    val arr_idx = json_find(trimmed, arr_marker)
+    if arr_idx < 0:
+        if err_msg != "":
+            return Err(err_msg)
+        return Err("malformed response")
+    val after_key = trimmed.substring(arr_idx + arr_marker.byte_len()).trim()
+    if not after_key.starts_with("["):
+        return Err("malformed response")
+    # Walk chars inside the target array, tracking string escapes and nesting depth.
+    var depth: i64 = 0
+    var in_str = false
+    var escaped = false
+    var cur_str = ""
+    var collecting_key = ""
+    var last_key = ""
+    var expect_value = false
+    var in_obj = false
+    var obj_depth: i64 = 0
+    var obj_id = ""
+    var results: [text] = []
+    var saw_arr_end = false
+    var pos: i64 = 0
+    for ch in after_key.chars():
+        if in_str:
+            if escaped:
+                cur_str = cur_str + ch
+                escaped = false
+            elif ch == "\\":
+                cur_str = cur_str + ch
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+                if obj_depth == 1:
+                    if expect_value:
+                        val unesc = json_unescape_string(cur_str)
+                        if obj_id == "":
+                            for fk in field_keys:
+                                if last_key == fk and unesc != "":
+                                    obj_id = unesc
+                                    break
+                        expect_value = false
+                    else:
+                        last_key = cur_str
+                cur_str = ""
+            else:
+                cur_str = cur_str + ch
+        else:
+            if ch == "\"":
+                in_str = true
+                cur_str = ""
+            elif ch == "[":
+                depth = depth + 1
+            elif ch == "]":
+                depth = depth - 1
+                if depth == 0:
+                    saw_arr_end = true
+                    break
+            elif ch == _LB() and depth >= 1:
+                if obj_depth == 0:
+                    in_obj = true
+                    obj_id = ""
+                    last_key = ""
+                    expect_value = false
+                obj_depth = obj_depth + 1
+            elif ch == _RB() and in_obj:
+                obj_depth = obj_depth - 1
+                if obj_depth == 0:
+                    in_obj = false
+                    if obj_id != "":
+                        results.push(obj_id)
+                        obj_id = ""
+            elif ch == ":" and obj_depth == 1:
+                expect_value = true
+            elif ch == "," and obj_depth == 1:
+                expect_value = false
+                last_key = ""
+        pos = pos + 1
+    if not saw_arr_end:
+        return Err("malformed response")
+    Ok(results)
+
+fn parse_compat_models_response(raw: text) -> Result<[text], text>:
+    _extract_json_array_object_strings(raw, "data", ["id"])
+
+fn parse_ollama_tags_response(raw: text) -> Result<[text], text>:
+    _extract_json_array_object_strings(raw, "models", ["name", "model"])
+
 fn _ends_with_version(base: text) -> bool:
     val idx = base.last_index_of("/v")
     if idx < 0:
@@ -306,3 +433,6 @@ fn compat_send(base_url: text, api_key: text, model: text, messages_json: text, 
     val resp_body = result.1 ?? ""
     val http_error = result.2 ?? ""
     complete_compat_exchange(resp_body, http_error)
+
+# Note: module exports all top-level functions by default when no export block is present,
+# preserving compatibility with existing openai_compat_spec.spl imports.

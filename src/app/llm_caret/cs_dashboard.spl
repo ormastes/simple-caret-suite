@@ -55,11 +55,12 @@ use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v
 use std.common.contracts.provider_cli.subscription_profile_v1.{
     SubscriptionProfileV1,
     LoginEnvPlanV1,
+    LoginHandoffStateV1,
     subscription_provider_name_v1,
     subscription_env_plan_v1,
     login_env_plan_get_v1
 }
-use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1, verify_effective_account_v1}
 use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
 use app.llm_caret.workbench.remote_subscription_switch_v1.{
     RemoteHostSubscriptionTableV1,
@@ -187,6 +188,8 @@ fn cs_sub_help_text() -> text:
         "/sub open <sub_id> [--session <s>] [--host <h>] [-- args...]  open dedicated smux or remote session",
         "/sub logout <sub_id>                               cancel login session and clear authenticated status",
         "/sub remove <sub_id>                               remove subscription profile from store",
+        "/sub usage [sub_id]                                show local usage and provider-reported allowance",
+        "/sub rate-limit <agent_id>                         offer alternate account without switching running pane",
         "/sub a2ui [json|html|draft <t>|dispatch <a> <sub> [in]]  render or dispatch A2UI auth surface",
         "/account ...                                       alias for /sub"
     ]
@@ -200,7 +203,8 @@ fn cs_help_text() -> text:
         "    --container-mount <src>:<dst>[:ro|rw]  --container-network host|none|private",
         "    --container-env KEY=VALUE   (e.g. GIT_AUTHOR_NAME, GIT_COMMITTER_EMAIL)",
         "    --smux-session <name>  --remote <ssh_target|host_id>  subscription session overrides",
-        "/sub <sub> [args...]       manage multi-subscriptions (list|add|login|input|confirm|status|switch|open|logout|remove; alias /account)",
+        "/sub <sub> [args...]       manage multi-subscriptions (list|add|login|input|confirm|status|switch|open|logout|remove|usage|rate-limit; alias /account)",
+        "/model <sub> [args...]     manage per-user model catalog (list|add|edit|refresh|test|disable|enable|select)",
         "/containers  (/crashed)    list tracked & crashed containers available for relaunch",
         "/relaunch <n|id|name> [args...]  relaunch a crashed container in its preserved worktree",
         "/close <n|id>              close an agent and clean its worktree & temp files",
@@ -402,7 +406,7 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
             return (d, cs_sub_help_text())
         val raw_sub = sub_words[1]
         val norm_sub = if raw_sub == "use": "switch" else: raw_sub
-        val valid_subs = ["list", "add", "login", "input", "confirm", "status", "switch", "open", "logout", "remove", "a2ui"]
+        val valid_subs = ["list", "add", "login", "input", "confirm", "status", "switch", "open", "logout", "remove", "usage", "rate-limit", "a2ui"]
         if not valid_subs.contains(norm_sub):
             return (d, "unknown /sub subcommand '" + raw_sub + "': /sub help for usage")
         var sub_tail = ""
@@ -411,6 +415,21 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
             sub_tail = sub_tail + " " + cs_quote_word_if_needed(sub_words[si])
             si = si + 1
         return (d, "sub:" + norm_sub + sub_tail)
+
+    if cmd == "/model":
+        val model_words = cs_shell_words(trimmed)
+        if model_words.len() <= 1 or model_words[1] == "help":
+            return (d, "usage: /model <list|add|edit|refresh|test|disable|enable|select> [args...]")
+        val raw_m = model_words[1]
+        val valid_m = ["list", "add", "edit", "refresh", "test", "disable", "enable", "select"]
+        if not valid_m.contains(raw_m):
+            return (d, "unknown /model subcommand '" + raw_m + "': /model help for usage")
+        var m_tail = ""
+        var mi = 2
+        while mi < model_words.len():
+            m_tail = m_tail + " " + cs_quote_word_if_needed(model_words[mi])
+            mi = mi + 1
+        return (d, "model:" + raw_m + m_tail)
 
     if cmd == "/containers" or cmd == "/crashed":
         return (d, "container:list-" + (if cmd == "/crashed": "crashed" else: "all"))
@@ -1335,7 +1354,7 @@ fn _live_pane_ids_for(session: text) -> [text]:
 
 fn _cs_launch_macos_seatbelt(d: CsDashboard, agent_id: text, spec_shown: text,
         exe: text, args: [text], repo_root: text, worktree_path: text,
-        worktree_owned: bool, container: CsContainerRequest) -> (CsDashboard, text):
+        worktree_owned: bool, container: CsContainerRequest, sub_id_resolved: text = "") -> (CsDashboard, text):
     if not macos_seatbelt_host_capable_v1():
         if worktree_owned and worktree_path != "":
             val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
@@ -1360,7 +1379,7 @@ fn _cs_launch_macos_seatbelt(d: CsDashboard, agent_id: text, spec_shown: text,
     rec.pid = pane.pid
     val _saved = cs_container_record_save_v1(rec)
     val wt_note = if worktree_path != "": " worktree " + worktree_path else: ""
-    (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
+    (_attach_with_sub(d, agent_id, pane, sub_id_resolved), "launched " + agent_id + " in pane " + pane.pane_id +
         " inside container " + rec.name + " (macos-seatbelt)" + wt_note)
 
 fn _cs_spawn_worktree_runner_v1(session: text, agent_id: text, run_path: text, stderr_path: text, hook_launch: bool = false) -> Pane:
@@ -1371,7 +1390,8 @@ fn _cs_spawn_worktree_runner_v1(session: text, agent_id: text, run_path: text, s
     pane_spawn_at(session, agent_id, "/bin/sh", [run_path], _cs_pane_cols, _cs_pane_rows, stderr_path, hook_launch)
 
 fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
-        exe: text, args: [text], repo_root: text, worktree_path: text, hook_launch: bool) -> (CsDashboard, text):
+        exe: text, args: [text], repo_root: text, worktree_path: text, hook_launch: bool,
+        sub_id_resolved: text = "") -> (CsDashboard, text):
     val name = cs_container_name(d.session, agent_id)
     val stderr_path = cs_stderr_path(d.session, agent_id)
     var rec = CsContainerSessionRecordV1(
@@ -1396,7 +1416,7 @@ fn _cs_launch_owned_worktree(d: CsDashboard, agent_id: text, spec_shown: text,
         val _k = pane_kill(d.session, pane.pane_id)
         val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "cannot launch " + agent_id + ": could not save worktree pane")
-    (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
+    (_attach_with_sub(d, agent_id, pane, sub_id_resolved), "launched " + agent_id + " in pane " + pane.pane_id +
         " worktree " + worktree_path)
 
 fn cs_repo_root() -> text:
@@ -1407,7 +1427,7 @@ fn cs_repo_root() -> text:
 
 fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe: text,
         args: [text], worktree_path: text, worktree_owned: bool,
-        container: CsContainerRequest) -> (CsDashboard, text):
+        container: CsContainerRequest, sub_id_resolved: text = "") -> (CsDashboard, text):
     val base_repo = cs_repo_root()
     val real_exe = cs_host_canonical_path_v1(exe)
     val repo_root = cs_host_canonical_path_v1(base_repo)
@@ -1417,7 +1437,7 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
         return (d, "cannot launch " + agent_id + ": could not resolve the binary or repo path")
     if macos_seatbelt_image_selected_v1(container.image, sosix_host_os()):
         return _cs_launch_macos_seatbelt(d, agent_id, spec_shown, real_exe, args, repo_root,
-            worktree_path, worktree_owned, container)
+            worktree_path, worktree_owned, container, sub_id_resolved)
     val podman_exe = cs_container_real_path(exe)
     val podman_repo = cs_container_real_path(base_repo)
     if podman_exe == "" or podman_repo == "":
@@ -1476,7 +1496,7 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
         val _k = pane_kill(d.session, pane.pane_id)
         val _closed = cs_container_close_record_v1(d.session, agent_id, [], true)
         return (d, "cannot launch " + agent_id + ": could not save container pane")
-    (_attach(d, agent_id, pane), "launched " + agent_id + " in pane " + pane.pane_id +
+    (_attach_with_sub(d, agent_id, pane, sub_id_resolved), "launched " + agent_id + " in pane " + pane.pane_id +
         " inside container " + rec.name)
 
 # Removes every non-crashed container and its worktree/temp files when a cs
@@ -1987,12 +2007,12 @@ fn cs_apply_action_with_subscriptions(
             spec_shown = spec_shown + " " + cs_quote_word_if_needed(tok)
         if container.image != "":
             return _cs_launch_in_container(d, agent_id, spec_shown, exe, args,
-                worktree_path, worktree_owned, container)
+                worktree_path, worktree_owned, container, sub_id_resolved)
         val hook_launch = not sub_is_remote and sosix_platform() != "windows" and pane_backend_name() == "smux" and parsed_spec.harness == "claude"
         if worktree_owned:
             val launch_exe = if host_path_is_absolute(exe): exe else: cs_host_canonical_path_v1(exe)
             return _cs_launch_owned_worktree(d, agent_id, spec_shown, launch_exe, args,
-                cs_host_canonical_path_v1(cs_repo_root()), worktree_path, hook_launch)
+                cs_host_canonical_path_v1(cs_repo_root()), worktree_path, hook_launch, sub_id_resolved)
         if worktree_path != "":
             if sosix_platform() == "windows":
                 val win_wt_dir = cs_container_session_store_root_v1(d.session) + "/launchers/" + agent_id
@@ -2103,6 +2123,51 @@ fn cs_apply_action_with_subscriptions(
         return (d, cs_monitor_report_v1(d, tq, fmt, cs_agent_smux_session))
     (d, action)
 
+pub fn cs_verify_agent_account_before_prompt_v1(
+    d: CsDashboard,
+    agent_id: text,
+    store: CaretSubscriptionStoreV1,
+    expected_host: text = "local"
+) -> Result<text, text>:
+    val idx = _resolve(d, agent_id)
+    if idx < 0:
+        return Err("agent-not-found:" + agent_id)
+    val agent = d.agents[idx]
+    if agent.subscription_id == "":
+        return Ok("unscoped")
+    val parsed = parse_harness_spec(agent.spec.split(" ")[0])
+    val expected_prov = if parsed.valid and parsed.harness != "caret": parsed.harness else: ""
+    val profile = verify_effective_account_v1(agent.subscription_id, expected_prov, expected_host, store)?
+    Ok(profile.sub_id)
+
+pub fn cs_rate_limit_offer_v1(
+    d: CsDashboard,
+    store: CaretSubscriptionStoreV1,
+    agent_id: text
+) -> text:
+    val idx = _resolve(d, agent_id)
+    if idx < 0:
+        return "rate-limit error: no such agent: " + agent_id
+    val agent = d.agents[idx]
+    val current_sub = agent.subscription_id
+    val parsed = parse_harness_spec(agent.spec.split(" ")[0])
+    val prov_name = if parsed.valid: parsed.harness else: ""
+    var alt_sub = ""
+    for p in store.list_profiles(None):
+        val pname = subscription_provider_name_v1(p.provider)
+        if prov_name != "" and prov_name != "caret" and pname != prov_name:
+            continue
+        if p.sub_id != current_sub and store.profile_status(p.sub_id) == LoginHandoffStateV1.Authenticated:
+            alt_sub = p.sub_id
+            break
+    val preserved = "rate-limit on " + agent.agent_id +
+        (if current_sub != "": " (bound account '" + current_sub + "' preserved; pane NOT auto-switched)" else: " (pane preserved; no auto-switch)")
+    if alt_sub != "":
+        val launch_spec = if prov_name != "": prov_name + "@" + alt_sub else: alt_sub
+        return preserved + "\n  offer: start a new session with '/sub open " + alt_sub + "' or '/launch " + launch_spec + "'"
+    preserved + "\n  offer: no other authenticated account available (use /sub add and /sub login to configure one)"
+
+export cs_verify_agent_account_before_prompt_v1, cs_rate_limit_offer_v1
 export CsAgent, CsDashboard
 export cs_dashboard_new, cs_refresh, cs_render, cs_handle_command, cs_help_text, cs_sub_help_text
 export cs_shell_words, cs_quote_word_if_needed

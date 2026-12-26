@@ -22,7 +22,8 @@ use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refre
     cs_apply_action, cs_apply_action_with_subscriptions, cs_subscription_env_pairs_v1,
     cs_set_agent_smux_session, cs_agent_smux_session, cs_frame_rows,
     cs_poll_screens, cs_resize_agents, cs_agent_area, cs_composer_rows, cs_reap_containers,
-    cs_roster_indices, cs_selected_position, cs_header_buttons, cs_header_status_w}
+    cs_roster_indices, cs_selected_position, cs_header_buttons, cs_header_status_w,
+    cs_verify_agent_account_before_prompt_v1, cs_rate_limit_offer_v1}
 use app.llm_caret.cs_monitor_v1.{cs_monitor_report_v1, cs_monitor_screen_text_v1}
 use std.nogc_sync_mut.io.tcp.{
     tcp_fd_connect_timeout,
@@ -56,7 +57,20 @@ use app.llm_caret.auth.browser_bridge_v1.{
     login_browser_hook_create_v1
 }
 use app.llm_caret.auth.ssh_callback_tunnel_v1.{ssh_callback_tunnel_plan_v1}
-use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.subscription_store_v1.{
+    CaretSubscriptionStoreV1,
+    CaretProfileMetadataV1,
+    check_concurrent_profile_isolation_v1
+}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.model_catalog_v1.{
+    ModelBackendKindV1,
+    ModelCatalogEntryV1,
+    ModelCatalogStoreV1,
+    model_backend_name_v1,
+    model_backend_from_name_v1
+}
+use app.llm_caret.openai_compat.{CompatRequest}
 use app.llm_caret.auth.login_agent_v1.{CaretLoginSessionV1, CaretLoginAgentV1}
 use app.llm_caret.auth.auth_a2ui_surface_v1.{
     caret_auth_a2ui_mount_into_ide_host,
@@ -231,54 +245,134 @@ fn cs_a2ui_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
 
 var _cs_sub_store_ready: bool = false
 var _cs_sub_store_path: text = ""
+var _cs_sub_store_error: text = ""
 var _cs_sub_store: CaretSubscriptionStoreV1 = CaretSubscriptionStoreV1.new("")
+var _cs_usage_store: CaretAccountUsageStoreV1 = CaretAccountUsageStoreV1.new("")
 var _cs_login_agent: CaretLoginAgentV1 = CaretLoginAgentV1.new(CaretSubscriptionStoreV1.new(""))
 var _cs_remote_sub_table: RemoteHostSubscriptionTableV1 = RemoteHostSubscriptionTableV1.new()
 var _cs_auth_ide_host: IdeA2uiHost? = None
 var _cs_auth_a2ui_mounted: bool = false
 var _cs_auth_scope: text = "local"
 var _cs_auth_selected_sub_id: text = ""
+var _cs_model_catalog_ready: bool = false
+var _cs_model_catalog_path: text = ""
+var _cs_model_catalog_error: text = ""
+var _cs_model_catalog: ModelCatalogStoreV1 = ModelCatalogStoreV1.new("")
 
-fn _cs_resolve_sub_store_path() -> text:
+fn _cs_resolve_sub_store_path() -> Result<text, text>:
     if _cs_sub_store_path != "":
-        return _cs_sub_store_path
+        return Ok(_cs_sub_store_path)
     val from_env = env_get("CARET_SUB_STORE_PATH") ?? ""
     if from_env != "":
-        return from_env
+        return Ok(from_env)
     var home = env_get("HOME") ?? ""
     if home == "":
         home = env_get("USERPROFILE") ?? ""
     if home != "":
-        return home + "/.caret/subscriptions.sdn"
-    "/tmp/caret-subscriptions.sdn"
+        return Ok(home + "/.caret/subscriptions.sdn")
+    Err("subscription-store-private-home-unavailable: set HOME/USERPROFILE or CARET_SUB_STORE_PATH")
 
-fn _cs_ensure_sub_store():
+fn _cs_ensure_sub_store() -> Result<bool, text>:
     if _cs_sub_store_ready:
-        return
-    val path = _cs_resolve_sub_store_path()
-    _cs_sub_store = match CaretSubscriptionStoreV1.load_or_new(path):
-        case Ok(loaded): loaded
-        case Err(_): CaretSubscriptionStoreV1.new(path)
+        return Ok(true)
+    val path = match _cs_resolve_sub_store_path():
+        case Ok(p): p
+        case Err(err):
+            _cs_sub_store_error = err
+            return Err(err)
+    val loaded = match CaretSubscriptionStoreV1.load_or_new(path):
+        case Ok(s): s
+        case Err(err):
+            _cs_sub_store_error = err
+            return Err(err)
+    val usage_path = path + ".usage.sdn"
+    val loaded_usage = match CaretAccountUsageStoreV1.load_or_new(usage_path):
+        case Ok(u): u
+        case Err(err):
+            _cs_sub_store_error = err
+            return Err(err)
+    _cs_sub_store = loaded
+    _cs_usage_store = loaded_usage
     _cs_login_agent = CaretLoginAgentV1.new(_cs_sub_store)
+    _cs_sub_store_error = ""
     _cs_sub_store_ready = true
+    Ok(true)
 
 fn cs_sub_reset_store(store_path: text):
     _cs_sub_store_path = store_path
     _cs_sub_store_ready = false
+    _cs_sub_store_error = ""
+    _cs_sub_store = CaretSubscriptionStoreV1.new("")
+    _cs_usage_store = CaretAccountUsageStoreV1.new("")
+    _cs_login_agent = CaretLoginAgentV1.new(CaretSubscriptionStoreV1.new(""))
     _cs_remote_sub_table = RemoteHostSubscriptionTableV1.new()
     _cs_auth_ide_host = None
     _cs_auth_a2ui_mounted = false
     _cs_auth_scope = "local"
     _cs_auth_selected_sub_id = ""
-    _cs_ensure_sub_store()
+    val _r = _cs_ensure_sub_store()
+
+fn cs_sub_store_error_snapshot() -> text:
+    _cs_sub_store_error
 
 fn cs_sub_store_snapshot() -> CaretSubscriptionStoreV1:
-    _cs_ensure_sub_store()
+    val _r = _cs_ensure_sub_store()
     _cs_sub_store
 
+fn cs_usage_store_snapshot() -> CaretAccountUsageStoreV1:
+    val _r = _cs_ensure_sub_store()
+    _cs_usage_store
+
 fn cs_login_agent_snapshot() -> CaretLoginAgentV1:
-    _cs_ensure_sub_store()
+    val _r = _cs_ensure_sub_store()
     _cs_login_agent
+
+fn _cs_ensure_model_catalog() -> Result<bool, text>:
+    if _cs_model_catalog_ready:
+        return Ok(true)
+    val path = match ModelCatalogStoreV1.resolve_default_path(_cs_model_catalog_path):
+        case Ok(p): p
+        case Err(err):
+            _cs_model_catalog_error = err
+            return Err(err)
+    val loaded = match ModelCatalogStoreV1.load_or_new(path):
+        case Ok(c): c
+        case Err(err):
+            _cs_model_catalog_error = err
+            return Err(err)
+    _cs_model_catalog = loaded
+    _cs_model_catalog_error = ""
+    _cs_model_catalog_ready = true
+    Ok(true)
+
+fn cs_model_catalog_reset_store(store_path: text):
+    _cs_model_catalog_path = store_path
+    _cs_model_catalog_ready = false
+    _cs_model_catalog_error = ""
+    _cs_model_catalog = ModelCatalogStoreV1.new("")
+    val _r = _cs_ensure_model_catalog()
+
+fn cs_model_catalog_snapshot() -> ModelCatalogStoreV1:
+    val _r = _cs_ensure_model_catalog()
+    _cs_model_catalog
+
+fn cs_model_catalog_error_snapshot() -> text:
+    _cs_model_catalog_error
+
+fn cs_model_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    _cs_step(d, line)
+
+fn _cs_rollback_sub_state(
+    prev_store: CaretSubscriptionStoreV1,
+    prev_remote: RemoteHostSubscriptionTableV1,
+    prev_scope: text,
+    now_ms: i64
+):
+    _cs_sub_store = prev_store
+    _cs_remote_sub_table = prev_remote
+    _cs_auth_scope = prev_scope
+    _cs_sub_sync_to_agent()
+    _cs_sync_auth_surface_if_mounted(now_ms)
 
 fn cs_auth_a2ui_host_snapshot() -> IdeA2uiHost?:
     _cs_auth_ide_host
@@ -339,7 +433,7 @@ fn _cs_has_graphical_display() -> bool:
     (env_get("DISPLAY") ?? "") != "" or (env_get("WAYLAND_DISPLAY") ?? "") != ""
 
 fn _cs_ensure_auth_surface_synced(now_ms: i64) -> Result<IdeA2uiHost, text>:
-    _cs_ensure_sub_store()
+    val _ok = _cs_ensure_sub_store()?
     var host = match _cs_auth_ide_host:
         case Some(h): h
         case None:
@@ -433,7 +527,7 @@ fn _cs_sub_handle_list(words: [text]) -> text:
 
 fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
     if words.len() < 5:
-        return "usage: /sub add <sub_id> <provider> <config_dir> [--label <text>] [--mode browser|device|api-key|adc] [--backend system|isolated|relay|simple] [--browser-dir <dir>] [--region <mainland-cn|global>] [--email <email>] [--api-key-env <NAME>] [--adc-path <path>] [--default] [--host <host_id>] [--smux-session <name>]"
+        return "usage: /sub add <sub_id> <provider> <config_dir> [--label <text>] [--mode browser|device|api-key|adc] [--backend system|isolated|relay|simple] [--browser-dir <dir>] [--region <mainland-cn|global>] [--email <email>] [--api-key-env <NAME>] [--adc-path <path>] [--exec-host <h>] [--exec-user <u>] [--cred-ref <ref>] [--no-isolation] [--default] [--host <host_id>] [--smux-session <name>]"
     val sub_id = words[2]
     val prov = match decode_provider_cli_provider_v1(words[3]):
         case Ok(p): p
@@ -447,6 +541,10 @@ fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
     var email_hint = ""
     var api_key_env_name = ""
     var adc_path = ""
+    var exec_host = "local"
+    var exec_user = ""
+    var cred_ref = ""
+    var isolation_supported = true
     var is_default = false
     var remote_host = ""
     var smux_session = ""
@@ -456,6 +554,10 @@ fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
         val flag = words[i]
         if flag == "--default":
             is_default = true
+            i = i + 1
+            continue
+        if flag == "--no-isolation":
+            isolation_supported = false
             i = i + 1
             continue
         if i + 1 >= words.len():
@@ -481,6 +583,12 @@ fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
             api_key_env_name = v
         elif flag == "--adc-path":
             adc_path = v
+        elif flag == "--exec-host":
+            exec_host = v
+        elif flag == "--exec-user":
+            exec_user = v
+        elif flag == "--cred-ref":
+            cred_ref = v
         elif flag == "--host" or flag == "--remote":
             remote_host = v
         elif flag == "--smux-session":
@@ -501,20 +609,40 @@ fn _cs_sub_handle_add(words: [text], now_ms: i64) -> text:
     profile.is_default = is_default
     profile.created_at_ms = now_ms
 
+    val prev_store = _cs_sub_store.clone_snapshot()
+    val prev_remote = _cs_remote_sub_table.clone_snapshot()
+    val prev_scope = _cs_auth_scope
+
     match _cs_sub_store.add_profile(profile):
         case Err(e): return "sub add error: " + e
         case Ok(_): ()
+    val meta = CaretProfileMetadataV1(
+        execution_host: exec_host,
+        execution_user: exec_user,
+        credential_ref: cred_ref,
+        isolation_supported: isolation_supported
+    )
+    match _cs_sub_store.set_profile_metadata(sub_id, meta):
+        case Err(e):
+            _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+            return "sub add error: " + e
+        case Ok(_): ()
     match _cs_sub_store.ensure_profile_dirs(sub_id):
-        case Err(e): return "sub add error: " + e
+        case Err(e):
+            _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+            return "sub add error: " + e
         case Ok(_): ()
     if is_default:
         val _sw = _cs_sub_store.set_active_subscription(_cs_auth_scope, prov, sub_id)
     if remote_host != "":
         match _cs_remote_sub_table.register_remote_subscription(remote_host, profile, smux_session, true, now_ms):
-            case Err(e): return "sub add error (remote): " + e
+            case Err(e):
+                _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+                return "sub add error (remote): " + e
             case Ok(_): ()
     val save_err = _cs_sub_save_quiet()
     if save_err != "":
+        _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
         return "sub add error: " + save_err
     _cs_sync_auth_surface_if_mounted(now_ms)
     "added subscription " + sub_id + " (" + subscription_provider_name_v1(prov) + ", dir=" + config_dir + ")"
@@ -613,8 +741,14 @@ fn _cs_sub_handle_login(words: [text], now_ms: i64) -> text:
                 case Err(e):
                     spawn_note = "\n  spawn_error: " + e
 
+    val prev_store = _cs_sub_store.clone_snapshot()
+    val prev_remote = _cs_remote_sub_table.clone_snapshot()
+    val prev_scope = _cs_auth_scope
     _cs_sub_sync_from_agent()
-    val _save = _cs_sub_save_quiet()
+    val save_err = _cs_sub_save_quiet()
+    if save_err != "":
+        _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+        return "sub login save error: " + save_err
     _cs_sync_auth_surface_if_mounted(now_ms)
     _cs_format_login_handoff(profile, sess) + open_note + spawn_note
 
@@ -684,14 +818,18 @@ fn _cs_sub_handle_confirm(words: [text], now_ms: i64) -> text:
         exit_code = res.2 as i64
         status_output = res.0 + "\n" + res.1
 
+    val prev_store = _cs_sub_store.clone_snapshot()
+    val prev_remote = _cs_remote_sub_table.clone_snapshot()
+    val prev_scope = _cs_auth_scope
     match _cs_login_agent.complete_status_check(sub_id, exit_code, status_output, now_ms):
         case Err(e): "sub confirm error: " + e
         case Ok(done_sess):
             _cs_sub_sync_from_agent()
             val save_err = _cs_sub_save_quiet()
-            _cs_sync_auth_surface_if_mounted(now_ms)
             if save_err != "":
+                _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
                 return "sub confirm save error: " + save_err
+            _cs_sync_auth_surface_if_mounted(now_ms)
             "confirm[" + sub_id + "] state=" + _cs_handoff_state_label(done_sess.state) +
                 " summary=" + done_sess.status_summary
 
@@ -753,6 +891,10 @@ fn _cs_sub_handle_switch(words: [text], now_ms: i64) -> text:
         else:
             return "sub switch error: unknown option " + flag
         i = i + 2
+    val prev_store = _cs_sub_store.clone_snapshot()
+    val prev_remote = _cs_remote_sub_table.clone_snapshot()
+    val prev_scope = _cs_auth_scope
+
     if host_id != "":
         var already_reg = false
         for b in _cs_remote_sub_table.list_remote_subscriptions(host_id, Some(profile.provider)):
@@ -761,27 +903,39 @@ fn _cs_sub_handle_switch(words: [text], now_ms: i64) -> text:
                 break
         if not already_reg:
             match _cs_remote_sub_table.register_remote_subscription(host_id, profile, "", true, now_ms):
-                case Err(e): return "sub switch error (remote): " + e
+                case Err(e):
+                    _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+                    return "sub switch error (remote): " + e
                 case Ok(_): ()
         else:
             match _cs_remote_sub_table.switch_remote_subscription(host_id, profile.provider, sub_id):
-                case Err(e): return "sub switch error (remote): " + e
+                case Err(e):
+                    _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+                    return "sub switch error (remote): " + e
                 case Ok(_): ()
         match _cs_sub_store.set_active_subscription(host_id, profile.provider, sub_id):
-            case Err(e): return "sub switch error: " + e
+            case Err(e):
+                _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+                return "sub switch error: " + e
             case Ok(_): ()
-        val _sv = _cs_sub_save_quiet()
+        val save_err_remote = _cs_sub_save_quiet()
+        if save_err_remote != "":
+            _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+            return "sub switch save error (remote): " + save_err_remote
         _cs_sync_auth_surface_if_mounted(now_ms)
         return "switched " + subscription_provider_name_v1(profile.provider) + " (host=" + host_id + ") -> " + sub_id
 
     _cs_auth_scope = scope
     match _cs_sub_store.set_active_subscription(scope, profile.provider, sub_id):
-        case Err(e): return "sub switch error: " + e
+        case Err(e):
+            _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+            return "sub switch error: " + e
         case Ok(_): ()
     val save_err = _cs_sub_save_quiet()
-    _cs_sync_auth_surface_if_mounted(now_ms)
     if save_err != "":
+        _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
         return "sub switch save error: " + save_err
+    _cs_sync_auth_surface_if_mounted(now_ms)
     "switched " + subscription_provider_name_v1(profile.provider) + " (scope=" + scope + ") -> " + sub_id
 
 fn _cs_sub_handle_open(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboard, text):
@@ -836,6 +990,13 @@ fn _cs_sub_handle_open(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
     match _cs_sub_store.ensure_profile_dirs(sub_id):
         case Err(e): return (d, "sub open error: " + e)
         case Ok(_): ()
+    var running_subs: [text] = []
+    for existing in d.agents:
+        if existing.subscription_id != "" and existing.status == "running":
+            running_subs.push(existing.subscription_id)
+    match check_concurrent_profile_isolation_v1(running_subs, sub_id, _cs_sub_store):
+        case Err(iso_err): return (d, "sub open error: " + iso_err)
+        case Ok(_): ()
     val exe = cs_resolve_exe(plan.program)
     if exe == "":
         return (d, "sub open error: '" + plan.program + "' is not on PATH")
@@ -889,6 +1050,9 @@ fn _cs_sub_handle_logout(words: [text], now_ms: i64) -> text:
     val profile = match _cs_sub_store.find_profile(sub_id):
         case Some(p): p
         case None: return "sub logout error: subscription not found: " + sub_id
+    val prev_store = _cs_sub_store.clone_snapshot()
+    val prev_remote = _cs_remote_sub_table.clone_snapshot()
+    val prev_scope = _cs_auth_scope
     var kept_sessions: [CaretLoginSessionV1] = []
     for s in _cs_login_agent.sessions:
         if s.sub_id != sub_id:
@@ -904,25 +1068,48 @@ fn _cs_sub_handle_logout(words: [text], now_ms: i64) -> text:
         idx = idx + 1
     val _st = _cs_sub_store.update_profile_status(sub_id, LoginHandoffStateV1.Idle, now_ms)
     val save_err = _cs_sub_save_quiet()
-    _cs_sync_auth_surface_if_mounted(now_ms)
     if save_err != "":
+        _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
         return "sub logout save error: " + save_err
+    _cs_sync_auth_surface_if_mounted(now_ms)
     "logged out " + sub_id + " (" + subscription_provider_name_v1(profile.provider) + ")"
 
 fn _cs_sub_handle_remove(words: [text], now_ms: i64) -> text:
     if words.len() < 3:
         return "usage: /sub remove <sub_id>"
     val sub_id = words[2]
+    val prev_store = _cs_sub_store.clone_snapshot()
+    val prev_remote = _cs_remote_sub_table.clone_snapshot()
+    val prev_scope = _cs_auth_scope
     if _cs_login_agent.find_session(sub_id).?:
         val _c = _cs_login_agent.cancel(sub_id)
     match _cs_sub_store.remove_profile(sub_id):
-        case Err(e): return "sub remove error: " + e
+        case Err(e):
+            _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
+            return "sub remove error: " + e
         case Ok(_): ()
     val save_err = _cs_sub_save_quiet()
-    _cs_sync_auth_surface_if_mounted(now_ms)
     if save_err != "":
+        _cs_rollback_sub_state(prev_store, prev_remote, prev_scope, now_ms)
         return "sub remove save error: " + save_err
+    _cs_sync_auth_surface_if_mounted(now_ms)
     "removed subscription " + sub_id
+
+fn _cs_sub_handle_usage(words: [text]) -> text:
+    if words.len() >= 3:
+        return _cs_usage_store.format_account_usage(words[2])
+    val profiles = _cs_sub_store.list_profiles(None)
+    if profiles.len() == 0:
+        return "(no subscriptions configured)\n"
+    var lines: [text] = []
+    for p in profiles:
+        lines.push(_cs_usage_store.format_account_usage(p.sub_id))
+    lines.join("\n")
+
+fn _cs_sub_handle_rate_limit(d: CsDashboard, words: [text]) -> text:
+    if words.len() < 3:
+        return "usage: /sub rate-limit <agent_id>"
+    cs_rate_limit_offer_v1(d, _cs_sub_store, words[2])
 
 fn _cs_sub_handle_a2ui(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboard, text):
     val host = match _cs_ensure_auth_surface_synced(now_ms):
@@ -1011,10 +1198,13 @@ fn _cs_sub_handle_a2ui(d: CsDashboard, words: [text], now_ms: i64) -> (CsDashboa
     (d, "unknown /sub a2ui subcommand '" + op + "' (expected summary|json|html|draft|dispatch)")
 
 fn _cs_handle_sub_command(d: CsDashboard, trimmed: text, now_ms: i64) -> (CsDashboard, text, bool):
-    _cs_ensure_sub_store()
     val words = cs_shell_words(trimmed)
     if words.len() <= 1 or words[1] == "help":
         return (d, cs_sub_help_text(), false)
+    match _cs_ensure_sub_store():
+        case Err(err):
+            return (d, "sub store error: " + err, false)
+        case Ok(_): ()
     val raw_sub = words[1]
     val subcmd = if raw_sub == "use": "switch" else: raw_sub
     if subcmd == "list":
@@ -1038,10 +1228,187 @@ fn _cs_handle_sub_command(d: CsDashboard, trimmed: text, now_ms: i64) -> (CsDash
         return (d, _cs_sub_handle_logout(words, now_ms), false)
     if subcmd == "remove":
         return (d, _cs_sub_handle_remove(words, now_ms), false)
+    if subcmd == "usage":
+        return (d, _cs_sub_handle_usage(words), false)
+    if subcmd == "rate-limit":
+        return (d, _cs_sub_handle_rate_limit(d, words), false)
     if subcmd == "a2ui":
         val (next_d, msg) = _cs_sub_handle_a2ui(d, words, now_ms)
         return (next_d, msg, false)
     (d, "unknown /sub subcommand '" + raw_sub + "': /sub help for usage", false)
+
+fn _cs_handle_model_command(d: CsDashboard, trimmed: text, now_ms: i64) -> (CsDashboard, text, bool):
+    val words = cs_shell_words(trimmed)
+    if words.len() <= 1 or words[1] == "help":
+        return (d, "usage: /model <list|add|edit|refresh|test|disable|enable|select> [args...]", false)
+    match _cs_ensure_model_catalog():
+        case Err(err):
+            return (d, "model catalog error: " + err, false)
+        case Ok(_): ()
+    val op = words[1]
+    if op == "list":
+        val entries = _cs_model_catalog.list_entries()
+        if entries.len() == 0:
+            return (d, "(no models configured)", false)
+        var lines: [text] = []
+        for e in entries:
+            val mark = if e.alias == _cs_model_catalog.selected_alias: "*" else: " "
+            val en = if e.enabled: "enabled" else: "disabled"
+            lines.push(mark + " " + e.alias + "  " + model_backend_name_v1(e.backend) +
+                "  " + e.model_id + "  " + en + "  status=" + e.last_status +
+                "  host=" + e.intended_host + "  ep=" + e.endpoint_or_path)
+        return (d, lines.join("\n"), false)
+    if op == "add":
+        if words.len() < 6:
+            return (d, "usage: /model add <alias> <slang_local|openai_compat|ollama|external_cli> <endpoint_or_path> <model_id> [--host <h>] [--trust-ref <r>] [--lan-permitted] [--feature <f>]", false)
+        val backend = match model_backend_from_name_v1(words[3]):
+            case Ok(b): b
+            case Err(e): return (d, "model add error: " + e, false)
+        var host = "local"
+        var trust_ref = ""
+        var lan_permitted = false
+        var features: [text] = []
+        var i: i64 = 6
+        while i < words.len():
+            val flag = words[i]
+            if flag == "--lan-permitted":
+                lan_permitted = true
+                i = i + 1
+                continue
+            if i + 1 >= words.len():
+                return (d, "model add error: missing value for " + flag, false)
+            val v = words[i + 1]
+            if flag == "--host":
+                host = v
+            elif flag == "--trust-ref":
+                trust_ref = v
+            elif flag == "--feature":
+                features.push(v)
+            else:
+                return (d, "model add error: unknown option " + flag, false)
+            i = i + 2
+        val entry = ModelCatalogEntryV1(
+            alias: words[2],
+            backend: backend,
+            endpoint_or_path: words[4],
+            model_id: words[5],
+            supported_features: features,
+            trust_ref: trust_ref,
+            intended_host: host,
+            enabled: true,
+            lan_permitted: lan_permitted,
+            last_checked_ms: -1,
+            last_status: "unchecked"
+        )
+        val prev = _cs_model_catalog.clone_snapshot()
+        match _cs_model_catalog.add_entry(entry):
+            case Err(e): return (d, "model add error: " + e, false)
+            case Ok(_): ()
+        match _cs_model_catalog.save():
+            case Err(e):
+                _cs_model_catalog = prev
+                return (d, "model add save error: " + e, false)
+            case Ok(_): ()
+        return (d, "added model " + entry.alias + " (" + model_backend_name_v1(entry.backend) + ")", false)
+    if op == "edit":
+        if words.len() < 3:
+            return (d, "usage: /model edit <alias> [--endpoint <ep>] [--model <id>] [--host <h>] [--trust-ref <r>] [--lan-permitted|--lan-off]", false)
+        val alias = words[2]
+        var entry = match _cs_model_catalog.find_entry(alias):
+            case Some(e): e
+            case None: return (d, "model edit error: model-catalog-not-found:" + alias, false)
+        var ei: i64 = 3
+        while ei < words.len():
+            val flag = words[ei]
+            if flag == "--lan-permitted":
+                entry.lan_permitted = true
+                ei = ei + 1
+                continue
+            if flag == "--lan-off":
+                entry.lan_permitted = false
+                ei = ei + 1
+                continue
+            if ei + 1 >= words.len():
+                return (d, "model edit error: missing value for " + flag, false)
+            val v = words[ei + 1]
+            if flag == "--endpoint":
+                entry.endpoint_or_path = v
+            elif flag == "--model":
+                entry.model_id = v
+            elif flag == "--host":
+                entry.intended_host = v
+            elif flag == "--trust-ref":
+                entry.trust_ref = v
+            else:
+                return (d, "model edit error: unknown option " + flag, false)
+            ei = ei + 2
+        val prev = _cs_model_catalog.clone_snapshot()
+        match _cs_model_catalog.edit_entry(alias, entry):
+            case Err(e): return (d, "model edit error: " + e, false)
+            case Ok(_): ()
+        match _cs_model_catalog.save():
+            case Err(e):
+                _cs_model_catalog = prev
+                return (d, "model edit save error: " + e, false)
+            case Ok(_): ()
+        return (d, "edited model " + alias, false)
+    if op == "disable" or op == "enable":
+        if words.len() < 3:
+            return (d, "usage: /model " + op + " <alias>", false)
+        val prev = _cs_model_catalog.clone_snapshot()
+        match _cs_model_catalog.set_enabled(words[2], op == "enable"):
+            case Err(e): return (d, "model " + op + " error: " + e, false)
+            case Ok(_): ()
+        match _cs_model_catalog.save():
+            case Err(e):
+                _cs_model_catalog = prev
+                return (d, "model " + op + " save error: " + e, false)
+            case Ok(_): ()
+        return (d, op + "d model " + words[2], false)
+    if op == "select":
+        if words.len() < 3:
+            return (d, "usage: /model select <alias>", false)
+        val prev = _cs_model_catalog.clone_snapshot()
+        match _cs_model_catalog.select_alias(words[2]):
+            case Err(e): return (d, "model select error: " + e, false)
+            case Ok(e):
+                match _cs_model_catalog.save():
+                    case Err(se):
+                        _cs_model_catalog = prev
+                        return (d, "model select save error: " + se, false)
+                    case Ok(_):
+                        return (d, "selected model " + e.alias + " (" + e.model_id + ")", false)
+    if op == "refresh":
+        if words.len() < 3:
+            return (d, "usage: /model refresh <alias>", false)
+        val alias = words[2]
+        val prev = _cs_model_catalog.clone_snapshot()
+        match _cs_model_catalog.find_entry(alias):
+            case None: return (d, "model refresh error: model-catalog-not-found:" + alias, false)
+            case Some(e):
+                if e.backend == ModelBackendKindV1.SlangLocal:
+                    match _cs_model_catalog.refresh_local_slang(alias, now_ms):
+                        case Ok(updated):
+                            val _sv = _cs_model_catalog.save()
+                            return (d, "refreshed " + alias + " status=" + updated.last_status, false)
+                        case Err(err):
+                            val _sv = _cs_model_catalog.save()
+                            return (d, "model refresh error: " + err, false)
+                _cs_model_catalog = prev
+                return (d, "model refresh: use async HTTP discovery for " + model_backend_name_v1(e.backend) + " (" + e.endpoint_or_path + ")", false)
+    if op == "test":
+        if words.len() < 3:
+            return (d, "usage: /model test <alias> [--cancel]", false)
+        val alias = words[2]
+        val cancelled = words.len() >= 4 and words[3] == "--cancel"
+        val no_net = fn(_req: CompatRequest) -> (i64, text, text): (0, "", "no-network-transport-configured")
+        val res = _cs_model_catalog.test_entry_with_transport(alias, "ping", cancelled, no_net, now_ms)
+        if res.cancelled:
+            return (d, "model test cancelled: " + alias, false)
+        if not res.ok:
+            return (d, "model test failed: " + res.error, false)
+        return (d, "model test ok: " + res.content, false)
+    (d, "unknown /model subcommand '" + op + "'", false)
 
 # One submitted line: the command reducer, then its action. Returns the next
 # dashboard, the outcome to show, and whether the operator quit.
@@ -1052,6 +1419,8 @@ fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
         return (d, capability_lines(capability_rows(capability_probes_live())).join("\n"), false)
     if trimmed == "/sub" or trimmed.starts_with("/sub ") or trimmed == "/account" or trimmed.starts_with("/account "):
         return _cs_handle_sub_command(d, trimmed, now_ms)
+    if trimmed == "/model" or trimmed.starts_with("/model "):
+        return _cs_handle_model_command(d, trimmed, now_ms)
     if trimmed == "/a2ui auth" or trimmed.starts_with("/a2ui auth "):
         val suffix = if trimmed.byte_len() > 10: trimmed.substring(10, trimmed.byte_len()) else: ""
         return _cs_handle_sub_command(d, "/sub a2ui" + suffix, now_ms)
@@ -1071,12 +1440,15 @@ fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
     val (after_cmd, action) = cs_handle_command(d, line)
     if action == "quit":
         return (after_cmd, "", true)
-    _cs_ensure_sub_store()
+    val store_ready_opt = match _cs_ensure_sub_store():
+        case Ok(_): Some(_cs_sub_store)
+        case Err(_): None
+    val agent_ready_opt = if store_ready_opt.?: Some(_cs_login_agent) else: None
     val (after_action, outcome) = cs_apply_action_with_subscriptions(
         after_cmd,
         action,
-        Some(_cs_sub_store),
-        Some(_cs_login_agent),
+        store_ready_opt,
+        agent_ready_opt,
         Some(_cs_remote_sub_table)
     )
     # Re-poll so the next frame shows the real post-action state rather than
@@ -2257,4 +2629,4 @@ fn main() -> i64:
         return 0
     1
 
-export cs_terminal_keys_via, cs_native_keys_via, cs_native_keys_modal_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step
+export cs_terminal_keys_via, cs_native_keys_via, cs_native_keys_modal_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_store_snapshot, cs_sub_store_error_snapshot, cs_usage_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step, cs_model_catalog_reset_store, cs_model_catalog_snapshot, cs_model_catalog_error_snapshot, cs_model_step
