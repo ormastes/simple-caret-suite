@@ -1,0 +1,122 @@
+# @cover src/app/scv/gateway_ci_store_v1.spl 80%
+# @cover src/app/scv/gateway_ci_boundary_v1.spl 80%
+# @req L02
+# Standalone offline SCV snapshot save, digest verification, isolated byte-for-byte
+# restore, and fail-closed tamper detection with zero servers or remote config.
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{dir_create, dir_remove_all, file_write_bytes, file_delete,
+    file_read_regular_no_follow_bounded, file_read_regular_no_follow_bounded_bytes, directory_fsync}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_exists}
+use std.nogc_sync_mut.io.path_identity.{path_final_existing}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.scv.db.git_candidate.{DbGitCandidateFile}
+use app.scv.gateway_ci_boundary_v1.{scv_ci_submission_build_v1, scv_ci_tree_digest_v1}
+use app.scv.gateway_ci_store_v1.{
+    scv_ci_local_pending_save_v1, scv_ci_local_pending_load_v1,
+    scv_ci_local_submission_load_v1
+}
+
+val BASE_OID = "1111111111111111111111111111111111111111"
+val CAND_OID = "2222222222222222222222222222222222222222"
+
+fn _parent_dir(path: text) -> text:
+    val idx = path.last_index_of("/")
+    if idx <= 0:
+        return "/"
+    path.substring(0, idx)
+
+fn _write_tree_file(root: text, rel: text, bytes: [u8]):
+    val full = "{root}/{rel}"
+    val parent = _parent_dir(full)
+    expect(dir_create(parent, true)).to_equal(true)
+    expect(file_write_bytes(full, bytes)).to_equal(true)
+    expect(directory_fsync(parent)).to_equal(true)
+
+fn _read_file_bytes(path: text) -> [u8]:
+    file_read_regular_no_follow_bounded_bytes(path, 1048576).unwrap()
+
+fn _bytes_equal(a: [u8], b: [u8]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if a[i] != b[i]:
+            return false
+        i = i + 1
+    true
+
+describe "SCV standalone offline local restore (L02)":
+    it "saves offline snapshot, survives working-tree corruption and deletion, restores byte-for-byte, and rejects tampered blobs":
+        val base_tmp = path_final_existing(get_temp_dir().replace("\\", "/")).unwrap().path
+        val root = secure_temp_dir_raw(base_tmp, "scv-l02-")
+        val local_store = "{root}/local-store"
+        val worktree = "{root}/worktree"
+        val restore_dir = "{root}/restore-dir"
+        for d in [local_store, worktree, restore_dir]:
+            expect(dir_create(d, true)).to_equal(true)
+            expect(directory_fsync(d)).to_equal(true)
+
+        step("Create local working tree with multiple files including nested subdirectory")
+        val files = [
+            DbGitCandidateFile(path: "README.md", content: "offline-readme-alpha\nline-two\n"),
+            DbGitCandidateFile(path: "src/app/main.spl", content: "fn main() -> i64:\n    42\n"),
+            DbGitCandidateFile(path: "src/nested/deep/data.txt", content: "nested-payload-0123456789\n")
+        ]
+        for f in files:
+            _write_tree_file(worktree, f.path, text_to_utf8_bytes(f.content))
+
+        step("Save snapshot offline with explicit_submit=false and zero remote config")
+        val sub = scv_ci_submission_build_v1(
+            "op-l02-offline-1", "local-repo", "refs/heads/main",
+            BASE_OID, CAND_OID, "local-user", "pol-offline-v1", files, 1000
+        ).unwrap()
+        val saved = scv_ci_local_pending_save_v1(
+            local_store, sub, "local-only", false, 1000
+        ).unwrap()
+        expect(saved.explicit_submit).to_equal(false)
+        expect(saved.state).to_equal("local_saved")
+        expect(saved.content_sha256).to_equal(sub.content_sha256)
+        expect(saved.tree_sha256).to_equal(sub.tree_sha256)
+
+        step("Modify and corrupt working tree files and delete one file")
+        _write_tree_file(worktree, "README.md", text_to_utf8_bytes("CORRUPTED-CONTENT\n"))
+        _write_tree_file(worktree, "src/app/main.spl", text_to_utf8_bytes("BROKEN\n"))
+        expect(file_delete("{worktree}/src/nested/deep/data.txt")).to_equal(true)
+        expect(file_exists("{worktree}/src/nested/deep/data.txt")).to_equal(false)
+
+        step("Reopen local store fresh from disk, verify digests, and restore byte-for-byte into isolated directory")
+        val reloaded_pending = scv_ci_local_pending_load_v1(local_store, "op-l02-offline-1").unwrap()
+        expect(reloaded_pending.state).to_equal("local_saved")
+        expect(reloaded_pending.explicit_submit).to_equal(false)
+        expect(reloaded_pending.content_sha256).to_equal(sub.content_sha256)
+        expect(reloaded_pending.tree_sha256).to_equal(sub.tree_sha256)
+
+        val reloaded_sub = scv_ci_local_submission_load_v1(local_store, reloaded_pending.content_sha256).unwrap()
+        expect(reloaded_sub.content_sha256).to_equal(sub.content_sha256)
+        expect(reloaded_sub.tree_sha256).to_equal(scv_ci_tree_digest_v1(files).unwrap())
+        expect(reloaded_sub.files.len()).to_equal(files.len())
+
+        for f in reloaded_sub.files:
+            _write_tree_file(restore_dir, f.path, text_to_utf8_bytes(f.content))
+
+        for orig in files:
+            val orig_bytes = text_to_utf8_bytes(orig.content)
+            val restored_bytes = _read_file_bytes("{restore_dir}/{orig.path}")
+            expect(_bytes_equal(restored_bytes, orig_bytes)).to_equal(true)
+            expect(sha256_u8_hex(restored_bytes)).to_equal(sha256_u8_hex(orig_bytes))
+
+        step("Tamper with a stored object blob byte on disk and verify fail-closed load rejection")
+        val obj_path = "{local_store}/objects/{reloaded_pending.content_sha256}.sdn"
+        val orig_obj_text = file_read_regular_no_follow_bounded(obj_path, 1048576).unwrap()
+        expect(orig_obj_text).to_contain("offline-readme-alpha")
+        val tampered_text = orig_obj_text.replace("offline-readme-alpha", "offline-readme-blpha")
+        expect(file_write_bytes(obj_path, text_to_utf8_bytes(tampered_text))).to_equal(true)
+        val tampered_load = scv_ci_local_submission_load_v1(local_store, reloaded_pending.content_sha256)
+        expect(tampered_load.is_err()).to_equal(true)
+        val err_msg = tampered_load.unwrap_err()
+        val is_digest_err = err_msg.contains("DIGEST") or err_msg.contains("MISMATCH")
+        expect(is_digest_err).to_equal(true)
+
+        expect(dir_remove_all(root)).to_equal(true)
