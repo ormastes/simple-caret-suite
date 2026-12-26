@@ -1,0 +1,119 @@
+# @req SKYDIVE-MIG-01
+# @cover src/app/orchestrator/controller_migration_v1.spl
+# @cover src/app/orchestrator/controller_migration_store_v1.spl
+use std.spec.{describe, it, expect, step}
+use app.io.mod.{dir_remove_all, file_write_bytes, file_read_bytes}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.orchestrator.controller_migration_v1.*
+use app.orchestrator.controller_migration_store_v1.*
+
+describe "Controller migration cutover rehearsal and tamper resistance":
+    it "completes prestage -> freeze -> checkpoint -> restore-verify -> fence -> promote -> rollback":
+        step("Create isolated temp directories for controller A and successor P")
+        val base = secure_temp_dir("/tmp", "skydive-mig-cutover").unwrap()
+        val dir_a = base + "/ctrl-a"
+        val dir_p = base + "/ctrl-p"
+
+        step("Prestage successor trust for P without GitHub publish credentials")
+        val trust = ControllerSuccessorTrustV1(
+            old_controller_id: "ctrl-a",
+            new_controller_id: "ctrl-p",
+            new_host_fqdn: "ctrl-p.internal.example",
+            new_key_fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+            namespace: "prod/control-plane",
+            github_publish_allowed: false,
+            approved_at: 1700001000
+        )
+        expect(controller_migration_validate_prestage_v1(trust).unwrap()).to_equal(true)
+
+        step("Save active state of A, drain sessions/uncertain UIDs, and freeze admission")
+        val empty_sessions: [text] = []
+        val empty_uids: [text] = []
+        val empty_fenced: [i64] = []
+        val initial_a = ControllerLeadershipStateV1(
+            controller_id: "ctrl-a",
+            generation: 10,
+            admission_frozen: false,
+            fenced_generations: empty_fenced,
+            active_sessions: ["sess-live-1"],
+            uncertain_uids: ["uid-inflight-1"],
+            state: "active"
+        )
+        expect(controller_migration_state_save_v1(dir_a, initial_a).unwrap()).to_equal(true)
+        val frozen_a_busy = controller_migration_freeze_admission_v1(controller_migration_state_load_v1(dir_a, "ctrl-a").unwrap()).unwrap()
+        expect(controller_migration_checkpoint_v1(frozen_a_busy, trust, "a".repeat(64), "b".repeat(64), 1700001010).unwrap_err()).to_equal("controller_migration_active_sessions_remain")
+
+        val drained_a = ControllerLeadershipStateV1(
+            controller_id: "ctrl-a",
+            generation: 10,
+            admission_frozen: true,
+            fenced_generations: empty_fenced,
+            active_sessions: empty_sessions,
+            uncertain_uids: empty_uids,
+            state: "frozen"
+        )
+        expect(controller_migration_state_save_v1(dir_a, drained_a).unwrap()).to_equal(true)
+
+        step("Create and persist checkpoint with matching registry and journal artifacts")
+        val reg_bytes = text_to_utf8_bytes("registry-snapshot-v1\n")
+        val jrn_bytes = text_to_utf8_bytes("journal-snapshot-v1\n")
+        val reg_sha = sha256_u8_hex(reg_bytes)
+        val jrn_sha = sha256_u8_hex(jrn_bytes)
+        expect(file_write_bytes(dir_a + "/registry.sdn", reg_bytes)).to_equal(true)
+        expect(file_write_bytes(dir_a + "/journal.sdn", jrn_bytes)).to_equal(true)
+
+        val cp = controller_migration_checkpoint_v1(drained_a, trust, reg_sha, jrn_sha, 1700001020).unwrap()
+        expect(controller_migration_checkpoint_save_v1(dir_a, cp).unwrap()).to_equal(true)
+        val loaded_cp = controller_migration_checkpoint_load_v1(dir_a, cp.checkpoint_id).unwrap()
+        expect(loaded_cp.checkpoint_id).to_equal(cp.checkpoint_id)
+
+        step("Refuse in-place restore-verify when src_dir == dst_dir")
+        expect(controller_migration_restore_verify_v1(dir_a, dir_a, cp.checkpoint_id).unwrap_err()).to_equal("controller_migration_restore_same_dir")
+
+        step("Restore-verify checkpoint into successor P with scheduling disabled")
+        val restored_cp = controller_migration_restore_verify_v1(dir_a, dir_p, cp.checkpoint_id).unwrap()
+        expect(restored_cp.checkpoint_id).to_equal(cp.checkpoint_id)
+        expect(restored_cp.scheduling_enabled).to_equal(false)
+
+        step("Fence A at generation 11 and persist before promoting P")
+        val fenced_a = controller_migration_fence_old_v1(drained_a, restored_cp.new_generation).unwrap()
+        expect(controller_migration_state_save_v1(dir_a, fenced_a).unwrap()).to_equal(true)
+        val loaded_fenced_a = controller_migration_state_load_v1(dir_a, "ctrl-a").unwrap()
+        expect(loaded_fenced_a.state).to_equal("fenced")
+        expect(loaded_fenced_a.fenced_generations).to_equal([10])
+
+        val promoted_p = controller_migration_promote_successor_v1(restored_cp, trust, true, true).unwrap()
+        expect(controller_migration_state_save_v1(dir_p, promoted_p).unwrap()).to_equal(true)
+
+        step("Workers accept P at gen 11 and reject stale A even before DNS expires")
+        expect(controller_migration_worker_accept_leader_v1(promoted_p.generation, promoted_p.fenced_generations, 11, "ctrl-p", "ctrl-p").unwrap()).to_equal(true)
+        expect(controller_migration_worker_accept_leader_v1(promoted_p.generation, promoted_p.fenced_generations, 10, "ctrl-a", "ctrl-p").unwrap_err()).to_equal("controller_migration_stale_leader")
+        expect(controller_migration_worker_accept_leader_v1(0, promoted_p.fenced_generations, 10, "ctrl-a", "ctrl-p").unwrap_err()).to_equal("controller_migration_fenced_leader")
+
+        step("Simulate failed cutover rollback: freeze & fence P first, promote A at gen 12")
+        val reconciled_sha = sha256_u8_hex(text_to_utf8_bytes("journal-reconciled-after-p-gen11\n"))
+        val (fenced_p, promoted_a_rb) = controller_migration_rollback_v1(promoted_p, "ctrl-a", reconciled_sha, 1700001050).unwrap()
+        expect(controller_migration_state_save_v1(dir_p, fenced_p).unwrap()).to_equal(true)
+        expect(controller_migration_state_save_v1(dir_a, promoted_a_rb).unwrap()).to_equal(true)
+        expect(fenced_p.state).to_equal("fenced")
+        expect(fenced_p.fenced_generations).to_equal([10, 11])
+        expect(promoted_a_rb.controller_id).to_equal("ctrl-a")
+        expect(promoted_a_rb.generation).to_equal(12)
+        expect(promoted_a_rb.fenced_generations).to_equal([10, 11])
+        expect(controller_migration_worker_accept_leader_v1(promoted_a_rb.generation, promoted_a_rb.fenced_generations, 11, "ctrl-p", "ctrl-a").unwrap_err()).to_equal("controller_migration_stale_leader")
+        expect(controller_migration_worker_accept_leader_v1(promoted_a_rb.generation, promoted_a_rb.fenced_generations, 12, "ctrl-a", "ctrl-a").unwrap()).to_equal(true)
+
+        step("Tamper checkpoint on disk and confirm restore-verify fails closed")
+        val cp_path = dir_a + "/checkpoints/" + cp.checkpoint_id + ".sdn"
+        val orig_bytes = file_read_bytes(cp_path)
+        var tampered: [u8] = []
+        for b in orig_bytes:
+            tampered.push(b)
+        tampered[0] = 88u8
+        expect(file_write_bytes(cp_path, tampered)).to_equal(true)
+        val dir_p_bad = base + "/ctrl-p-bad"
+        expect(controller_migration_restore_verify_v1(dir_a, dir_p_bad, cp.checkpoint_id).is_err()).to_equal(true)
+
+        expect(dir_remove_all(base)).to_equal(true)

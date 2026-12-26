@@ -1,0 +1,241 @@
+# Atomic no-follow fsync store for controller migration state and checkpoints.
+# Uses app.io.mod and std.nogc_sync_mut.io.{file_ops, dir_ops, path_identity}; no raw rt_* calls.
+use app.io.mod.{
+    file_exists, file_is_regular_no_follow, directory_fsync,
+    dir_create_all, dir_is_real_no_follow
+}
+use std.nogc_sync_mut.io.file_ops.{
+    file_atomic_write_bytes_durable, file_read_under_root_bytes
+}
+use std.nogc_sync_mut.io.dir_ops.{is_dir}
+use std.nogc_sync_mut.io.path_identity.{
+    path_final_existing, path_identity_same, path_entry_present
+}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use app.orchestrator.controller_migration_v1.{
+    ControllerLeadershipStateV1, ControllerMigrationCheckpointV1,
+    controller_migration_checkpoint_id_v1,
+    controller_leadership_state_encode_v1, controller_leadership_state_decode_v1,
+    controller_migration_checkpoint_encode_v1, controller_migration_checkpoint_decode_v1
+}
+
+val STORE_MAX_BYTES_V1: i64 = 262144
+val STORE_MAX_PAYLOAD_BYTES_V1: i64 = 16777216
+
+fn _store_valid_root_v1(root: text) -> bool:
+    root != "" and not root.contains("\0") and not root.contains("\n") and not root.contains("\r")
+
+fn _store_valid_id_v1(value: text) -> bool:
+    val n = value.byte_len()
+    if n == 0 or n > 128 or value == "." or value == "..":
+        return false
+    var i: i64 = 0
+    while i < n:
+        val code = value.byte_at(i)
+        val ok = (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122) or code == 45 or code == 46 or code == 95
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _store_valid_hex64_v1(value: text) -> bool:
+    if value.byte_len() != 64:
+        return false
+    var i: i64 = 0
+    while i < 64:
+        val code = value.byte_at(i)
+        if not ((code >= 48 and code <= 57) or (code >= 97 and code <= 102)):
+            return false
+        i = i + 1
+    true
+
+fn _store_ensure_real_dir_v1(path: text) -> Result<bool, text>:
+    if not _store_valid_root_v1(path):
+        return Err("controller_migration_store_invalid_path")
+    if is_dir(path):
+        if not dir_is_real_no_follow(path):
+            return Err("controller_migration_store_symlink_refused")
+        return Ok(true)
+    if path.starts_with("/"):
+        match path_entry_present(path):
+            case Ok(present):
+                if present:
+                    return Err("controller_migration_store_symlink_refused")
+            case Err(_): ()
+    if not dir_create_all(path):
+        return Err("controller_migration_store_mkdir_failed")
+    if not dir_is_real_no_follow(path):
+        return Err("controller_migration_store_symlink_refused")
+    Ok(true)
+
+fn _store_require_real_dir_v1(path: text) -> Result<bool, text>:
+    if not _store_valid_root_v1(path):
+        return Err("controller_migration_store_invalid_path")
+    if not dir_is_real_no_follow(path):
+        return Err("controller_migration_store_missing_or_symlink")
+    Ok(true)
+
+fn _store_check_target_no_follow_v1(path: text) -> Result<bool, text>:
+    if path.starts_with("/"):
+        match path_entry_present(path):
+            case Ok(present):
+                if present and not file_is_regular_no_follow(path):
+                    return Err("controller_migration_store_symlink_refused")
+                return Ok(true)
+            case Err(_):
+                return Err("controller_migration_store_path_indeterminate")
+    if file_exists(path) and not file_is_regular_no_follow(path):
+        return Err("controller_migration_store_symlink_refused")
+    Ok(true)
+
+fn _store_atomic_save_bytes_v1(root: text, subdir: text, leaf: text, data: [u8]) -> Result<bool, text>:
+    _store_ensure_real_dir_v1(root)?
+    val dir = if subdir == "": root else: root + "/" + subdir
+    if subdir != "":
+        _store_ensure_real_dir_v1(dir)?
+    val target = dir + "/" + leaf
+    _store_check_target_no_follow_v1(target)?
+    if not file_atomic_write_bytes_durable(target, data):
+        return Err("controller_migration_store_write_failed")
+    if not directory_fsync(dir):
+        return Err("controller_migration_store_fsync_failed")
+    Ok(true)
+
+fn _store_read_text_under_root_v1(root: text, rel: text, max_bytes: i64) -> Result<text, text>:
+    val bytes = file_read_under_root_bytes(root, rel, max_bytes)?
+    match bytes_to_text_checked(bytes):
+        case Ok(content): Ok(content)
+        case Err(_): Err("controller_migration_store_invalid_utf8")
+
+fn _store_read_sha256_sidecar_v1(root: text, rel: text) -> Result<text, text>:
+    val raw = _store_read_text_under_root_v1(root, rel, 256)?
+    val trimmed = if raw.ends_with("\n"): raw.substring(0, raw.len() - 1) else: raw
+    if not _store_valid_hex64_v1(trimmed):
+        return Err("controller_migration_store_corrupt_digest")
+    Ok(trimmed)
+
+pub fn controller_migration_state_save_v1(root: text, state: ControllerLeadershipStateV1) -> Result<bool, text>:
+    if not _store_valid_root_v1(root):
+        return Err("controller_migration_store_invalid_path")
+    val encoded = controller_leadership_state_encode_v1(state)?
+    _store_atomic_save_bytes_v1(root, "states", state.controller_id + ".sdn", text_to_utf8_bytes(encoded))
+
+pub fn controller_migration_state_load_v1(root: text, controller_id: text) -> Result<ControllerLeadershipStateV1, text>:
+    if not _store_valid_root_v1(root):
+        return Err("controller_migration_store_invalid_path")
+    if not _store_valid_id_v1(controller_id):
+        return Err("controller_migration_invalid_controller_id")
+    _store_require_real_dir_v1(root)?
+    _store_require_real_dir_v1(root + "/states")?
+    val content = _store_read_text_under_root_v1(root, "states/" + controller_id + ".sdn", STORE_MAX_BYTES_V1)?
+    val state = controller_leadership_state_decode_v1(content)?
+    if state.controller_id != controller_id:
+        return Err("controller_migration_controller_mismatch")
+    Ok(state)
+
+pub fn controller_migration_checkpoint_save_v1(root: text, cp: ControllerMigrationCheckpointV1) -> Result<bool, text>:
+    if not _store_valid_root_v1(root):
+        return Err("controller_migration_store_invalid_path")
+    val encoded = controller_migration_checkpoint_encode_v1(cp)?
+    val raw = text_to_utf8_bytes(encoded)
+    val digest = sha256_u8_hex(raw)
+    _store_atomic_save_bytes_v1(root, "checkpoints", cp.checkpoint_id + ".sdn", raw)?
+    _store_atomic_save_bytes_v1(root, "checkpoints", cp.checkpoint_id + ".sha256", text_to_utf8_bytes(digest + "\n"))
+
+pub fn controller_migration_checkpoint_load_v1(root: text, checkpoint_id: text) -> Result<ControllerMigrationCheckpointV1, text>:
+    if not _store_valid_root_v1(root):
+        return Err("controller_migration_store_invalid_path")
+    if not _store_valid_hex64_v1(checkpoint_id):
+        return Err("controller_migration_invalid_checkpoint_id")
+    _store_require_real_dir_v1(root)?
+    _store_require_real_dir_v1(root + "/checkpoints")?
+    val content = _store_read_text_under_root_v1(root, "checkpoints/" + checkpoint_id + ".sdn", STORE_MAX_BYTES_V1)?
+    val cp = controller_migration_checkpoint_decode_v1(content)?
+    if cp.checkpoint_id != checkpoint_id:
+        return Err("controller_migration_checkpoint_id_mismatch")
+    Ok(cp)
+
+fn _store_verify_optional_artifact_v1(
+    src_dir: text,
+    dst_dir: text,
+    leaf: text,
+    expected_sha256: text
+) -> Result<bool, text>:
+    val src_path = src_dir + "/" + leaf
+    var present = false
+    if src_path.starts_with("/"):
+        match path_entry_present(src_path):
+            case Ok(found): present = found
+            case Err(_): return Err("controller_migration_store_path_indeterminate")
+    else:
+        present = file_exists(src_path)
+    if not present:
+        return Ok(false)
+    val bytes = file_read_under_root_bytes(src_dir, leaf, STORE_MAX_PAYLOAD_BYTES_V1)?
+    if sha256_u8_hex(bytes) != expected_sha256:
+        return Err("controller_migration_restore_digest_mismatch")
+    _store_atomic_save_bytes_v1(dst_dir, "", leaf, bytes)?
+    val readback = file_read_under_root_bytes(dst_dir, leaf, STORE_MAX_PAYLOAD_BYTES_V1)?
+    if sha256_u8_hex(readback) != expected_sha256:
+        return Err("controller_migration_restore_digest_mismatch")
+    Ok(true)
+
+pub fn controller_migration_restore_verify_v1(
+    src_dir: text,
+    dst_dir: text,
+    expected_checkpoint_id: text
+) -> Result<ControllerMigrationCheckpointV1, text>:
+    if not _store_valid_root_v1(src_dir) or not _store_valid_root_v1(dst_dir):
+        return Err("controller_migration_store_invalid_path")
+    if src_dir == dst_dir:
+        return Err("controller_migration_restore_same_dir")
+    if not _store_valid_hex64_v1(expected_checkpoint_id):
+        return Err("controller_migration_invalid_checkpoint_id")
+    _store_require_real_dir_v1(src_dir)?
+    _store_require_real_dir_v1(src_dir + "/checkpoints")?
+    val src_final = path_final_existing(src_dir)?
+    _store_ensure_real_dir_v1(dst_dir)?
+    val dst_final = path_final_existing(dst_dir)?
+    if path_identity_same(src_final, dst_final):
+        return Err("controller_migration_restore_same_dir")
+    val rel_sdn = "checkpoints/" + expected_checkpoint_id + ".sdn"
+    val rel_sha = "checkpoints/" + expected_checkpoint_id + ".sha256"
+    val raw_bytes = file_read_under_root_bytes(src_dir, rel_sdn, STORE_MAX_BYTES_V1)?
+    val actual_sha = sha256_u8_hex(raw_bytes)
+    val expected_sha = _store_read_sha256_sidecar_v1(src_dir, rel_sha)?
+    if actual_sha != expected_sha:
+        return Err("controller_migration_restore_digest_mismatch")
+    val content = match bytes_to_text_checked(raw_bytes):
+        case Ok(text_val): text_val
+        case Err(_): return Err("controller_migration_store_invalid_utf8")
+    val cp = controller_migration_checkpoint_decode_v1(content)?
+    if cp.checkpoint_id != expected_checkpoint_id:
+        return Err("controller_migration_checkpoint_id_mismatch")
+    val recomputed_id = controller_migration_checkpoint_id_v1(
+        cp.from_controller_id, cp.to_controller_id, cp.old_generation, cp.new_generation,
+        cp.registry_sha256, cp.journal_sha256, cp.outstanding_uids, cp.scheduling_enabled, cp.created_at
+    )
+    if recomputed_id != expected_checkpoint_id:
+        return Err("controller_migration_checkpoint_id_mismatch")
+    if cp.scheduling_enabled:
+        return Err("controller_migration_restore_scheduling_enabled")
+    _store_verify_optional_artifact_v1(src_dir, dst_dir, "registry.sdn", cp.registry_sha256)?
+    _store_verify_optional_artifact_v1(src_dir, dst_dir, "journal.sdn", cp.journal_sha256)?
+    _store_atomic_save_bytes_v1(dst_dir, "checkpoints", expected_checkpoint_id + ".sdn", raw_bytes)?
+    _store_atomic_save_bytes_v1(dst_dir, "checkpoints", expected_checkpoint_id + ".sha256", text_to_utf8_bytes(actual_sha + "\n"))?
+    val dst_bytes = file_read_under_root_bytes(dst_dir, rel_sdn, STORE_MAX_BYTES_V1)?
+    if sha256_u8_hex(dst_bytes) != actual_sha:
+        return Err("controller_migration_restore_digest_mismatch")
+    val dst_content = match bytes_to_text_checked(dst_bytes):
+        case Ok(text_val): text_val
+        case Err(_): return Err("controller_migration_store_invalid_utf8")
+    val verified = controller_migration_checkpoint_decode_v1(dst_content)?
+    if verified.checkpoint_id != expected_checkpoint_id or verified.scheduling_enabled:
+        return Err("controller_migration_restore_verification_failed")
+    Ok(verified)
+
+export controller_migration_state_save_v1, controller_migration_state_load_v1
+export controller_migration_checkpoint_save_v1, controller_migration_checkpoint_load_v1
+export controller_migration_restore_verify_v1
