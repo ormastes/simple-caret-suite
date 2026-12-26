@@ -1,0 +1,194 @@
+# Unit tests for SCV explicit machine policy switches, drain plan, and migration preview.
+use std.spec.{describe, it, expect}
+use std.common.config_core.server_policy_types_v1.{
+    ServerMachinePolicyV1, default_server_machine_policy_v1,
+    server_policy_narrow_v1
+}
+use app.scv.gateway_machine_policy_v1.{
+    ScvPolicyDrainPlanV1, ScvPolicyMigrationEntryV1, ScvPolicyMigrationPreviewV1,
+    scv_machine_policy_gate_v1, scv_machine_policy_local_allowed_v1,
+    scv_machine_policy_check_read_client_v1, scv_machine_policy_check_read_serve_v1,
+    scv_machine_policy_check_publish_client_v1, scv_machine_policy_check_publish_serve_v1,
+    scv_machine_policy_shutdown_drain_v1,
+    scv_machine_policy_migration_preview_v1,
+    scv_machine_policy_migration_preview_encode_v1,
+    scv_machine_policy_run_if_allowed_v1
+}
+
+var _callback_count: i64 = 0
+
+fn _record_callback() -> Result<text, text>:
+    _callback_count = _callback_count + 1
+    Ok("executed")
+
+fn _all_allowed_policy() -> ServerMachinePolicyV1:
+    ServerMachinePolicyV1(
+        allow_outbound_scv: true,
+        allow_outbound_orchestrator: true,
+        allow_outbound_lan_inference: true,
+        allow_outbound_usage_sync: true,
+        allow_inbound_scv: true,
+        allow_inbound_controller: true,
+        allow_inbound_inference: true,
+        allow_worker_auto_join: true,
+        allow_github_publish: true
+    )
+
+fn _all_features() -> [text]:
+    [
+        "outbound-scv",
+        "outbound-orchestrator",
+        "outbound-lan-inference",
+        "outbound-usage-sync",
+        "inbound-scv",
+        "inbound-controller",
+        "inbound-inference",
+        "worker-auto-join",
+        "github-publish"
+    ]
+
+fn _find_entry(preview: ScvPolicyMigrationPreviewV1,
+        service: text) -> ScvPolicyMigrationEntryV1?:
+    for entry in preview.entries:
+        if entry.service == service:
+            return Some(entry)
+    None
+
+describe "scv machine policy gates":
+    it "denies all 9 features by default and refuses env or CLI overrides":
+        val policy = default_server_machine_policy_v1()
+        for feature in _all_features():
+            expect(scv_machine_policy_gate_v1(policy, feature, false, false).unwrap_err()).to_equal("server-policy-denied:" + feature)
+            expect(scv_machine_policy_gate_v1(policy, feature, true, false).unwrap_err()).to_equal("server-policy-override-refused:" + feature)
+            expect(scv_machine_policy_gate_v1(policy, feature, false, true).unwrap_err()).to_equal("server-policy-override-refused:" + feature)
+            expect(scv_machine_policy_gate_v1(policy, feature, true, true).unwrap_err()).to_equal("server-policy-override-refused:" + feature)
+
+    it "rejects unknown features explicitly even when overrides are requested":
+        val policy = _all_allowed_policy()
+        expect(scv_machine_policy_gate_v1(policy, "unknown-cap", false, false).unwrap_err()).to_equal("server-policy-unknown-feature:unknown-cap")
+        expect(scv_machine_policy_gate_v1(policy, "unknown-cap", true, true).unwrap_err()).to_equal("server-policy-unknown-feature:unknown-cap")
+
+    it "allows all 9 features when explicitly enabled and preserves narrowing":
+        val machine = ServerMachinePolicyV1(
+            allow_outbound_scv: true,
+            allow_outbound_orchestrator: false,
+            allow_outbound_lan_inference: true,
+            allow_outbound_usage_sync: false,
+            allow_inbound_scv: true,
+            allow_inbound_controller: false,
+            allow_inbound_inference: true,
+            allow_worker_auto_join: false,
+            allow_github_publish: false
+        )
+        val user = _all_allowed_policy()
+        val effective = server_policy_narrow_v1(machine, user)
+        expect(scv_machine_policy_gate_v1(effective, "outbound-scv", false, false).unwrap()).to_equal(true)
+        expect(scv_machine_policy_gate_v1(effective, "inbound-scv", false, false).unwrap()).to_equal(true)
+        expect(scv_machine_policy_gate_v1(effective, "outbound-lan-inference", false, false).unwrap()).to_equal(true)
+        expect(scv_machine_policy_gate_v1(effective, "inbound-inference", false, false).unwrap()).to_equal(true)
+        expect(scv_machine_policy_gate_v1(effective, "outbound-orchestrator", true, false).unwrap_err()).to_equal("server-policy-override-refused:outbound-orchestrator")
+        expect(scv_machine_policy_gate_v1(effective, "outbound-usage-sync", false, true).unwrap_err()).to_equal("server-policy-override-refused:outbound-usage-sync")
+        expect(scv_machine_policy_gate_v1(effective, "inbound-controller", false, false).unwrap_err()).to_equal("server-policy-denied:inbound-controller")
+        expect(scv_machine_policy_gate_v1(effective, "worker-auto-join", false, false).unwrap_err()).to_equal("server-policy-denied:worker-auto-join")
+        expect(scv_machine_policy_gate_v1(effective, "github-publish", true, true).unwrap_err()).to_equal("server-policy-override-refused:github-publish")
+
+    it "keeps local mode allowed even when policy denies everything and LAN config is broken":
+        val policy = default_server_machine_policy_v1()
+        expect(scv_machine_policy_local_allowed_v1(policy, "broken-lan-sdn:bad-host")).to_equal(true)
+        expect(scv_machine_policy_local_allowed_v1(policy, "")).to_equal(true)
+
+    it "executes callback zero times when denied and once when permitted":
+        _callback_count = 0
+        val denied = default_server_machine_policy_v1()
+        expect(scv_machine_policy_run_if_allowed_v1(denied, "outbound-scv", false, false, _record_callback).unwrap_err()).to_equal("server-policy-denied:outbound-scv")
+        expect(scv_machine_policy_run_if_allowed_v1(denied, "outbound-scv", true, false, _record_callback).unwrap_err()).to_equal("server-policy-override-refused:outbound-scv")
+        expect(scv_machine_policy_run_if_allowed_v1(denied, "inbound-scv", false, true, _record_callback).unwrap_err()).to_equal("server-policy-override-refused:inbound-scv")
+        expect(_callback_count).to_equal(0)
+
+        var allowed = default_server_machine_policy_v1()
+        allowed.allow_outbound_scv = true
+        expect(scv_machine_policy_run_if_allowed_v1(allowed, "outbound-scv", false, false, _record_callback).unwrap()).to_equal("executed")
+        expect(_callback_count).to_equal(1)
+
+describe "scv read and publish policy checks":
+    it "checks outbound-scv and inbound-scv independently":
+        var policy = default_server_machine_policy_v1()
+        expect(scv_machine_policy_check_read_client_v1(policy).unwrap_err()).to_equal("server-policy-denied:outbound-scv")
+        expect(scv_machine_policy_check_read_serve_v1(policy).unwrap_err()).to_equal("server-policy-denied:inbound-scv")
+        policy.allow_outbound_scv = true
+        expect(scv_machine_policy_check_read_client_v1(policy).unwrap()).to_equal(true)
+        expect(scv_machine_policy_check_read_serve_v1(policy).unwrap_err()).to_equal("server-policy-denied:inbound-scv")
+        policy.allow_inbound_scv = true
+        expect(scv_machine_policy_check_read_serve_v1(policy).unwrap()).to_equal(true)
+
+    it "requires github-publish only for direct publish client or topic publish serve":
+        var policy = default_server_machine_policy_v1()
+        policy.allow_outbound_scv = true
+        policy.allow_inbound_scv = true
+        expect(scv_machine_policy_check_publish_client_v1(policy, false).unwrap()).to_equal(true)
+        expect(scv_machine_policy_check_publish_client_v1(policy, true).unwrap_err()).to_equal("server-policy-denied:github-publish")
+        expect(scv_machine_policy_check_publish_serve_v1(policy, false).unwrap()).to_equal(true)
+        expect(scv_machine_policy_check_publish_serve_v1(policy, true).unwrap_err()).to_equal("server-policy-denied:github-publish")
+
+        policy.allow_github_publish = true
+        expect(scv_machine_policy_check_publish_client_v1(policy, true).unwrap()).to_equal(true)
+        expect(scv_machine_policy_check_publish_serve_v1(policy, true).unwrap()).to_equal(true)
+
+        policy.allow_outbound_scv = false
+        policy.allow_inbound_scv = false
+        expect(scv_machine_policy_check_publish_client_v1(policy, true).unwrap_err()).to_equal("server-policy-denied:outbound-scv")
+        expect(scv_machine_policy_check_publish_serve_v1(policy, true).unwrap_err()).to_equal("server-policy-denied:inbound-scv")
+
+describe "scv shutdown drain plan":
+    it "disables admission, preserves local data, and clamps negative active jobs":
+        val busy = scv_machine_policy_shutdown_drain_v1(true, 4)
+        expect(busy.admission_disabled).to_equal(true)
+        expect(busy.active_jobs_to_drain).to_equal(4)
+        expect(busy.preserve_local_data).to_equal(true)
+        expect(busy.safe_to_stop).to_equal(false)
+
+        val idle = scv_machine_policy_shutdown_drain_v1(false, 0)
+        expect(idle.admission_disabled).to_equal(true)
+        expect(idle.active_jobs_to_drain).to_equal(0)
+        expect(idle.preserve_local_data).to_equal(true)
+        expect(idle.safe_to_stop).to_equal(true)
+
+        val neg = scv_machine_policy_shutdown_drain_v1(true, -3)
+        expect(neg.admission_disabled).to_equal(true)
+        expect(neg.active_jobs_to_drain).to_equal(0)
+        expect(neg.preserve_local_data).to_equal(true)
+        expect(neg.safe_to_stop).to_equal(true)
+
+describe "scv migration preview and canonical SDN encoding":
+    it "classifies keep, drain_and_disable, available_opt_in, and keep_disabled":
+        var target = default_server_machine_policy_v1()
+        target.allow_outbound_scv = true
+        target.allow_inbound_inference = true
+        val running = ["scv-read-client", "scv-read-serve", "github-publish", "worker-auto-join"]
+        val preview = scv_machine_policy_migration_preview_v1(running, target)
+        expect(preview.preserves_local_data).to_equal(true)
+        expect(preview.requires_drain_count).to_equal(3)
+        expect(preview.entries.len()).to_equal(11)
+
+        expect(_find_entry(preview, "scv-read-client").unwrap().action).to_equal("keep")
+        expect(_find_entry(preview, "scv-publish-client").unwrap().action).to_equal("available_opt_in")
+        expect(_find_entry(preview, "scv-read-serve").unwrap().action).to_equal("drain_and_disable")
+        expect(_find_entry(preview, "scv-publish-serve").unwrap().action).to_equal("keep_disabled")
+        expect(_find_entry(preview, "orchestrator-client").unwrap().action).to_equal("keep_disabled")
+        expect(_find_entry(preview, "orchestrator-controller").unwrap().action).to_equal("keep_disabled")
+        expect(_find_entry(preview, "lan-inference-client").unwrap().action).to_equal("keep_disabled")
+        expect(_find_entry(preview, "lan-inference-server").unwrap().action).to_equal("available_opt_in")
+        expect(_find_entry(preview, "usage-sync").unwrap().action).to_equal("keep_disabled")
+        expect(_find_entry(preview, "worker-auto-join").unwrap().action).to_equal("drain_and_disable")
+        expect(_find_entry(preview, "github-publish").unwrap().action).to_equal("drain_and_disable")
+
+        val encoded_a = scv_machine_policy_migration_preview_encode_v1(preview)
+        val encoded_b = scv_machine_policy_migration_preview_encode_v1(preview)
+        expect(encoded_a).to_equal(encoded_b)
+        expect(encoded_a).to_contain("kind: scv-policy-migration-preview")
+        expect(encoded_a).to_contain("preservesLocalData: true")
+        expect(encoded_a).to_contain("requiresDrainCount: 3")
+        expect(encoded_a).to_contain("action: drain_and_disable")
+        expect(encoded_a).to_contain("action: available_opt_in")
+        expect(encoded_a).to_contain("action: keep_disabled")
+        expect(encoded_a).to_contain("action: keep")

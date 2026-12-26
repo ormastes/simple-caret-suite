@@ -1,0 +1,138 @@
+# System tests for SCV machine policy file loading, symlink/malformed refusal,
+# user narrowing, zero-callback enforcement when denied, Local mode independence,
+# migration preview, and shutdown drain flow.
+use std.spec.{describe, it, expect, step}
+use std.common.config_core.server_policy_types_v1.{
+    ServerMachinePolicyV1, default_server_machine_policy_v1
+}
+use std.common.contracts.orchestration.server_policy_codec_v1.{
+    server_policy_encode_v1
+}
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.{
+    server_policy_load_effective_v1
+}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use std.nogc_sync_mut.io.snapshot_links.{snapshot_symlink_create_nofollow_v1}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.scv.gateway_machine_policy_v1.{
+    scv_machine_policy_gate_v1, scv_machine_policy_local_allowed_v1,
+    scv_machine_policy_check_read_client_v1, scv_machine_policy_check_read_serve_v1,
+    scv_machine_policy_check_publish_client_v1, scv_machine_policy_check_publish_serve_v1,
+    scv_machine_policy_shutdown_drain_v1,
+    scv_machine_policy_migration_preview_v1,
+    scv_machine_policy_migration_preview_encode_v1,
+    scv_machine_policy_run_if_allowed_v1
+}
+
+var _transport_invocations: i64 = 0
+
+fn _simulated_transport() -> Result<text, text>:
+    _transport_invocations = _transport_invocations + 1
+    Ok("transport-ok")
+
+fn _tmp_root(tag: text) -> text:
+    secure_temp_dir_raw(get_temp_dir(), "scv-policy-sys-" + tag + "-")
+
+describe "scv machine policy switches end-to-end":
+    it "defaults to all denied when policy files are absent and allows local mode":
+        step("Load effective policy from non-existent paths inside an isolated temp directory")
+        val root = _tmp_root("absent")
+        val machine_path = root + "/missing-machine.sdn"
+        val user_path = root + "/missing-user.sdn"
+        val loaded = server_policy_load_effective_v1(machine_path, user_path)
+        expect(loaded.is_ok()).to_equal(true)
+        val policy = loaded.unwrap()
+
+        _transport_invocations = 0
+        expect(scv_machine_policy_run_if_allowed_v1(policy, "outbound-scv", false, false, _simulated_transport).unwrap_err()).to_equal("server-policy-denied:outbound-scv")
+        expect(scv_machine_policy_run_if_allowed_v1(policy, "inbound-scv", true, false, _simulated_transport).unwrap_err()).to_equal("server-policy-override-refused:inbound-scv")
+        expect(scv_machine_policy_run_if_allowed_v1(policy, "github-publish", false, true, _simulated_transport).unwrap_err()).to_equal("server-policy-override-refused:github-publish")
+        expect(scv_machine_policy_check_read_client_v1(policy).unwrap_err()).to_equal("server-policy-denied:outbound-scv")
+        expect(scv_machine_policy_check_read_serve_v1(policy).unwrap_err()).to_equal("server-policy-denied:inbound-scv")
+        expect(scv_machine_policy_check_publish_client_v1(policy, true).unwrap_err()).to_equal("server-policy-denied:outbound-scv")
+        expect(scv_machine_policy_check_publish_serve_v1(policy, true).unwrap_err()).to_equal("server-policy-denied:inbound-scv")
+        expect(_transport_invocations).to_equal(0)
+        expect(scv_machine_policy_local_allowed_v1(policy, "lan-config-unparseable")).to_equal(true)
+        val _ = dir_remove_all(root)
+
+    it "refuses symlinked machine and user policy files":
+        step("Create a valid policy target and symlink both machine and user paths to it")
+        val root = _tmp_root("symlink")
+        val real_path = root + "/real-policy.sdn"
+        val link_path = root + "/machine-link.sdn"
+        val user_link = root + "/user-link.sdn"
+        var p = default_server_machine_policy_v1()
+        p.allow_outbound_scv = true
+        expect(file_write(real_path, server_policy_encode_v1(p))).to_equal(true)
+        expect(snapshot_symlink_create_nofollow_v1(root, link_path, "real-policy.sdn", 1)).to_equal(true)
+        expect(snapshot_symlink_create_nofollow_v1(root, user_link, "real-policy.sdn", 1)).to_equal(true)
+
+        expect(server_policy_load_effective_v1(link_path, "").unwrap_err()).to_equal("server-policy-regular-file-required")
+        expect(server_policy_load_effective_v1(real_path, user_link).unwrap_err()).to_equal("server-policy-regular-file-required")
+        val _ = dir_remove_all(root)
+
+    it "refuses malformed policy files fail-closed":
+        step("Write malformed SDN and unsupported schema documents and verify load refusal")
+        val root = _tmp_root("malformed")
+        val bad_syntax = root + "/bad-syntax.sdn"
+        val bad_kind = root + "/bad-kind.sdn"
+        expect(file_write(bad_syntax, "{version: 1, kind: \"server-machine-policy\", broken")).to_equal(true)
+        expect(file_write(bad_kind, "{version: 1, kind: \"wrong-kind\"}\n")).to_equal(true)
+
+        expect(server_policy_load_effective_v1(bad_syntax, "").is_err()).to_equal(true)
+        expect(server_policy_load_effective_v1(bad_kind, "").unwrap_err()).to_equal("server-policy-kind-invalid")
+        val _ = dir_remove_all(root)
+
+    it "narrows machine policy with user policy without ever widening denials":
+        step("Write machine policy allowing outbound/inbound SCV and user policy narrowing inbound SCV while requesting github-publish")
+        val root = _tmp_root("narrow")
+        val machine_path = root + "/machine.sdn"
+        val user_path = root + "/user.sdn"
+        var machine = default_server_machine_policy_v1()
+        machine.allow_outbound_scv = true
+        machine.allow_inbound_scv = true
+        machine.allow_outbound_lan_inference = true
+
+        var user = default_server_machine_policy_v1()
+        user.allow_outbound_scv = true
+        user.allow_inbound_scv = false
+        user.allow_outbound_lan_inference = false
+        user.allow_github_publish = true
+        user.allow_worker_auto_join = true
+
+        expect(file_write(machine_path, server_policy_encode_v1(machine))).to_equal(true)
+        expect(file_write(user_path, server_policy_encode_v1(user))).to_equal(true)
+
+        val effective = server_policy_load_effective_v1(machine_path, user_path).unwrap()
+        _transport_invocations = 0
+        expect(scv_machine_policy_run_if_allowed_v1(effective, "outbound-scv", false, false, _simulated_transport).unwrap()).to_equal("transport-ok")
+        expect(_transport_invocations).to_equal(1)
+
+        expect(scv_machine_policy_run_if_allowed_v1(effective, "inbound-scv", true, false, _simulated_transport).unwrap_err()).to_equal("server-policy-override-refused:inbound-scv")
+        expect(scv_machine_policy_run_if_allowed_v1(effective, "github-publish", false, true, _simulated_transport).unwrap_err()).to_equal("server-policy-override-refused:github-publish")
+        expect(scv_machine_policy_run_if_allowed_v1(effective, "worker-auto-join", false, false, _simulated_transport).unwrap_err()).to_equal("server-policy-denied:worker-auto-join")
+        expect(scv_machine_policy_gate_v1(effective, "outbound-lan-inference", false, false).unwrap_err()).to_equal("server-policy-denied:outbound-lan-inference")
+        expect(_transport_invocations).to_equal(1)
+        expect(scv_machine_policy_local_allowed_v1(effective, "lan-down")).to_equal(true)
+
+        step("Preview migration and plan shutdown drain against the narrowed effective policy")
+        val preview = scv_machine_policy_migration_preview_v1(["scv-read-client", "scv-read-serve", "github-publish"], effective)
+        expect(preview.requires_drain_count).to_equal(2)
+        expect(preview.preserves_local_data).to_equal(true)
+        val encoded = scv_machine_policy_migration_preview_encode_v1(preview)
+        expect(encoded).to_contain("requiresDrainCount: 2")
+        expect(encoded).to_contain("preservesLocalData: true")
+
+        val draining = scv_machine_policy_shutdown_drain_v1(true, preview.requires_drain_count)
+        expect(draining.admission_disabled).to_equal(true)
+        expect(draining.active_jobs_to_drain).to_equal(2)
+        expect(draining.preserve_local_data).to_equal(true)
+        expect(draining.safe_to_stop).to_equal(false)
+
+        val drained = scv_machine_policy_shutdown_drain_v1(false, 0)
+        expect(drained.admission_disabled).to_equal(true)
+        expect(drained.active_jobs_to_drain).to_equal(0)
+        expect(drained.preserve_local_data).to_equal(true)
+        expect(drained.safe_to_stop).to_equal(true)
+        val _ = dir_remove_all(root)
