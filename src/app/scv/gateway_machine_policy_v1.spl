@@ -1,0 +1,195 @@
+# Explicit, off-by-default machine policy switches for SCV LAN/remote operations.
+# Enforces independent capability gates, refuses env/CLI bypass attempts,
+# preserves unconditional Local mode, and plans safe shutdown drains and
+# migration previews without performing any environment, process, or network IO.
+use std.common.config_core.server_policy_types_v1.*
+use std.nogc_sync_mut.orchestration.server_policy_load_v1.*
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+# reason: Primitive bool/i64 fields model the exact drain plan contract without wrapper overhead.
+@allow(primitive_api)
+pub struct ScvPolicyDrainPlanV1:
+    admission_disabled: bool
+    active_jobs_to_drain: i64
+    preserve_local_data: bool
+    safe_to_stop: bool
+
+# reason: Primitive text/bool fields model one canonical migration preview row.
+@allow(primitive_api)
+pub struct ScvPolicyMigrationEntryV1:
+    service: text
+    feature: text
+    currently_running: bool
+    permitted_by_policy: bool
+    action: text
+
+# reason: Primitive i64/bool fields summarize the migration preview for canonical SDN encoding.
+@allow(primitive_api)
+pub struct ScvPolicyMigrationPreviewV1:
+    entries: [ScvPolicyMigrationEntryV1]
+    requires_drain_count: i64
+    preserves_local_data: bool
+
+# reason: Policy gate mirrors server_policy_check_feature_v1 with explicit override flags.
+@allow(primitive_api)
+pub fn scv_machine_policy_gate_v1(policy: ServerMachinePolicyV1,
+        feature: text, env_override_requested: bool,
+        cli_override_requested: bool) -> Result<bool, text>:
+    if not server_policy_feature_valid_v1(feature):
+        return Err("server-policy-unknown-feature:" + feature)
+    val check = server_policy_check_feature_v1(policy, feature)
+    if check.is_ok():
+        return Ok(true)
+    if env_override_requested or cli_override_requested:
+        return Err("server-policy-override-refused:" + feature)
+    Err("server-policy-denied:" + feature)
+
+# Local mode remains unconditionally available regardless of policy flags or broken LAN config.
+# reason: Returns bool to match policy predicate signatures.
+@allow(primitive_api)
+pub fn scv_machine_policy_local_allowed_v1(policy: ServerMachinePolicyV1,
+        lan_config_error: text) -> bool:
+    val _ = policy
+    val _ = lan_config_error
+    true
+
+# reason: Delegates to scv_machine_policy_gate_v1 for outbound SCV read clients.
+@allow(primitive_api)
+pub fn scv_machine_policy_check_read_client_v1(
+        policy: ServerMachinePolicyV1) -> Result<bool, text>:
+    scv_machine_policy_gate_v1(policy, "outbound-scv", false, false)
+
+# reason: Delegates to scv_machine_policy_gate_v1 for inbound SCV read listeners.
+@allow(primitive_api)
+pub fn scv_machine_policy_check_read_serve_v1(
+        policy: ServerMachinePolicyV1) -> Result<bool, text>:
+    scv_machine_policy_gate_v1(policy, "inbound-scv", false, false)
+
+# reason: Checks outbound-scv, plus github-publish when direct publishing is requested.
+@allow(primitive_api)
+pub fn scv_machine_policy_check_publish_client_v1(
+        policy: ServerMachinePolicyV1, direct_publish: bool) -> Result<bool, text>:
+    scv_machine_policy_gate_v1(policy, "outbound-scv", false, false)?
+    if direct_publish:
+        scv_machine_policy_gate_v1(policy, "github-publish", false, false)?
+    Ok(true)
+
+# reason: Checks inbound-scv, plus github-publish when topic publishing is enabled.
+@allow(primitive_api)
+pub fn scv_machine_policy_check_publish_serve_v1(
+        policy: ServerMachinePolicyV1, allow_topic_publish: bool) -> Result<bool, text>:
+    scv_machine_policy_gate_v1(policy, "inbound-scv", false, false)?
+    if allow_topic_publish:
+        scv_machine_policy_gate_v1(policy, "github-publish", false, false)?
+    Ok(true)
+
+# Always disables new admission and preserves local data; safe to stop once active jobs reach zero.
+# reason: Primitive parameters match the drain plan contract.
+@allow(primitive_api)
+pub fn scv_machine_policy_shutdown_drain_v1(admission_open: bool,
+        active_jobs: i64) -> ScvPolicyDrainPlanV1:
+    val _ = admission_open
+    val jobs_to_drain = if active_jobs < 0: 0 else: active_jobs
+    ScvPolicyDrainPlanV1(
+        admission_disabled: true,
+        active_jobs_to_drain: jobs_to_drain,
+        preserve_local_data: true,
+        safe_to_stop: active_jobs <= 0
+    )
+
+fn _scv_migration_entry_v1(service: text, feature: text,
+        running_services: [text],
+        target: ServerMachinePolicyV1) -> ScvPolicyMigrationEntryV1:
+    val running = running_services.contains(service)
+    val permitted = server_policy_check_feature_v1(target, feature).is_ok()
+    var action = "keep_disabled"
+    if running and permitted:
+        action = "keep"
+    elif running and not permitted:
+        action = "drain_and_disable"
+    elif not running and permitted:
+        action = "available_opt_in"
+    ScvPolicyMigrationEntryV1(
+        service: service,
+        feature: feature,
+        currently_running: running,
+        permitted_by_policy: permitted,
+        action: action
+    )
+
+# Builds a deterministic migration preview across all optional LAN/remote services.
+# reason: Accepts raw service identifiers matching runtime service names.
+@allow(primitive_api)
+pub fn scv_machine_policy_migration_preview_v1(running_services: [text],
+        target: ServerMachinePolicyV1) -> ScvPolicyMigrationPreviewV1:
+    val entries: [ScvPolicyMigrationEntryV1] = [
+        _scv_migration_entry_v1("scv-read-client", "outbound-scv", running_services, target),
+        _scv_migration_entry_v1("scv-read-serve", "inbound-scv", running_services, target),
+        _scv_migration_entry_v1("scv-publish-client", "outbound-scv", running_services, target),
+        _scv_migration_entry_v1("scv-publish-serve", "inbound-scv", running_services, target),
+        _scv_migration_entry_v1("orchestrator-client", "outbound-orchestrator", running_services, target),
+        _scv_migration_entry_v1("orchestrator-controller", "inbound-controller", running_services, target),
+        _scv_migration_entry_v1("lan-inference-client", "outbound-lan-inference", running_services, target),
+        _scv_migration_entry_v1("lan-inference-server", "inbound-inference", running_services, target),
+        _scv_migration_entry_v1("usage-sync", "outbound-usage-sync", running_services, target),
+        _scv_migration_entry_v1("worker-auto-join", "worker-auto-join", running_services, target),
+        _scv_migration_entry_v1("github-publish", "github-publish", running_services, target)
+    ]
+    var drain_count: i64 = 0
+    for entry in entries:
+        if entry.action == "drain_and_disable":
+            drain_count = drain_count + 1
+    ScvPolicyMigrationPreviewV1(
+        entries: entries,
+        requires_drain_count: drain_count,
+        preserves_local_data: true
+    )
+
+# Encodes a migration preview as deterministic canonical SDN.
+# reason: Returns canonical SDN text directly from sdn_encode_canonical.
+@allow(primitive_api)
+pub fn scv_machine_policy_migration_preview_encode_v1(
+        preview: ScvPolicyMigrationPreviewV1) -> text:
+    var entry_values: [SdnValue] = []
+    for entry in preview.entries:
+        val entry_fields: Dict<text, SdnValue> = {
+            "service": SdnValue.String(entry.service),
+            "feature": SdnValue.String(entry.feature),
+            "currentlyRunning": SdnValue.Bool(entry.currently_running),
+            "permittedByPolicy": SdnValue.Bool(entry.permitted_by_policy),
+            "action": SdnValue.String(entry.action)
+        }
+        entry_values.push(SdnValue.Dict(entry_fields))
+    val doc_fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("scv-policy-migration-preview"),
+        "requiresDrainCount": SdnValue.Int(preview.requires_drain_count),
+        "preservesLocalData": SdnValue.Bool(preview.preserves_local_data),
+        "entries": SdnValue.Array(entry_values)
+    }
+    sdn_encode_canonical(SdnValue.Dict(doc_fields)) + "\n"
+
+# Executes the supplied outbound or listener callback strictly after policy approval.
+# reason: Propagates primitive policy gate arguments and Result<text, text> callback result.
+@allow(primitive_api)
+pub fn scv_machine_policy_run_if_allowed_v1(policy: ServerMachinePolicyV1,
+        feature: text, env_override: bool, cli_override: bool,
+        action: fn() -> Result<text, text>) -> Result<text, text>:
+    scv_machine_policy_gate_v1(policy, feature, env_override, cli_override)?
+    action()
+
+# Startup-only convenience delegating to the shared strict policy file loader.
+# reason: Delegates directly to server_policy_load_effective_v1.
+@allow(primitive_api)
+pub fn scv_machine_policy_load_v1(machine_policy_path: text,
+        user_policy_path: text) -> Result<ServerMachinePolicyV1, text>:
+    server_policy_load_effective_v1(machine_policy_path, user_policy_path)
+
+export ScvPolicyDrainPlanV1, ScvPolicyMigrationEntryV1, ScvPolicyMigrationPreviewV1
+export scv_machine_policy_gate_v1, scv_machine_policy_local_allowed_v1
+export scv_machine_policy_check_read_client_v1, scv_machine_policy_check_read_serve_v1
+export scv_machine_policy_check_publish_client_v1, scv_machine_policy_check_publish_serve_v1
+export scv_machine_policy_shutdown_drain_v1
+export scv_machine_policy_migration_preview_v1, scv_machine_policy_migration_preview_encode_v1
+export scv_machine_policy_run_if_allowed_v1, scv_machine_policy_load_v1
