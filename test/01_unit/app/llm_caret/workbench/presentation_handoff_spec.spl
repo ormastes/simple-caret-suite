@@ -1,0 +1,192 @@
+"""
+## Purpose and audience
+Unit specification for the UI-08 Simple Caret Suite `presentation.switch` live
+TUI <-> GUI handoff contract (`presentation_handoff.spl`, `capability_checklist.spl`,
+`cs_dashboard.spl`, `gui_page.spl`).
+
+Verifies:
+1. Live TUI -> GUI -> TUI handoff via `std.nogc_sync_mut.ui.session.UISession.switch_presentation`
+   preserves running background `SessionView` agents, `(id, generation)` session
+   identity, committed `ComposerDraft`, undo history, and semantic focus (`caret_composer`).
+2. Provisional IME preedit is explicitly cancelled on handoff and never replayed
+   as committed draft text.
+3. Terminal modes restore on `tui -> gui` detach, stale callbacks from retired
+   presentation generations are rejected, unavailable targets (`NoDisplay`,
+   `NoTerminal`, `MetalUnavailable`) refuse without disturbing the current host,
+   and first-frame failures roll back cleanly.
+4. Terminal command palette (`/presentation`, `/presentation.switch`), GUI
+   workbench `View -> Switch presentation` metadata, and `capability_checklist`
+   `presentation_switch` probe rows report honest states.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.llm_caret.workbench.session_contract.{
+    SessionId, SessionView, ProcessLifecycle, AgentTurn, Transport,
+    CapabilityEvidence, InputMode, Delivery, ComposerDraft, same_session
+}
+use app.llm_caret.workbench.presentation_handoff.{
+    caret_presentation_targets,
+    caret_find_presentation_target,
+    caret_presentation_workbench_new,
+    caret_switch_presentation,
+    caret_accept_host_callback
+}
+use app.llm_caret.workbench.capability_checklist.{
+    CapabilityStatus, CapabilityProbes, capability_row_for
+}
+use app.llm_caret.workbench.gui_layout.{WorkbenchMode}
+use app.llm_caret.workbench.gui_page.{render_workbench_page}
+use app.llm_caret.cs_dashboard.{cs_dashboard_new, cs_handle_command}
+
+fn _running_sessions() -> [SessionView]:
+    val s1 = SessionView(
+        id: SessionId(value: "agent-alpha", generation: 3),
+        label: "Alpha Researcher",
+        provider: "codex",
+        lifecycle: ProcessLifecycle.Running,
+        turn: AgentTurn.Working,
+        transport: Transport.Ready,
+        evidence: CapabilityEvidence.Verified,
+        needs_attention: false
+    )
+    val s2 = SessionView(
+        id: SessionId(value: "agent-beta", generation: 1),
+        label: "Beta Reviewer",
+        provider: "claude",
+        lifecycle: ProcessLifecycle.Running,
+        turn: AgentTurn.WaitingApproval,
+        transport: Transport.Ready,
+        evidence: CapabilityEvidence.Verified,
+        needs_attention: true
+    )
+    [s1, s2]
+
+describe "UI-08 Simple Caret Suite presentation.switch handoff pilot":
+
+    it "switches TUI <-> GUI transactionally while keeping background agents alive and cancelling provisional IME preedit":
+        step("Start Caret workbench on TUI with two running background agents, committed draft, undo history, and active Hangul IME preedit")
+        val sessions = _running_sessions()
+        val selected = sessions[0].id
+        val draft = ComposerDraft(
+            target: selected,
+            mode: InputMode.Message,
+            body: "continue build wave",
+            delivery: Delivery.Draft
+        )
+        val wb0 = caret_presentation_workbench_new(
+            "tui", sessions, selected, draft, "한", ["", "continue "]
+        )
+        val gen0 = wb0.ui_session.presentation_generation
+        expect(gen0).to_equal(1)
+        expect(wb0.ime_preedit).to_equal("한")
+
+        step("Switch from TUI to GUI and verify preedit is cancelled, committed draft/undo survive, terminal modes restore, and background agents stay Running")
+        val targets = caret_presentation_targets(true, true, true, false, false)
+        val gui_target = caret_find_presentation_target(targets, "gui")
+        val (wb1, res1) = caret_switch_presentation(wb0, gui_target, true)
+
+        expect(res1.committed).to_be(true)
+        expect(res1.previous_backend).to_equal("tui")
+        expect(res1.active_backend).to_equal("gui")
+        expect(res1.generation).to_equal(2)
+        expect(res1.ime_cancelled).to_be(true)
+        expect(res1.terminal_restored).to_be(true)
+        expect(res1.preserved_focus_id).to_equal("caret_composer")
+
+        expect(wb1.ime_preedit).to_equal("")
+        expect(wb1.ui_session.ime_preedit_active).to_be(false)
+        expect(wb1.draft.body).to_equal("continue build wave")
+        expect(wb1.undo_history.len()).to_equal(2)
+
+        expect(wb1.sessions.len()).to_equal(2)
+        expect(wb1.sessions[0].lifecycle == ProcessLifecycle.Running).to_be(true)
+        expect(wb1.sessions[0].turn == AgentTurn.Working).to_be(true)
+        expect(same_session(wb1.draft.target, selected)).to_be(true)
+
+        step("Reject stale host callbacks from generation 1 while accepting generation 2")
+        expect(caret_accept_host_callback(wb1, gen0)).to_be(false)
+        expect(caret_accept_host_callback(wb1, res1.generation)).to_be(true)
+
+        step("Switch back from GUI to TUI and verify generation bumps cleanly to 3")
+        val tui_target = caret_find_presentation_target(targets, "tui")
+        val (wb2, res2) = caret_switch_presentation(wb1, tui_target, true)
+        expect(res2.committed).to_be(true)
+        expect(res2.active_backend).to_equal("tui")
+        expect(res2.generation).to_equal(3)
+        expect(wb2.ui_session.terminal_modes_active).to_be(true)
+
+    it "refuses unavailable targets without disturbing host and rolls back cleanly on first-frame failure":
+        val sessions = _running_sessions()
+        val selected = sessions[0].id
+        val draft = ComposerDraft(target: selected, mode: InputMode.Message, body: "keep alive", delivery: Delivery.Draft)
+        val wb0 = caret_presentation_workbench_new("tui", sessions, selected, draft)
+
+        step("Probe headless environment (has_display=false, has_metal=false) and verify GUI/Metal refuse before touching TUI")
+        val headless_targets = caret_presentation_targets(true, false, false, false, false)
+        val no_disp_gui = caret_find_presentation_target(headless_targets, "gui")
+        val (wb_refused, refused_res) = caret_switch_presentation(wb0, no_disp_gui, true)
+        expect(refused_res.committed).to_be(false)
+        expect(refused_res.reason).to_equal("NoDisplay")
+        expect(refused_res.rollback_performed).to_be(false)
+        expect(wb_refused.ui_session.viewport.active_backend).to_equal("tui")
+        expect(wb_refused.ui_session.presentation_generation).to_equal(1)
+
+        val metal_target = caret_find_presentation_target(caret_presentation_targets(true, true, true, false, false), "metal-gui")
+        expect(metal_target.available).to_be(false)
+        expect(metal_target.reason).to_equal("MetalUnavailable")
+
+        step("Simulate first-frame failure on available GUI target and verify transactional rollback to TUI")
+        val avail_gui = caret_find_presentation_target(caret_presentation_targets(true, true, false, false, true), "gui")
+        val (wb_rolled_back, fail_res) = caret_switch_presentation(wb0, avail_gui, false)
+        expect(fail_res.committed).to_be(false)
+        expect(fail_res.reason).to_equal("FirstPresentFailed")
+        expect(fail_res.rollback_performed).to_be(true)
+        expect(wb_rolled_back.ui_session.viewport.active_backend).to_equal("tui")
+        expect(wb_rolled_back.ui_session.presentation_generation).to_equal(1)
+        expect(wb_rolled_back.ui_session.terminal_modes_active).to_be(true)
+        expect(wb_rolled_back.sessions[0].lifecycle == ProcessLifecycle.Running).to_be(true)
+
+    it "exposes presentation.switch across cs dashboard commands, GUI workbench page, and capability checklist":
+        step("Verify /presentation and /presentation.switch commands in cs_dashboard")
+        val d0 = cs_dashboard_new("caret-pilot")
+        val (_d1, list_out) = cs_handle_command(d0, "/presentation list")
+        expect(list_out).to_equal("presentation:list")
+
+        val (d2, sw_gui) = cs_handle_command(d0, "/presentation.switch gui")
+        expect(sw_gui).to_equal("presentation:switch gui")
+        expect(d2.log.len()).to_equal(1)
+
+        val (_d3, sw_metal) = cs_handle_command(d2, "/presentation metal-gui")
+        expect(sw_metal).to_equal("presentation:switch metal_gui")
+
+        val (_d4, bad_target) = cs_handle_command(d2, "/presentation hologram")
+        expect(bad_target).to_contain("unknown presentation target")
+
+        step("Verify GUI workbench HTML exposes View -> Switch presentation hook")
+        val sessions = _running_sessions()
+        val html = render_workbench_page(sessions, sessions[0].id, [], WorkbenchMode.Full)
+        expect(html).to_contain("data-presentation-command='presentation.switch'")
+        expect(html).to_contain("View &rarr; Switch presentation")
+
+        step("Verify capability_checklist presentation_switch row transitions Blocked -> Partial -> Met honestly")
+        val p_none = CapabilityProbes(
+            live_panes: 0, observer_events: 0, ext_manifest_ok: true, ext_views: 5,
+            ext_leftover: 0, trace_view_declared: true, skill_count: 0,
+            loaded_skills: [], requested_skills: [],
+            presentation_targets: [], presentation_handoff_exercised: false
+        )
+        val p_probed = CapabilityProbes(
+            live_panes: 1, observer_events: 1, ext_manifest_ok: true, ext_views: 5,
+            ext_leftover: 0, trace_view_declared: true, skill_count: 0,
+            loaded_skills: [], requested_skills: [],
+            presentation_targets: ["tui", "gui"], presentation_handoff_exercised: false
+        )
+        val p_verified = CapabilityProbes(
+            live_panes: 1, observer_events: 1, ext_manifest_ok: true, ext_views: 5,
+            ext_leftover: 0, trace_view_declared: true, skill_count: 0,
+            loaded_skills: [], requested_skills: [],
+            presentation_targets: ["tui", "gui"], presentation_handoff_exercised: true
+        )
+        expect(capability_row_for(p_none, "presentation_switch").status).to_equal(CapabilityStatus.Blocked)
+        expect(capability_row_for(p_probed, "presentation_switch").status).to_equal(CapabilityStatus.Partial)
+        expect(capability_row_for(p_verified, "presentation_switch").status).to_equal(CapabilityStatus.Met)

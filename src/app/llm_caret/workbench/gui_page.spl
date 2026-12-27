@@ -216,8 +216,9 @@ fn _render_preview_strip(sessions: [SessionView], selected: SessionId) -> text:
 
 fn _render_global_status(status: ConnectionStatus, pending_attention: i64, mode: WorkbenchMode) -> text:
     "<footer id='global-status' class='" + status.css_class + "'" + a11y_attrs("status", "Connection status") + " aria-live='polite' data-workbench-mode='" +
-    workbench_mode_name(mode) + "'>" +
+    workbench_mode_name(mode) + "' data-presentation-command='presentation.switch'>" +
     "<span class='status-indicator'>" + status.icon + " " + status.label + "</span>" +
+    "<span class='status-presentation' data-command='presentation.switch'>View &rarr; Switch presentation</span>" +
     "<span class='status-pending'>Pending approvals: " + pending_attention.to_text() + "</span></footer>"
 
 fn _count_attention(sessions: [SessionView]) -> i64:

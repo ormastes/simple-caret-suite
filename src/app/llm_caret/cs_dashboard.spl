@@ -228,6 +228,7 @@ fn cs_help_text() -> text:
         "/browser <show|use-tab|take-control|return-control|detach-view> <target>  coordinate shared browser tab/control",
         "/caret continue <target>  continue work in Caret for target session/tab",
         "/a2ui [json|html|draft|select|refresh|compose|hotswap|auth]  interact with A2UI host",
+        "/presentation <list|tui|gui|electron|metal-gui>  probe or switch live presentation surface (alias /presentation.switch)",
         "/capabilities    show Caret workbench capability probes",
         "/help            this text",
         "/quit            leave the dashboard",
@@ -504,6 +505,25 @@ fn cs_handle_command(d: CsDashboard, line: text) -> (CsDashboard, text):
         if target_tail == "":
             return (d, "usage: /caret continue <target>")
         return (d, "caret:continue " + target_tail)
+
+    if cmd == "/presentation" or cmd == "/presentation.switch":
+        val p_words = cs_shell_words(trimmed)
+        if p_words.len() <= 1 or p_words[1] == "help":
+            return (d, "usage: /presentation <list|tui|gui|electron|metal-gui>")
+        val p_sub = p_words[1].trim().to_lower()
+        if p_sub == "list":
+            return (d, "presentation:list")
+        val target_raw = if p_sub == "switch":
+            if p_words.len() >= 3: p_words[2].trim().to_lower() else: ""
+        else:
+            p_sub
+        val target_norm = target_raw.replace("-", "_")
+        val valid_targets = ["tui", "gui", "electron", "metal_gui"]
+        if not valid_targets.contains(target_norm):
+            return (d, "unknown presentation target '" + target_raw + "': expected tui|gui|electron|metal-gui")
+        val next = _dash(d, d.manager_status, d.agents, d.selected,
+            _logged(d, "presentation.switch -> " + target_norm))
+        return (next, "presentation:switch " + target_norm)
 
     if cmd == "/orchestrator" or cmd == "/orch":
         var orch_tail = ""
