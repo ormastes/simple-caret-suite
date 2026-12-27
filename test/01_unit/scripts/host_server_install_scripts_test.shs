@@ -13,7 +13,10 @@ CHECK_SCRIPT="${REPO_ROOT}/scripts/setup/check-host-servers.shs"
 for s in "$SCV_SCRIPT" "$ORCH_SCRIPT" "$CS_SCRIPT" "$CHECK_SCRIPT"; do
     sh -n "$s"
 done
-echo "PASS — sh -n syntax checks"
+for s in "$SCV_SCRIPT" "$ORCH_SCRIPT" "$CS_SCRIPT"; do
+    grep -q 'setsid' "$s"
+done
+echo "PASS — sh -n syntax and setsid checks"
 
 TMP_ROOT="$(mktemp -d)"
 cleanup() {

@@ -1,0 +1,429 @@
+#!/bin/sh
+# Fail-closed verifier for SCV Ed25519 signed CI attestations (schema v1).
+#
+# Reads trusted public keys STRICTLY from BASE_SHA:.scv/trusted_ci_keys.sdn,
+# rejects any PR touching policy/workflow/trust files, reads the signed SDN
+# attestation from git note refs/notes/scv-ci-attest on HEAD_SHA, recomputes
+# the exact scv-ci-tree-v1 SHA-256 digest over added/modified files in
+# BASE_SHA..HEAD_SHA, and verifies the pure RFC 8032 Ed25519 signature over
+# SCV_CI_ATTESTATION_DOMAIN_V1 + canonical SDN payload.
+#
+# Outputs lines:
+#   skip_ci=true|false
+#   reason=<code-or-verified_signed_ci_passed>
+#   attestation_id=<hex-or-empty>
+#   signer_key_id=<id-or-empty>
+set -eu
+
+REPO_DIR="."
+BASE_SHA=""
+HEAD_SHA=""
+HEAD_BRANCH=""
+EXPECTED_REPO="simple-caret-suite"
+POLICY_VERSION="pol-v1"
+NOTES_REF="refs/notes/scv-ci-attest"
+NOW_OVERRIDE=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repo-dir) REPO_DIR="$2"; shift 2 ;;
+        --base) BASE_SHA="$2"; shift 2 ;;
+        --head) HEAD_SHA="$2"; shift 2 ;;
+        --branch) HEAD_BRANCH="$2"; shift 2 ;;
+        --repository) EXPECTED_REPO="$2"; shift 2 ;;
+        --policy-version) POLICY_VERSION="$2"; shift 2 ;;
+        --notes-ref) NOTES_REF="$2"; shift 2 ;;
+        --now) NOW_OVERRIDE="$2"; shift 2 ;;
+        *)
+            printf 'skip_ci=false\nreason=SCV_CI_ATTEST_INVALID_ARGS\nattestation_id=\nsigner_key_id=\n'
+            exit 0
+            ;;
+    esac
+done
+
+exec python3 - "$REPO_DIR" "$BASE_SHA" "$HEAD_SHA" "$HEAD_BRANCH" "$EXPECTED_REPO" "$POLICY_VERSION" "$NOTES_REF" "$NOW_OVERRIDE" <<'PYEOF'
+import hashlib
+import re
+import subprocess
+import sys
+import time
+
+DOMAIN = "SCV_CI_ATTESTATION_SIGNATURE_V1\n"
+SKIP_CLAIM = "scv_signed_ci_passed_v1"
+POLICY_FILES = {
+    ".github/workflows/ci.yml",
+    ".scv/trusted_ci_keys.sdn",
+    "scripts/ci/verify-scv-attestation.shs",
+}
+
+repo_dir, base_sha, head_sha, head_branch, expected_repo, policy_version, notes_ref, now_override = sys.argv[1:9]
+
+
+def emit(skip: bool, reason: str, att_id: str = "", key_id: str = ""):
+    print(f"skip_ci={'true' if skip else 'false'}")
+    print(f"reason={reason}")
+    print(f"attestation_id={att_id}")
+    print(f"signer_key_id={key_id}")
+    sys.exit(0)
+
+
+def git(*args, text=True):
+    return subprocess.run(
+        ["git", "-C", repo_dir, *args],
+        capture_output=True,
+        text=text,
+    )
+
+
+def _sdn_all_safe(s: str) -> bool:
+    for b in s.encode("utf-8"):
+        ok = (
+            (97 <= b <= 122)
+            or (65 <= b <= 90)
+            or (48 <= b <= 57)
+            or b in (95, 46, 45, 47)
+        )
+        if not ok:
+            return False
+    return True
+
+
+def _sdn_is_int(s: str) -> bool:
+    if not s:
+        return False
+    i = 1 if s[0] == "-" else 0
+    if i >= len(s):
+        return False
+    return all("0" <= ch <= "9" for ch in s[i:])
+
+
+def _sdn_is_float(s: str) -> bool:
+    return bool(re.fullmatch(r"-?\d+\.\d+(?:[eE][+-]?\d+)?|-?\d+[eE][+-]?\d+", s))
+
+
+def _sdn_escape(s: str) -> str:
+    return (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+        .replace("\r", "\\r")
+    )
+
+
+def _sdn_enc_str(s: str) -> str:
+    if s not in ("", "null", "true", "false") and not _sdn_is_int(s) and not _sdn_is_float(s) and _sdn_all_safe(s):
+        return s
+    return '"' + _sdn_escape(s) + '"'
+
+
+def _sdn_enc_val(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return _sdn_enc_str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_sdn_enc_val(x) for x in v) + "]"
+    if isinstance(v, dict):
+        parts = []
+        for k in sorted(v.keys()):
+            ek = k if k and _sdn_all_safe(k) else '"' + _sdn_escape(k) + '"'
+            parts.append(f"{ek}: {_sdn_enc_val(v[k])}")
+        return "{" + ", ".join(parts) + "}"
+    raise ValueError("unsupported sdn value type")
+
+
+def _parse_sdn_obj(src: str):
+    """Minimal strict parser for flat canonical SDN objects & trusted_keys list."""
+    src = src.strip()
+    if not (src.startswith("{") and src.endswith("}")):
+        raise ValueError("SCV_CI_ATTEST_ENCODING")
+    idx = 0
+    n = len(src)
+
+    def skip_ws():
+        nonlocal idx
+        while idx < n and src[idx] in " \t\r\n":
+            idx += 1
+
+    def parse_string():
+        nonlocal idx
+        assert src[idx] == '"'
+        idx += 1
+        out = []
+        while idx < n:
+            ch = src[idx]
+            idx += 1
+            if ch == '"':
+                return "".join(out)
+            if ch == "\\":
+                if idx >= n:
+                    raise ValueError("SCV_CI_ATTEST_ENCODING")
+                esc = src[idx]
+                idx += 1
+                if esc == "n":
+                    out.append("\n")
+                elif esc == "t":
+                    out.append("\t")
+                elif esc == "r":
+                    out.append("\r")
+                elif esc in ('"', "\\"):
+                    out.append(esc)
+                else:
+                    raise ValueError("SCV_CI_ATTEST_ENCODING")
+            else:
+                out.append(ch)
+        raise ValueError("SCV_CI_ATTEST_ENCODING")
+
+    def parse_bare():
+        nonlocal idx
+        start = idx
+        while idx < n and src[idx] not in ",}] \t\r\n:":
+            idx += 1
+        tok = src[start:idx]
+        if not tok:
+            raise ValueError("SCV_CI_ATTEST_ENCODING")
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if tok == "null":
+            return None
+        if _sdn_is_int(tok):
+            return int(tok)
+        return tok
+
+    def parse_val():
+        skip_ws()
+        if idx >= n:
+            raise ValueError("SCV_CI_ATTEST_ENCODING")
+        ch = src[idx]
+        if ch == "{":
+            return parse_dict()
+        if ch == "[":
+            return parse_list()
+        if ch == '"':
+            return parse_string()
+        return parse_bare()
+
+    def parse_list():
+        nonlocal idx
+        assert src[idx] == "["
+        idx += 1
+        out = []
+        skip_ws()
+        if idx < n and src[idx] == "]":
+            idx += 1
+            return out
+        while True:
+            out.append(parse_val())
+            skip_ws()
+            if idx >= n:
+                raise ValueError("SCV_CI_ATTEST_ENCODING")
+            if src[idx] == ",":
+                idx += 1
+                continue
+            if src[idx] == "]":
+                idx += 1
+                return out
+            raise ValueError("SCV_CI_ATTEST_ENCODING")
+
+    def parse_dict():
+        nonlocal idx
+        assert src[idx] == "{"
+        idx += 1
+        out = {}
+        skip_ws()
+        if idx < n and src[idx] == "}":
+            idx += 1
+            return out
+        while True:
+            skip_ws()
+            if idx < n and src[idx] == '"':
+                key = parse_string()
+            else:
+                start = idx
+                while idx < n and src[idx] not in ": \t\r\n":
+                    idx += 1
+                key = src[start:idx]
+            if not key or key in out:
+                raise ValueError("SCV_CI_ATTEST_ENCODING")
+            skip_ws()
+            if idx >= n or src[idx] != ":":
+                raise ValueError("SCV_CI_ATTEST_ENCODING")
+            idx += 1
+            out[key] = parse_val()
+            skip_ws()
+            if idx >= n:
+                raise ValueError("SCV_CI_ATTEST_ENCODING")
+            if src[idx] == ",":
+                idx += 1
+                continue
+            if src[idx] == "}":
+                idx += 1
+                return out
+            raise ValueError("SCV_CI_ATTEST_ENCODING")
+
+    val = parse_dict()
+    skip_ws()
+    if idx != n:
+        raise ValueError("SCV_CI_ATTEST_ENCODING")
+    return val
+
+
+def main():
+    if not re.fullmatch(r"[0-9a-f]{40}", base_sha or "") or not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+        emit(False, "SCV_CI_ATTEST_INVALID_SHAS")
+    if not head_branch:
+        emit(False, "SCV_CI_ATTEST_MISSING_BRANCH")
+    target_branch = head_branch if head_branch.startswith("refs/heads/") else f"refs/heads/{head_branch}"
+
+    now = int(now_override) if now_override else int(time.time())
+
+    # 1. Policy/workflow/trust files touched -> ALWAYS fail closed to full CI
+    diff_all = git("diff", "--name-only", base_sha, head_sha)
+    if diff_all.returncode != 0:
+        emit(False, "SCV_CI_ATTEST_DIFF_FAILED")
+    changed = [line.strip() for line in diff_all.stdout.splitlines() if line.strip()]
+    for path in changed:
+        if path in POLICY_FILES:
+            emit(False, "SCV_CI_ATTEST_POLICY_TOUCHED")
+
+    # Reject deletions/renames/copies for tree-v1 parity (fail closed)
+    diff_status = git("diff", "--name-status", base_sha, head_sha)
+    if diff_status.returncode != 0:
+        emit(False, "SCV_CI_ATTEST_DIFF_FAILED")
+    am_paths = []
+    for line in diff_status.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("\t")
+        st = parts[0]
+        if st in ("A", "M") and len(parts) == 2:
+            am_paths.append(parts[1])
+        else:
+            emit(False, "SCV_CI_ATTEST_UNSUPPORTED_DIFF_KIND")
+    if not am_paths:
+        emit(False, "SCV_CI_ATTEST_EMPTY_DIFF")
+
+    # 2. Load trusted public keys strictly from BASE_SHA
+    tk_proc = git("show", f"{base_sha}:.scv/trusted_ci_keys.sdn")
+    if tk_proc.returncode != 0 or not tk_proc.stdout.strip():
+        emit(False, "SCV_CI_ATTEST_TRUSTED_KEYS_MISSING")
+    try:
+        tk_doc = _parse_sdn_obj(tk_proc.stdout)
+        if tk_doc.get("version") != 1 or tk_doc.get("record_type") != "scv_ci_trusted_keys":
+            emit(False, "SCV_CI_ATTEST_TRUSTED_KEYS_INVALID")
+        trusted = {}
+        for entry in tk_doc.get("keys", []):
+            kid = entry.get("key_id", "")
+            phex = entry.get("public_key_hex", "")
+            if not kid or not re.fullmatch(r"[0-9a-f]{64}", phex) or kid in trusted:
+                emit(False, "SCV_CI_ATTEST_TRUSTED_KEYS_INVALID")
+            trusted[kid] = phex
+    except Exception:
+        emit(False, "SCV_CI_ATTEST_TRUSTED_KEYS_INVALID")
+
+    # 3. Load signed attestation SDN from git note on HEAD_SHA
+    note_proc = git("notes", f"--ref={notes_ref}", "show", head_sha)
+    if note_proc.returncode != 0 or not note_proc.stdout.strip():
+        emit(False, "SCV_CI_ATTEST_MISSING")
+    try:
+        att = _parse_sdn_obj(note_proc.stdout)
+    except Exception:
+        emit(False, "SCV_CI_ATTEST_FORMAT_INVALID")
+
+    att_id = str(att.get("attestation_id", ""))
+    signer_kid = str(att.get("signer_key_id", ""))
+    signer_pub = str(att.get("signer_public_key_hex", ""))
+    sig_hex = str(att.get("signature_hex", ""))
+
+    if att.get("version") != 1 or att.get("record_type") != "scv_ci_signed_attestation" or att.get("publication") != "not_acceptance":
+        emit(False, "SCV_CI_ATTEST_FORMAT_INVALID", att_id, signer_kid)
+    if att.get("ci_result") != "passed" or att.get("skip_ci_claim") != SKIP_CLAIM:
+        emit(False, "SCV_CI_ATTEST_CI_NOT_PASSED", att_id, signer_kid)
+    if att.get("repository_id") != expected_repo:
+        emit(False, "SCV_CI_ATTEST_REPO_MISMATCH", att_id, signer_kid)
+    if att.get("target_branch") != target_branch:
+        emit(False, "SCV_CI_ATTEST_BRANCH_MISMATCH", att_id, signer_kid)
+    if att.get("pinned_base") != base_sha:
+        emit(False, "SCV_CI_ATTEST_BASE_MISMATCH", att_id, signer_kid)
+    if att.get("candidate_id") != head_sha:
+        emit(False, "SCV_CI_ATTEST_CANDIDATE_MISMATCH", att_id, signer_kid)
+    if att.get("policy_version") != policy_version:
+        emit(False, "SCV_CI_ATTEST_POLICY_MISMATCH", att_id, signer_kid)
+
+    issued_at = att.get("issued_at", -1)
+    expires_at = att.get("expires_at", -1)
+    if not isinstance(issued_at, int) or not isinstance(expires_at, int) or issued_at < 0 or expires_at <= issued_at or now < issued_at or now >= expires_at:
+        emit(False, "SCV_CI_ATTEST_STALE", att_id, signer_kid)
+
+    # 4. Recompute exact scv-ci-tree-v1 SHA-256 digest over HEAD_SHA blobs
+    acc = bytearray(b"scv-ci-tree-v1\n")
+    for rel in sorted(am_paths):
+        blob = git("show", f"{head_sha}:{rel}", text=False)
+        if blob.returncode != 0:
+            emit(False, "SCV_CI_ATTEST_BLOB_MISSING", att_id, signer_kid)
+        pbytes = rel.encode("utf-8")
+        cbytes = blob.stdout
+        acc.extend(f"{len(pbytes)}:".encode("ascii"))
+        acc.extend(pbytes)
+        acc.extend(f":{len(cbytes)}:".encode("ascii"))
+        acc.extend(cbytes)
+        acc.append(10)
+    computed_tree = hashlib.sha256(acc).hexdigest()
+    if att.get("tree_sha256") != computed_tree:
+        emit(False, "SCV_CI_ATTEST_TREE_MISMATCH", att_id, signer_kid)
+
+    # 5. Verify trusted Ed25519 key + attestation_id + signature
+    if signer_kid not in trusted or trusted[signer_kid] != signer_pub:
+        emit(False, "SCV_CI_ATTEST_UNTRUSTED_KEY", att_id, signer_kid)
+    if not re.fullmatch(r"[0-9a-f]{64}", att_id) or not re.fullmatch(r"[0-9a-f]{128}", sig_hex):
+        emit(False, "SCV_CI_ATTEST_INVALID_SIGNATURE", att_id, signer_kid)
+
+    payload_dict = {
+        "version": att["version"],
+        "record_type": "scv_ci_signed_attestation_payload",
+        "signer_key_id": att["signer_key_id"],
+        "signer_public_key_hex": att["signer_public_key_hex"],
+        "intake_id": att["intake_id"],
+        "operation_id": att["operation_id"],
+        "repository_id": att["repository_id"],
+        "target_branch": att["target_branch"],
+        "pinned_base": att["pinned_base"],
+        "tree_sha256": att["tree_sha256"],
+        "candidate_id": att["candidate_id"],
+        "ci_run_id": att["ci_run_id"],
+        "ci_evidence_sha256": att["ci_evidence_sha256"],
+        "policy_version": att["policy_version"],
+        "toolchain": att["toolchain"],
+        "image_digest": att["image_digest"],
+        "ci_result": att["ci_result"],
+        "skip_ci_claim": att["skip_ci_claim"],
+        "issued_at": att["issued_at"],
+        "expires_at": att["expires_at"],
+        "publication": att["publication"],
+    }
+    payload_bytes = (DOMAIN + _sdn_enc_val(payload_dict)).encode("utf-8")
+    if hashlib.sha256(payload_bytes).hexdigest() != att_id:
+        emit(False, "SCV_CI_ATTEST_INVALID_SIGNATURE", att_id, signer_kid)
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except Exception:
+        emit(False, "SCV_CI_ATTEST_NO_CRYPTO", att_id, signer_kid)
+
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(trusted[signer_kid]))
+        pub.verify(bytes.fromhex(sig_hex), payload_bytes)
+    except Exception:
+        emit(False, "SCV_CI_ATTEST_INVALID_SIGNATURE", att_id, signer_kid)
+
+    emit(True, "verified_signed_ci_passed", att_id, signer_kid)
+
+
+main()
+PYEOF

@@ -453,7 +453,11 @@ pidfile_start_one() {
             # shellcheck disable=SC1090
             . "$TOKEN_ENV"
             set +a
-            nohup "$CURRENT_LINK" gateway serve --config "$READ_CFG" --development-loopback --reason "local-host-scv-read-gateway-release-1-0-0" >> "$log" 2>&1 &
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$CURRENT_LINK" gateway serve --config "$READ_CFG" --development-loopback --reason "local-host-scv-read-gateway-release-1-0-0" </dev/null >> "$log" 2>&1 &
+            else
+                nohup "$CURRENT_LINK" gateway serve --config "$READ_CFG" --development-loopback --reason "local-host-scv-read-gateway-release-1-0-0" </dev/null >> "$log" 2>&1 &
+            fi
             echo $! > "$pf"
         )
     else
@@ -464,7 +468,11 @@ pidfile_start_one() {
             # shellcheck disable=SC1090
             . "$TOKEN_ENV"
             set +a
-            nohup "$RUN_PUBLISH_SCRIPT" >> "$log" 2>&1 &
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$RUN_PUBLISH_SCRIPT" </dev/null >> "$log" 2>&1 &
+            else
+                nohup "$RUN_PUBLISH_SCRIPT" </dev/null >> "$log" 2>&1 &
+            fi
             echo $! > "$pf"
         )
     fi

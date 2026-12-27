@@ -536,6 +536,20 @@ fn _ci_handle_sign_attestation_v1(config: ScvGatewayConfigV1,
             if reason == "SCV_CI_NOT_FOUND":
                 return _ci_http_error_v1(HttpStatus.NotFound, "gateway_ci_run_not_found")
             return _ci_http_error_v1(HttpStatus.BadRequest, "gateway_ci_sign_rejected")
+    # Idempotent retry: return the existing signed attestation if it matches
+    # the exact intake/run/signer tuple and has not expired.
+    match scv_ci_attestation_load_v1(policy.outbox_root, scope, operation_id):
+        case Ok(existing):
+            if (existing.intake_id == intake.intake_id and
+                existing.ci_run_id == ci_run.run_id and
+                existing.signer_key_id == signer.key_id and
+                existing.tree_sha256 == intake.tree_sha256 and
+                existing.candidate_id == intake.candidate_id and
+                existing.expires_at > now):
+                match scv_ci_attestation_encode_v1(existing):
+                    case Ok(body): return _ci_http_sdn_v1(HttpStatus.Ok, body)
+                    case Err(_): ()
+        case Err(_): ()
     val att = match scv_ci_attestation_sign_v1(intake, ci_run, signer.key_id,
             signer.seed_hex, now, expires_at):
         case Ok(v): v

@@ -1,0 +1,152 @@
+#!/bin/sh
+# Unit tests for scripts/ci/verify-scv-attestation.shs (fail-closed Ed25519).
+set -eu
+
+REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+VERIFIER="${REPO_ROOT}/scripts/ci/verify-scv-attestation.shs"
+sh -n "$VERIFIER"
+
+TMP_ROOT="$(mktemp -d)"
+cleanup() { rm -rf "$TMP_ROOT"; }
+trap cleanup EXIT
+
+python3 - "$TMP_ROOT" "$VERIFIER" <<'PYEOF'
+import hashlib, os, subprocess, sys
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives import serialization
+
+tmp_root, verifier = sys.argv[1:3]
+repo = os.path.join(tmp_root, "repo")
+os.makedirs(os.path.join(repo, ".scv"))
+os.makedirs(os.path.join(repo, ".github", "workflows"))
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+priv = Ed25519PrivateKey.generate()
+pub_hex = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+kid = "test-scv-key-1"
+
+git("init", "-b", "main")
+git("config", "user.name", "Test")
+git("config", "user.email", "test@local")
+with open(os.path.join(repo, ".scv", "trusted_ci_keys.sdn"), "w") as f:
+    f.write(f"{{keys: [{{key_id: {kid}, public_key_hex: {pub_hex}}}], record_type: scv_ci_trusted_keys, version: 1}}\n")
+with open(os.path.join(repo, "README.md"), "w") as f:
+    f.write("base\n")
+git("add", "-A")
+git("commit", "-m", "base")
+base_sha = git("rev-parse", "HEAD")
+
+# Canonical SDN encoder matching verify-scv-attestation.shs
+def enc_val(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        import re
+        safe = bool(v) and v not in ("null", "true", "false") and not re.fullmatch(r"-?\d+", v) and all(
+            c.isalnum() or c in "_.-/" for c in v
+        )
+        return v if safe else '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{k}: {enc_val(v[k])}" for k in sorted(v.keys())) + "}"
+    raise ValueError(type(v))
+
+def sign_att(head_sha, branch, tree_sha, tamper_sig=False):
+    payload = {
+        "version": 1,
+        "record_type": "scv_ci_signed_attestation_payload",
+        "signer_key_id": kid,
+        "signer_public_key_hex": pub_hex,
+        "intake_id": "a" * 64,
+        "operation_id": "op-test-1",
+        "repository_id": "simple-caret-suite",
+        "target_branch": branch,
+        "pinned_base": base_sha,
+        "tree_sha256": tree_sha,
+        "candidate_id": head_sha,
+        "ci_run_id": "b" * 64,
+        "ci_evidence_sha256": "c" * 64,
+        "policy_version": "pol-v1",
+        "toolchain": "simple-1.0.0-rc.1",
+        "image_digest": "sha256:test",
+        "ci_result": "passed",
+        "skip_ci_claim": "scv_signed_ci_passed_v1",
+        "issued_at": 1700000000,
+        "expires_at": 1700003600,
+        "publication": "not_acceptance",
+    }
+    pbytes = ("SCV_CI_ATTESTATION_SIGNATURE_V1\n" + enc_val(payload)).encode("utf-8")
+    att_id = hashlib.sha256(pbytes).hexdigest()
+    sig_hex = priv.sign(pbytes).hex()
+    if tamper_sig:
+        sig_hex = ("0" if sig_hex[0] != "0" else "1") + sig_hex[1:]
+    full = dict(payload)
+    full["record_type"] = "scv_ci_signed_attestation"
+    full["attestation_id"] = att_id
+    full["signature_hex"] = sig_hex
+    return enc_val(full) + "\n"
+
+def run_verify(head_sha, branch):
+    out = subprocess.check_output([
+        "sh", verifier,
+        "--repo-dir", repo,
+        "--base", base_sha,
+        "--head", head_sha,
+        "--branch", branch,
+        "--repository", "simple-caret-suite",
+        "--policy-version", "pol-v1",
+        "--now", "1700000100",
+    ], text=True)
+    return dict(l.split("=", 1) for l in out.strip().splitlines())
+
+# 1. Valid candidate commit with matching Ed25519 note -> skip_ci=true
+git("checkout", "-q", "-b", "work/ok")
+hello_path = "hello.spl"
+hello_bytes = b'print "ok"\n'
+with open(os.path.join(repo, hello_path), "wb") as f:
+    f.write(hello_bytes)
+git("add", hello_path)
+git("commit", "-q", "-m", "add hello")
+head_ok = git("rev-parse", "HEAD")
+tree_ok = hashlib.sha256(
+    b"scv-ci-tree-v1\n" + f"{len(hello_path)}:{hello_path}:{len(hello_bytes)}:".encode() + hello_bytes + b"\n"
+).hexdigest()
+att_path = os.path.join(tmp_root, "att.sdn")
+with open(att_path, "w") as f:
+    f.write(sign_att(head_ok, "refs/heads/work/ok", tree_ok))
+git("notes", "--ref=scv-ci-attest", "add", "-f", "-F", att_path, head_ok)
+res = run_verify(head_ok, "work/ok")
+assert res["skip_ci"] == "true" and res["reason"] == "verified_signed_ci_passed", res
+print("PASS — valid Ed25519 attestation -> skip_ci=true")
+
+# 2. Tampered tree digest -> SCV_CI_ATTEST_TREE_MISMATCH
+with open(att_path, "w") as f:
+    f.write(sign_att(head_ok, "refs/heads/work/ok", "f" * 64))
+git("notes", "--ref=scv-ci-attest", "add", "-f", "-F", att_path, head_ok)
+res = run_verify(head_ok, "work/ok")
+assert res["skip_ci"] == "false" and res["reason"] == "SCV_CI_ATTEST_TREE_MISMATCH", res
+print("PASS — tampered tree digest -> SCV_CI_ATTEST_TREE_MISMATCH")
+
+# 3. Tampered signature -> SCV_CI_ATTEST_INVALID_SIGNATURE
+with open(att_path, "w") as f:
+    f.write(sign_att(head_ok, "refs/heads/work/ok", tree_ok, tamper_sig=True))
+git("notes", "--ref=scv-ci-attest", "add", "-f", "-F", att_path, head_ok)
+res = run_verify(head_ok, "work/ok")
+assert res["skip_ci"] == "false" and res["reason"] == "SCV_CI_ATTEST_INVALID_SIGNATURE", res
+print("PASS — tampered signature -> SCV_CI_ATTEST_INVALID_SIGNATURE")
+
+# 4. Policy file touched -> SCV_CI_ATTEST_POLICY_TOUCHED
+git("checkout", "-q", "-b", "work/policy", base_sha)
+with open(os.path.join(repo, ".scv", "trusted_ci_keys.sdn"), "a") as f:
+    f.write("\n")
+git("add", ".scv/trusted_ci_keys.sdn")
+git("commit", "-q", "-m", "touch policy")
+head_pol = git("rev-parse", "HEAD")
+res = run_verify(head_pol, "work/policy")
+assert res["skip_ci"] == "false" and res["reason"] == "SCV_CI_ATTEST_POLICY_TOUCHED", res
+print("PASS — policy file touched -> SCV_CI_ATTEST_POLICY_TOUCHED")
+print("ALL_VERIFY_SCV_ATTESTATION_TESTS_PASS")
+PYEOF

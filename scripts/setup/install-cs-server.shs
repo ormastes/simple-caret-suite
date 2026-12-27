@@ -314,7 +314,11 @@ pidfile_start() {
         # shellcheck disable=SC1090
         . "$SERVER_ENV"
         set +a
-        nohup "$CURRENT_LINK" --plaintext-development --host="${CS_HOST}" --port="${CS_PORT}" --state-dir="${CS_STATE_DIR}" --admin-token-env=CS_ADMIN_TOKEN >> "$log" 2>&1 &
+        if command -v setsid >/dev/null 2>&1; then
+            setsid "$CURRENT_LINK" --plaintext-development --host="${CS_HOST}" --port="${CS_PORT}" --state-dir="${CS_STATE_DIR}" --admin-token-env=CS_ADMIN_TOKEN </dev/null >> "$log" 2>&1 &
+        else
+            nohup "$CURRENT_LINK" --plaintext-development --host="${CS_HOST}" --port="${CS_PORT}" --state-dir="${CS_STATE_DIR}" --admin-token-env=CS_ADMIN_TOKEN </dev/null >> "$log" 2>&1 &
+        fi
         echo $! > "$pf"
     )
 }
