@@ -130,6 +130,9 @@ describe "CS server local-LLM bridge and CS client":
         val bad_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "")
         expect(cs_client_health_v1(bad_cfg, _cs_server_transport_authed).is_err()).to_equal(true)
 
+        val remote_plain_cfg = CsClientConfigV1(cs_server_url: "http://remote.example:8317", bearer_token: "secret-tok-1234")
+        expect(cs_client_health_v1(remote_plain_cfg, _cs_server_transport_authed).unwrap_err()).to_contain("cs-client-insecure-remote-http-refused")
+
         val good_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "test-token")
         expect(cs_client_health_v1(good_cfg, _cs_server_transport_authed).unwrap()).to_contain("llm_caret")
         val models = cs_client_models_v1(good_cfg, _cs_server_transport_authed).unwrap()

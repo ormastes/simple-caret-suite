@@ -1,0 +1,225 @@
+# @cover src/app/llm_caret/cs_client_hardening_v1.spl 80%
+# @cover src/app/llm_caret/loopback_http_v1.spl 80%
+# @cover src/app/llm_caret/cs_client_v1.spl 80%
+# @cover src/app/llm_caret/agy_cli.spl 80%
+"""
+## Purpose and audience
+Unit verification for CS client security and reliability hardening:
+- Constant-time comparison (`cs_client_ct_eq_v1`)
+- Base URL and loopback-only URL validation (blocks remote plaintext HTTP, userinfo, schemes, ports, CRLF)
+- CRLF header injection prevention across `cs_client_v1` (transport never invoked on invalid input)
+- Path-segment, query-value, setup-route, and event-format validation
+- Raw JSON injection prevention on `cs_client_server_action_v1`
+- Secret redaction, bounded error length, and response size caps
+- `loopback_http_v1` request-line and header anti-smuggling checks (`400`, `413`, `431`, `501`)
+- CLI executable and environment pair validation for `agy_cli`
+Audience: Caret Suite engineers and security reviewers.
+"""
+
+use std.spec.{describe, it, expect}
+use app.llm_caret.openai_compat.{CompatRequest}
+use app.llm_caret.cs_client_hardening_v1.{
+    cs_client_ct_eq_v1,
+    cs_client_validate_base_url_v1,
+    cs_client_validate_loopback_url_v1,
+    cs_client_validate_path_segment_v1,
+    cs_client_validate_query_value_v1,
+    cs_client_validate_setup_route_v1,
+    cs_client_validate_event_format_v1,
+    cs_client_validate_http_method_v1,
+    cs_client_validate_control_path_v1,
+    cs_client_parse_http_status_v1,
+    cs_client_clamp_timeout_ms_v1,
+    cs_client_clamp_max_response_bytes_v1,
+    cs_client_redact_secret_v1,
+    cs_client_json_escape_v1,
+    cs_client_validate_cli_exe_v1,
+    cs_client_validate_env_pairs_v1
+}
+use app.llm_caret.loopback_http_v1.{
+    loopback_http_parse_request_line_v1,
+    loopback_http_parse_headers_v1
+}
+use app.llm_caret.cs_client_v1.{
+    CsClientConfigV1,
+    cs_client_health_v1,
+    cs_client_chat_via_server_v1,
+    cs_client_chat_with_idempotency_v1,
+    cs_client_account_usage_v1,
+    cs_client_revoke_access_v1,
+    cs_client_start_account_login_v1,
+    cs_client_logout_account_v1,
+    cs_client_claim_approval_v1,
+    cs_client_setup_page_v1,
+    cs_client_server_action_v1,
+    cs_client_slang_capabilities_v1,
+    cs_client_get_operation_v1,
+    cs_client_get_events_v1,
+    cs_client_resume_session_v1,
+    cs_client_cancel_session_v1
+}
+use app.llm_caret.agy_cli.{agy_cli_host_runner, complete_agy_process}
+
+var _CALLED_TRANSPORT: bool = false
+var _LAST_BODY: text = ""
+
+fn _recording_ok_transport(req: CompatRequest) -> (i64, text, text):
+    _CALLED_TRANSPORT = true
+    _LAST_BODY = req.body
+    (200, "{\"ok\":true}", "")
+
+fn _oversize_transport(req: CompatRequest) -> (i64, text, text):
+    _CALLED_TRANSPORT = true
+    var big = ""
+    var i: i64 = 0
+    while i < 2048:
+        big = big + "x"
+        i = i + 1
+    (200, big, "")
+
+fn _leak_err_transport(req: CompatRequest) -> (i64, text, text):
+    (401, "rejected token super-secret-9999 and Authorization: Bearer another-secret-8888", "")
+
+describe "cs_client_hardening_v1 primitives":
+    it "compares secrets in constant time":
+        expect(cs_client_ct_eq_v1("abc123", "abc123")).to_equal(true)
+        expect(cs_client_ct_eq_v1("abc123", "abc124")).to_equal(false)
+        expect(cs_client_ct_eq_v1("abc123", "abc12")).to_equal(false)
+        expect(cs_client_ct_eq_v1("", "")).to_equal(true)
+
+    it "validates base URLs and loopback-only URLs":
+        expect(cs_client_validate_base_url_v1("http://127.0.0.1:8317/").unwrap()).to_equal("http://127.0.0.1:8317")
+        expect(cs_client_validate_base_url_v1("http://localhost:8317").is_ok()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("http://[::1]:8317").is_ok()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("https://cs.example.com:8443/").unwrap()).to_equal("https://cs.example.com:8443")
+        expect(cs_client_validate_base_url_v1("http://attacker.example:8317").is_err()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("http://attacker.example:8317", true).is_ok()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("file:///etc/passwd").is_err()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("http://user@127.0.0.1:8317").is_err()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("http://127.0.0.1:99999").is_err()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("http://127.0.0.1:8317/a?x=1").is_err()).to_equal(true)
+        expect(cs_client_validate_base_url_v1("http://127.0.0.1:8317\r\nX-Evil: 1").is_err()).to_equal(true)
+        expect(cs_client_validate_loopback_url_v1("https://example.com:8443").is_err()).to_equal(true)
+        expect(cs_client_validate_loopback_url_v1("http://127.0.0.1:8721").is_ok()).to_equal(true)
+
+    it "validates path segments, queries, setup routes, event formats, and HTTP status lines":
+        expect(cs_client_validate_path_segment_v1("id", "srv-1_ok:2").is_ok()).to_equal(true)
+        expect(cs_client_validate_path_segment_v1("id", "../admin").is_err()).to_equal(true)
+        expect(cs_client_validate_path_segment_v1("id", ".hidden").is_err()).to_equal(true)
+        expect(cs_client_validate_query_value_v1("sub_id", "").unwrap()).to_equal("")
+        expect(cs_client_validate_query_value_v1("sub_id", "a&b=c").is_err()).to_equal(true)
+        expect(cs_client_validate_setup_route_v1("").unwrap()).to_equal("/setup")
+        expect(cs_client_validate_setup_route_v1("/").is_ok()).to_equal(true)
+        expect(cs_client_validate_setup_route_v1("/setup").is_ok()).to_equal(true)
+        expect(cs_client_validate_setup_route_v1("/setup/accounts").is_ok()).to_equal(true)
+        expect(cs_client_validate_setup_route_v1("//evil.com").is_err()).to_equal(true)
+        expect(cs_client_validate_setup_route_v1("/../v1/access").is_err()).to_equal(true)
+        expect(cs_client_validate_setup_route_v1("/setup@evil.com").is_err()).to_equal(true)
+        expect(cs_client_validate_event_format_v1("SSE").unwrap()).to_equal("sse")
+        expect(cs_client_validate_event_format_v1("xml&foo=bar").is_err()).to_equal(true)
+        expect(cs_client_validate_http_method_v1("POST").unwrap()).to_equal("POST")
+        expect(cs_client_validate_http_method_v1("GET\r\n").is_err()).to_equal(true)
+        expect(cs_client_validate_control_path_v1("/api/ready").is_ok()).to_equal(true)
+        expect(cs_client_validate_control_path_v1("/api/../x").is_err()).to_equal(true)
+        expect(cs_client_parse_http_status_v1("HTTP/1.1 200 OK\r\n").unwrap()).to_equal(200)
+        expect(cs_client_parse_http_status_v1("HTTP/1.0 401 Unauthorized").unwrap()).to_equal(401)
+        expect(cs_client_parse_http_status_v1("HTTP/1.1 999 Bad").is_err()).to_equal(true)
+        expect(cs_client_clamp_timeout_ms_v1(0)).to_equal(30000)
+        expect(cs_client_clamp_timeout_ms_v1(10)).to_equal(1000)
+        expect(cs_client_clamp_timeout_ms_v1(9999999)).to_equal(300000)
+        expect(cs_client_clamp_max_response_bytes_v1(0)).to_equal(4194304)
+        expect(cs_client_clamp_max_response_bytes_v1(16)).to_equal(1024)
+        expect(cs_client_clamp_max_response_bytes_v1(999999999)).to_equal(16777216)
+
+    it "redacts secrets, truncates error details, and escapes JSON":
+        var long_err = "Bearer tok-abc123 "
+        var i: i64 = 0
+        while i < 700:
+            long_err = long_err + "a"
+            i = i + 1
+        val redacted = cs_client_redact_secret_v1(long_err, "super-secret-9999")
+        expect(redacted).to_contain("Bearer [REDACTED]")
+        expect(redacted).to_end_with("...(truncated)")
+        expect(cs_client_redact_secret_v1("fail super-secret-9999\r\n", "super-secret-9999")).to_equal("fail [REDACTED]")
+        expect(cs_client_json_escape_v1("a\"b\\c\nd")).to_equal("a\\\"b\\\\c\\nd")
+
+    it "validates CLI executable names and env pairs":
+        expect(cs_client_validate_cli_exe_v1("agy").is_ok()).to_equal(true)
+        expect(cs_client_validate_cli_exe_v1("-u").is_err()).to_equal(true)
+        expect(cs_client_validate_cli_exe_v1("--unset").is_err()).to_equal(true)
+        expect(cs_client_validate_cli_exe_v1("FOO=bar").is_err()).to_equal(true)
+        expect(cs_client_validate_env_pairs_v1(["HOME=/tmp/iso", "CARET_SUBSCRIPTION_ID=agy-1"]).is_ok()).to_equal(true)
+        expect(cs_client_validate_env_pairs_v1(["-X=1"]).is_err()).to_equal(true)
+        expect(cs_client_validate_env_pairs_v1(["noequals"]).is_err()).to_equal(true)
+        expect(cs_client_validate_env_pairs_v1(["A=b\nc"]).is_err()).to_equal(true)
+
+describe "loopback_http_v1 request-line and header anti-smuggling":
+    it "rejects malformed request lines, duplicate Content-Length, Transfer-Encoding, >64 headers, and >1 MiB bodies":
+        expect(loopback_http_parse_request_line_v1("GET /v1/health HTTP/1.1\r\n").is_ok()).to_equal(true)
+        expect(loopback_http_parse_request_line_v1("EVIL /v1/health HTTP/1.1").is_err()).to_equal(true)
+        expect(loopback_http_parse_request_line_v1("GET http://example.com HTTP/1.1").is_err()).to_equal(true)
+
+        val dup_cl = loopback_http_parse_headers_v1(["Content-Length: 5", "Content-Length: 5"])
+        expect(dup_cl.is_err()).to_equal(true)
+        expect(dup_cl.unwrap_err().0).to_equal(400)
+
+        val bad_cl = loopback_http_parse_headers_v1(["Content-Length: 5abc"])
+        expect(bad_cl.is_err()).to_equal(true)
+        expect(bad_cl.unwrap_err().0).to_equal(400)
+
+        val te = loopback_http_parse_headers_v1(["Transfer-Encoding: chunked"])
+        expect(te.is_err()).to_equal(true)
+        expect(te.unwrap_err().0).to_equal(501)
+
+        val big_cl = loopback_http_parse_headers_v1(["Content-Length: 2097152"])
+        expect(big_cl.is_err()).to_equal(true)
+        expect(big_cl.unwrap_err().0).to_equal(413)
+
+        var many: [text] = []
+        var j: i64 = 0
+        while j < 65:
+            many.push("X-H" + j.to_text() + ": ok")
+            j = j + 1
+        val too_many = loopback_http_parse_headers_v1(many)
+        expect(too_many.is_err()).to_equal(true)
+        expect(too_many.unwrap_err().0).to_equal(431)
+
+describe "cs_client_v1 and agy_cli hardening integration":
+    it "blocks CRLF injection, traversal, insecure HTTP, and JSON injection before transport":
+        val ok_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "super-secret-9999")
+        val crlf_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "tok\r\nX-Inject: 1")
+        _CALLED_TRANSPORT = false
+        expect(cs_client_health_v1(crlf_cfg, _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_chat_via_server_v1(ok_cfg, "s1\r\nX: 1", "", "m1", "hi", _recording_ok_transport).ok).to_equal(false)
+        expect(cs_client_chat_via_server_v1(ok_cfg, "s1", "a1\nX: 1", "m1", "hi", _recording_ok_transport).ok).to_equal(false)
+        expect(cs_client_claim_approval_v1(ok_cfg, "ap_1", "dev\r\nX: 1", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_chat_with_idempotency_v1(ok_cfg, "s1", "", "m1", "hi", "k\r\nX: 1", _recording_ok_transport).ok).to_equal(false)
+        expect(cs_client_revoke_access_v1(ok_cfg, "../g1", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_start_account_login_v1(ok_cfg, "../sub", "adm", "https://a", "123", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_logout_account_v1(ok_cfg, "sub/bad", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_server_action_v1(ok_cfg, "srv-1", "restart\",\"evil\":true", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_get_operation_v1(ok_cfg, "op/../../secret", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_resume_session_v1(ok_cfg, "../s1", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_cancel_session_v1(ok_cfg, "../s1", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_account_usage_v1(ok_cfg, "a&evil=1", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_setup_page_v1(ok_cfg, "//evil.com", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_get_events_v1(ok_cfg, -1, "json", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_get_events_v1(ok_cfg, 0, "xml&foo=bar", _recording_ok_transport).is_err()).to_equal(true)
+        expect(cs_client_slang_capabilities_v1("https://remote.example", _recording_ok_transport).is_err()).to_equal(true)
+        expect(_CALLED_TRANSPORT).to_equal(false)
+
+        expect(cs_client_server_action_v1(ok_cfg, "srv-1", "restart", _recording_ok_transport).is_ok()).to_equal(true)
+        expect(_LAST_BODY).to_equal("{\"action\":\"restart\"}")
+
+        val red_err = cs_client_health_v1(ok_cfg, _leak_err_transport).unwrap_err()
+        expect(red_err).to_contain("[REDACTED]")
+
+        val tiny_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "tok", max_response_bytes: 1024)
+        expect(cs_client_health_v1(tiny_cfg, _oversize_transport).unwrap_err()).to_equal("cs-response-too-large")
+
+        val bad_cli = agy_cli_host_runner("-u", [], [])
+        expect(bad_cli.2).to_equal(126)
+        val bad_env = agy_cli_host_runner("agy", [], ["BAD-KEY=1"])
+        expect(bad_env.2).to_equal(126)
+        val proc_err = complete_agy_process("m", "s", "sub", "", "Bearer secret-xyz", 1)
+        expect(proc_err.error).to_contain("Bearer [REDACTED]")

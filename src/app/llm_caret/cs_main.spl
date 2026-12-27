@@ -35,7 +35,19 @@ use std.nogc_sync_mut.io.tcp.{
     tcp_fd_write_text,
     tcp_fd_close
 }
-use app.ui.native_gui_control.{native_http_read_request, http_path_matches}
+use app.ui.native_gui_control.{http_path_matches}
+use app.llm_caret.loopback_http_v1.{loopback_http_read_request_v1}
+use app.llm_caret.cs_client_hardening_v1.{
+    CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+    cs_client_ct_eq_v1,
+    cs_client_validate_header_value_v1,
+    cs_client_validate_http_method_v1,
+    cs_client_validate_control_path_v1,
+    cs_client_validate_query_value_v1,
+    cs_client_parse_http_status_v1,
+    cs_client_redact_secret_v1,
+    cs_client_json_escape_v1
+}
 use app.llm_caret.cs_gui_native_host.{run_cs_native_gui}
 use app.ui.native_gui_control.{parse_valid_tcp_port}
 use app.llm_caret.pane_backend.{pane_send_raw, pane_cleanup_session, pane_spawn_at_env}
@@ -1894,13 +1906,31 @@ fn _cs_after_port_args(args: [text], flag: text) -> [text]:
     out
 
 fn _cs_write_http_text(fd: i64, status: i32, content_type: text, body: text):
-    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" else: "Not Found"
+    val status_text = match status:
+        case 200: "OK"
+        case 400: "Bad Request"
+        case 401: "Unauthorized"
+        case 403: "Forbidden"
+        case 404: "Not Found"
+        case 413: "Payload Too Large"
+        case 431: "Request Header Fields Too Large"
+        case 500: "Internal Server Error"
+        case 501: "Not Implemented"
+        case _: "Error"
     var resp = "HTTP/1.1 " + status.to_text() + " " + status_text + "\r\n"
     resp = resp + "Content-Type: " + content_type + "\r\n"
     resp = resp + "Content-Length: " + body.byte_len().to_text() + "\r\n"
     resp = resp + "Connection: close\r\n\r\n"
     resp = resp + body
     _ = tcp_fd_write_text(fd, resp)
+
+fn _cs_control_auth_ok(auth_header: text, required_token: text) -> bool:
+    if required_token == "":
+        return true
+    val prefix = "Bearer "
+    if not auth_header.starts_with(prefix):
+        return false
+    cs_client_ct_eq_v1(auth_header.slice(prefix.byte_len(), auth_header.byte_len()), required_token)
 
 fn _cs_http_query_param(path: text, key: text) -> text:
     val qpos = path.index_of("?")
@@ -1914,13 +1944,21 @@ fn _cs_http_query_param(path: text, key: text) -> text:
     ""
 
 fn _cs_http_client_request(port: i32, method: text, path: text, body: text) -> Result<text, text>:
+    val safe_method = cs_client_validate_http_method_v1(method)?
+    val safe_path = cs_client_validate_control_path_v1(path)?
+    val raw_tok = (env_get("CS_CONTROL_TOKEN") ?? "").trim()
+    var safe_tok = ""
+    if raw_tok != "":
+        safe_tok = cs_client_validate_header_value_v1("CS_CONTROL_TOKEN", raw_tok)?
     val addr = "127.0.0.1:" + port.to_text()
     val fd = tcp_fd_connect_timeout(addr, 5000)
     if fd < 0:
         return Err("cs: failed to connect to control server at {addr}")
     # Must outlast the orchestrator client read for launch commands (150 s).
     tcp_fd_set_read_timeout(fd, 180000)
-    var req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    var req = safe_method + " " + safe_path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    if safe_tok != "":
+        req = req + "Authorization: Bearer " + safe_tok + "\r\n"
     req = req + "Content-Type: text/plain; charset=utf-8\r\n"
     req = req + "Content-Length: " + body.byte_len().to_text() + "\r\n"
     req = req + "Connection: close\r\n\r\n" + body
@@ -1931,7 +1969,13 @@ fn _cs_http_client_request(port: i32, method: text, path: text, body: text) -> R
     if status_line == "":
         _ = tcp_fd_close(fd)
         return Err("cs: empty HTTP response from {addr}")
+    val status_code = match cs_client_parse_http_status_v1(status_line):
+        case Ok(sc): sc
+        case Err(e):
+            _ = tcp_fd_close(fd)
+            return Err("cs: " + e + " from {addr}")
     var content_len: i64 = -1
+    var saw_content_len = false
     var hcount: i64 = 0
     while hcount < 64:
         val hdr = tcp_fd_read_line_bounded_or_empty(fd, 8192)
@@ -1939,25 +1983,50 @@ fn _cs_http_client_request(port: i32, method: text, path: text, body: text) -> R
             break
         val low = hdr.to_lower()
         if low.starts_with("content-length:"):
+            if saw_content_len:
+                _ = tcp_fd_close(fd)
+                return Err("cs: duplicate Content-Length from {addr}")
+            saw_content_len = true
             content_len = hdr.substring(15, hdr.byte_len()).trim().to_int() ?? -1
+            if content_len < 0:
+                _ = tcp_fd_close(fd)
+                return Err("cs: invalid Content-Length from {addr}")
         hcount = hcount + 1
+    if content_len > CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES:
+        _ = tcp_fd_close(fd)
+        return Err("cs: HTTP response exceeds max size")
     var resp_body = ""
-    if content_len > 0 and content_len <= 16777216:
+    if content_len > 0:
         resp_body = tcp_fd_read_text_or_empty(fd, content_len.to_i32())
-    elif content_len < 0:
+    elif not saw_content_len:
         var chunks: [text] = []
+        var total_bytes: i64 = 0
         var line_i: i64 = 0
         while line_i < 2048:
             val chunk = tcp_fd_read_line_bounded_or_empty(fd, 65536)
             if chunk == "":
                 break
+            total_bytes = total_bytes + chunk.byte_len()
+            if total_bytes > CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES:
+                _ = tcp_fd_close(fd)
+                return Err("cs: HTTP response exceeds max size")
             chunks.push(chunk)
             line_i = line_i + 1
         resp_body = chunks.join("")
     _ = tcp_fd_close(fd)
+    if status_code < 200 or status_code >= 300:
+        return Err("cs: HTTP " + status_code.to_text() + ": " + cs_client_redact_secret_v1(resp_body, safe_tok))
     Ok(resp_body)
 
 fn cs_run_control_server(session: text, port: i32) -> i64:
+    val raw_tok = (env_get("CS_CONTROL_TOKEN") ?? "").trim()
+    var control_token = ""
+    if raw_tok != "":
+        match cs_client_validate_header_value_v1("CS_CONTROL_TOKEN", raw_tok):
+            case Ok(t): control_token = t
+            case Err(e):
+                print "Error: invalid CS_CONTROL_TOKEN: {e}"
+                return 1
     val addr = "127.0.0.1:" + port.to_text()
     val listener_fd = tcp_listener_bind_fd(addr)
     if listener_fd < 0:
@@ -1981,38 +2050,45 @@ fn cs_run_control_server(session: text, port: i32) -> i64:
         val client_fd = tcp_listener_accept_fd_timeout(listener_fd, 50)
         if client_fd >= 0:
             tcp_fd_set_read_timeout(client_fd, 2000)
-            val req = native_http_read_request(client_fd)
-            if req.method == "GET" and http_path_matches(req.path, "/api/ready"):
-                _cs_write_http_text(client_fd, 200, "application/json; charset=utf-8",
-                    "{\"ready\":true,\"app\":\"cs\",\"session\":\"" + d.session + "\",\"agents\":" + d.agents.len().to_text() + "}")
-            elif req.method == "GET" and http_path_matches(req.path, "/api/monitor"):
-                val fmt_raw = _cs_http_query_param(req.path, "format")
-                val fmt = if fmt_raw != "": fmt_raw else: "sdn"
-                val tgt = _cs_http_query_param(req.path, "target")
-                d = cs_refresh(d)
-                val report = cs_monitor_report_v1(d, tgt, fmt, cs_agent_smux_session)
-                val ctype = if fmt == "json": "application/json; charset=utf-8" else: "text/plain; charset=utf-8"
-                _cs_write_http_text(client_fd, 200, ctype, report)
-            elif req.method == "GET" and http_path_matches(req.path, "/api/screen"):
-                val tgt = _cs_http_query_param(req.path, "target")
-                d = cs_poll_screens(d)
-                val scr = cs_monitor_screen_text_v1(d, tgt, cs_agent_smux_session)
-                _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8", scr)
-            elif req.method == "POST" and http_path_matches(req.path, "/api/command"):
-                val cmd_line = req.body.trim()
-                if cmd_line == "":
-                    _cs_write_http_text(client_fd, 400, "text/plain; charset=utf-8", "empty command\n")
-                else:
-                    val (next_d, outcome, quit) = _cs_step(d, cmd_line)
-                    d = next_d
-                    if quit:
-                        running = false
-                        _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8", "quit\n")
+            val req_res = loopback_http_read_request_v1(client_fd)
+            match req_res:
+                case Err(rerr):
+                    if rerr.0 > 0:
+                        _cs_write_http_text(client_fd, rerr.0.to_i32(), "text/plain; charset=utf-8", rerr.1 + "\n")
+                case Ok(req):
+                    if req.method == "GET" and http_path_matches(req.path, "/api/ready"):
+                        _cs_write_http_text(client_fd, 200, "application/json; charset=utf-8",
+                            "{\"ready\":true,\"app\":\"cs\",\"session\":\"" + cs_client_json_escape_v1(d.session) + "\",\"agents\":" + d.agents.len().to_text() + "}")
+                    elif not _cs_control_auth_ok(req.header("Authorization"), control_token):
+                        _cs_write_http_text(client_fd, 401, "text/plain; charset=utf-8", "unauthorized\n")
+                    elif req.method == "GET" and http_path_matches(req.path, "/api/monitor"):
+                        val fmt_raw = _cs_http_query_param(req.path, "format")
+                        val fmt = if fmt_raw != "": fmt_raw else: "sdn"
+                        val tgt = _cs_http_query_param(req.path, "target")
+                        d = cs_refresh(d)
+                        val report = cs_monitor_report_v1(d, tgt, fmt, cs_agent_smux_session)
+                        val ctype = if fmt == "json": "application/json; charset=utf-8" else: "text/plain; charset=utf-8"
+                        _cs_write_http_text(client_fd, 200, ctype, report)
+                    elif req.method == "GET" and http_path_matches(req.path, "/api/screen"):
+                        val tgt = _cs_http_query_param(req.path, "target")
+                        d = cs_poll_screens(d)
+                        val scr = cs_monitor_screen_text_v1(d, tgt, cs_agent_smux_session)
+                        _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8", scr)
+                    elif req.method == "POST" and http_path_matches(req.path, "/api/command"):
+                        val cmd_line = req.body.trim()
+                        if cmd_line == "":
+                            _cs_write_http_text(client_fd, 400, "text/plain; charset=utf-8", "empty command\n")
+                        else:
+                            val (next_d, outcome, quit) = _cs_step(d, cmd_line)
+                            d = next_d
+                            if quit:
+                                running = false
+                                _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8", "quit\n")
+                            else:
+                                _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8",
+                                    (if outcome != "": outcome else: "ok") + "\n")
                     else:
-                        _cs_write_http_text(client_fd, 200, "text/plain; charset=utf-8",
-                            (if outcome != "": outcome else: "ok") + "\n")
-            else:
-                _cs_write_http_text(client_fd, 404, "text/plain; charset=utf-8", "not_found\n")
+                        _cs_write_http_text(client_fd, 404, "text/plain; charset=utf-8", "not_found\n")
             _ = tcp_fd_close(client_fd)
     _ = tcp_fd_close(listener_fd)
     val remote_cleanup = cs_orchestrator_remote_close_v1(session)
@@ -2065,7 +2141,12 @@ fn main() -> i64:
                 fmt = "human"
             elif tgt == "":
                 tgt = ma
-        val q = "/api/monitor?format=" + fmt + (if tgt != "": "&target=" + tgt else: "")
+        val safe_tgt = match cs_client_validate_query_value_v1("target", tgt):
+            case Ok(t): t
+            case Err(e):
+                print "Error: invalid --monitor target: " + e
+                return 1
+        val q = "/api/monitor?format=" + fmt + (if safe_tgt != "": "&target=" + safe_tgt else: "")
         match _cs_http_client_request(mon_port, "GET", q, ""):
             case Ok(body):
                 print body
@@ -2080,7 +2161,12 @@ fn main() -> i64:
     if scr_port > 0:
         val tail = _cs_after_port_args(args, "--screen")
         val tgt = if tail.len() > 0: tail[0] else: ""
-        val q = "/api/screen" + (if tgt != "": "?target=" + tgt else: "")
+        val safe_tgt = match cs_client_validate_query_value_v1("target", tgt):
+            case Ok(t): t
+            case Err(e):
+                print "Error: invalid --screen target: " + e
+                return 1
+        val q = "/api/screen" + (if safe_tgt != "": "?target=" + safe_tgt else: "")
         match _cs_http_client_request(scr_port, "GET", q, ""):
             case Ok(body):
                 print body
@@ -2118,7 +2204,10 @@ fn main() -> i64:
         val dash = cs_refresh(cs_dashboard_new(session))
         val views = cs_dashboard_session_views(dash)
         val now_ms = time_now_monotonic_ms()
-        match CaretA2uiHost.create(session, "local_operator", "caret_session_local_secret_2026", false, now_ms):
+        val cli_secret = sha256_text(
+            "caret-a2ui-cli|" + session + "|" + time_now_unix_micros().to_text() + "|" + now_ms.to_text()
+        )
+        match CaretA2uiHost.create(session, "local_operator", cli_secret, false, now_ms):
             case Err(err):
                 print "cs-a2ui-error: " + err
                 return 1

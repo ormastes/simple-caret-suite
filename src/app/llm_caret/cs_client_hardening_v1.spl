@@ -1,0 +1,445 @@
+#![allow(primitive_api)] # Hardening validators expose byte limits, timeouts, HTTP statuses, and flags
+# Pure-Leaf Caret Suite (CS) Client Hardening Validators & Redactors
+#
+# Zero heavy imports (no app.io.mod, no src/os, no GUI, no raw rt_* calls) so
+# every CS client/server module and lightweight standalone native test driver
+# can share identical fail-closed validation rules.
+
+pub val CS_CLIENT_DEFAULT_TIMEOUT_MS: i64 = 30000
+pub val CS_CLIENT_MIN_TIMEOUT_MS: i64 = 1000
+pub val CS_CLIENT_MAX_TIMEOUT_MS: i64 = 300000
+pub val CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES: i64 = 4194304
+pub val CS_CLIENT_MAX_RESPONSE_BYTES_CEILING: i64 = 16777216
+pub val CS_CLIENT_MAX_ERROR_DETAIL_BYTES: i64 = 512
+
+fn _is_ascii_alpha(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+fn _is_ascii_digit(b: i64) -> bool:
+    b >= 48 and b <= 57
+
+fn _is_ascii_alnum(b: i64) -> bool:
+    _is_ascii_alpha(b) or _is_ascii_digit(b)
+
+fn _is_hex_digit(b: i64) -> bool:
+    _is_ascii_digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+
+fn _parse_ascii_port(port_txt: text) -> Result<i64, text>:
+    if port_txt.byte_len() == 0 or port_txt.byte_len() > 5:
+        return Err("cs-client-invalid-port:" + port_txt)
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < port_txt.byte_len():
+        val b = port_txt.byte_at(i) as i64
+        if not _is_ascii_digit(b):
+            return Err("cs-client-invalid-port:" + port_txt)
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    if acc < 1 or acc > 65535:
+        return Err("cs-client-invalid-port:" + port_txt)
+    Ok(acc)
+
+fn _is_safe_host_byte(b: i64) -> bool:
+    _is_ascii_alnum(b) or b == 45 or b == 46 # '-' '.'
+
+fn _is_safe_ipv6_byte(b: i64) -> bool:
+    _is_hex_digit(b) or b == 58 or b == 46 # ':' '.'
+
+fn _is_safe_seg_byte(b: i64) -> bool:
+    _is_ascii_alnum(b) or b == 95 or b == 46 or b == 58 or b == 45 # '_' '.' ':' '-'
+
+fn _is_safe_header_name_byte(b: i64) -> bool:
+    _is_ascii_alnum(b) or b == 95 or b == 45 # '_' '-'
+
+fn _is_safe_setup_path_byte(b: i64) -> bool:
+    _is_ascii_alnum(b) or b == 95 or b == 46 or b == 47 or b == 45 # '_' '.' '/' '-'
+
+fn _is_token_terminator(b: i64) -> bool:
+    (b <= 32 or b == 127 or b == 34 or b == 39 or
+        b == 44 or b == 59 or b == 125 or b == 93 or b == 41) # ws " ' , ; } ] )
+
+pub fn cs_client_ct_eq_v1(a: text, b: text) -> bool:
+    val len_a = a.byte_len()
+    val len_b = b.byte_len()
+    val max_len = if len_a > len_b: len_a else: len_b
+    var diff: i64 = len_a ^ len_b
+    var i: i64 = 0
+    while i < max_len:
+        val ba = if i < len_a: a.byte_at(i) as i64 else: 0
+        val bb = if i < len_b: b.byte_at(i) as i64 else: 0
+        diff = diff | (ba ^ bb)
+        i = i + 1
+    diff == 0
+
+pub fn cs_client_has_ctl_or_crlf_v1(s: text) -> bool:
+    var i: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i) as i64
+        if b < 32 or b == 127:
+            return true
+        i = i + 1
+    false
+
+pub fn cs_client_validate_header_name_v1(name: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(name):
+        return Err("cs-client-header-name-invalid")
+    val clean = name.trim()
+    if clean == "":
+        return Err("cs-client-header-name-empty")
+    if clean.byte_len() > 128:
+        return Err("cs-client-header-name-too-long")
+    var i: i64 = 0
+    while i < clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if not _is_safe_header_name_byte(b):
+            return Err("cs-client-header-name-invalid:" + clean)
+        i = i + 1
+    Ok(clean)
+
+pub fn cs_client_validate_header_value_v1(field: text, value: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(value):
+        return Err("cs-client-header-value-invalid:" + field)
+    val clean = value.trim()
+    if clean.byte_len() > 4096:
+        return Err("cs-client-header-value-too-long:" + field)
+    Ok(clean)
+
+pub fn cs_client_is_loopback_host_v1(host: text) -> bool:
+    val h = host.trim().lower()
+    h == "127.0.0.1" or h == "localhost" or h == "[::1]"
+
+fn _extract_url_scheme_and_host(url: text) -> Result<(text, text), text>:
+    if cs_client_has_ctl_or_crlf_v1(url):
+        return Err("cs-client-url-invalid-char")
+    val trimmed = url.trim()
+    if trimmed == "":
+        return Err("cs-client-url-empty")
+    if trimmed.byte_len() > 2048:
+        return Err("cs-client-url-too-long")
+    var i: i64 = 0
+    while i < trimmed.byte_len():
+        val b = trimmed.byte_at(i) as i64
+        if b <= 32 or b == 127:
+            return Err("cs-client-url-invalid-char")
+        i = i + 1
+    if trimmed.contains("?") or trimmed.contains("#") or trimmed.contains("\\"):
+        return Err("cs-client-url-invalid-component")
+    val lower = trimmed.lower()
+    var scheme = ""
+    var scheme_len: i64 = 0
+    if lower.starts_with("http://"):
+        scheme = "http"
+        scheme_len = 7
+    elif lower.starts_with("https://"):
+        scheme = "https"
+        scheme_len = 8
+    else:
+        return Err("cs-client-url-scheme-unsupported")
+    val rest = trimmed.slice(scheme_len, trimmed.byte_len())
+    val slash_idx = rest.find("/")
+    val authority = if slash_idx >= 0: rest.slice(0, slash_idx) else: rest
+    if authority == "":
+        return Err("cs-client-url-missing-host")
+    if authority.contains("@"):
+        return Err("cs-client-url-userinfo-refused")
+    var host = ""
+    if authority.starts_with("["):
+        val end_b = authority.find("]")
+        if end_b <= 1:
+            return Err("cs-client-url-invalid-ipv6")
+        val inside = authority.slice(1, end_b)
+        var j: i64 = 0
+        while j < inside.byte_len():
+            val ib = inside.byte_at(j) as i64
+            if not _is_safe_ipv6_byte(ib):
+                return Err("cs-client-url-invalid-ipv6")
+            j = j + 1
+        val tail = authority.slice(end_b + 1, authority.byte_len())
+        if tail != "":
+            if not tail.starts_with(":"):
+                return Err("cs-client-url-invalid-authority")
+            val _port = _parse_ascii_port(tail.slice(1, tail.byte_len()))?
+        host = authority.slice(0, end_b + 1).lower()
+    else:
+        val colon_idx = authority.find(":")
+        val raw_host = if colon_idx >= 0: authority.slice(0, colon_idx) else: authority
+        if raw_host == "":
+            return Err("cs-client-url-missing-host")
+        if colon_idx >= 0:
+            val port_txt = authority.slice(colon_idx + 1, authority.byte_len())
+            val _port = _parse_ascii_port(port_txt)?
+        var k: i64 = 0
+        while k < raw_host.byte_len():
+            val hb = raw_host.byte_at(k) as i64
+            if not _is_safe_host_byte(hb):
+                return Err("cs-client-url-invalid-host")
+            k = k + 1
+        host = raw_host.lower()
+    Ok((scheme, host))
+
+pub fn cs_client_validate_base_url_v1(
+    url: text,
+    allow_insecure_remote_http: bool = false
+) -> Result<text, text>:
+    val (scheme, host) = _extract_url_scheme_and_host(url)?
+    if scheme == "http" and not cs_client_is_loopback_host_v1(host) and not allow_insecure_remote_http:
+        return Err("cs-client-insecure-remote-http-refused:" + host)
+    val scheme_len: i64 = if scheme == "https": 8 else: 7
+    var out = url.trim()
+    while out.ends_with("/") and out.byte_len() > scheme_len:
+        out = out.slice(0, out.byte_len() - 1)
+    Ok(out)
+
+pub fn cs_client_validate_loopback_url_v1(url: text) -> Result<text, text>:
+    val normalized = cs_client_validate_base_url_v1(url, false)?
+    val (_scheme, host) = _extract_url_scheme_and_host(normalized)?
+    if not cs_client_is_loopback_host_v1(host):
+        return Err("cs-client-non-loopback-url-refused:" + host)
+    Ok(normalized)
+
+pub fn cs_client_validate_path_segment_v1(field: text, seg: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(seg):
+        return Err("cs-client-path-segment-invalid:" + field)
+    val clean = seg.trim()
+    if clean == "":
+        return Err("cs-client-path-segment-empty:" + field)
+    if clean.byte_len() > 128:
+        return Err("cs-client-path-segment-too-long:" + field)
+    if clean == "." or clean == ".." or clean.starts_with(".") or clean.contains(".."):
+        return Err("cs-client-path-segment-traversal:" + field)
+    var i: i64 = 0
+    while i < clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if not _is_safe_seg_byte(b):
+            return Err("cs-client-path-segment-invalid:" + field)
+        i = i + 1
+    Ok(clean)
+
+pub fn cs_client_validate_query_value_v1(field: text, value: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(value):
+        return Err("cs-client-query-value-invalid:" + field)
+    val clean = value.trim()
+    if clean == "":
+        return Ok("")
+    if clean.byte_len() > 128:
+        return Err("cs-client-query-value-too-long:" + field)
+    if clean.contains(".."):
+        return Err("cs-client-query-value-traversal:" + field)
+    var i: i64 = 0
+    while i < clean.byte_len():
+        val b = clean.byte_at(i) as i64
+        if not _is_safe_seg_byte(b):
+            return Err("cs-client-query-value-invalid:" + field)
+        i = i + 1
+    Ok(clean)
+
+pub fn cs_client_validate_setup_route_v1(route: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(route):
+        return Err("cs-client-setup-route-invalid")
+    val r = route.trim()
+    if r == "":
+        return Ok("/setup")
+    if r.byte_len() > 256:
+        return Err("cs-client-setup-route-too-long")
+    var i: i64 = 0
+    while i < r.byte_len():
+        val b = r.byte_at(i) as i64
+        if b <= 32 or b == 127 or not _is_safe_setup_path_byte(b):
+            return Err("cs-client-setup-route-invalid")
+        i = i + 1
+    if r.contains("//") or r.contains("..") or r.contains("?") or r.contains("#") or r.contains("\\") or r.contains("@"):
+        return Err("cs-client-setup-route-invalid")
+    if r == "/" or r == "/setup" or r.starts_with("/setup/"):
+        return Ok(r)
+    Err("cs-client-setup-route-refused:" + r)
+
+pub fn cs_client_validate_event_format_v1(format: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(format):
+        return Err("cs-client-invalid-event-format")
+    val f = format.trim().lower()
+    if f == "" or f == "json" or f == "sse" or f == "sdn":
+        return Ok(f)
+    Err("cs-client-invalid-event-format:" + f)
+
+pub fn cs_client_validate_http_method_v1(method: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(method):
+        return Err("cs-client-invalid-http-method")
+    val m = method.trim().upper()
+    if (m == "GET" or m == "POST" or m == "PUT" or m == "DELETE" or
+            m == "HEAD" or m == "PATCH" or m == "OPTIONS"):
+        return Ok(m)
+    Err("cs-client-invalid-http-method:" + m)
+
+pub fn cs_client_validate_control_path_v1(path: text) -> Result<text, text>:
+    if not path.starts_with("/"):
+        return Err("cs-client-control-path-invalid")
+    if path.byte_len() > 2048:
+        return Err("cs-client-control-path-too-long")
+    var i: i64 = 0
+    while i < path.byte_len():
+        val b = path.byte_at(i) as i64
+        if b <= 32 or b == 127:
+            return Err("cs-client-control-path-invalid")
+        i = i + 1
+    if path.contains("//") or path.contains("..") or path.contains("\\"):
+        return Err("cs-client-control-path-traversal")
+    Ok(path)
+
+pub fn cs_client_parse_http_status_v1(status_line: text) -> Result<i64, text>:
+    val s = status_line.trim()
+    if not s.starts_with("HTTP/1.1 ") and not s.starts_with("HTTP/1.0 "):
+        return Err("cs-http-malformed-status-line")
+    if s.byte_len() < 12:
+        return Err("cs-http-malformed-status-line")
+    val d0 = s.byte_at(9) as i64
+    val d1 = s.byte_at(10) as i64
+    val d2 = s.byte_at(11) as i64
+    if not _is_ascii_digit(d0) or not _is_ascii_digit(d1) or not _is_ascii_digit(d2):
+        return Err("cs-http-malformed-status-line")
+    if s.byte_len() > 12 and (s.byte_at(12) as i64) != 32:
+        return Err("cs-http-malformed-status-line")
+    val code = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+    if code < 100 or code > 599:
+        return Err("cs-http-malformed-status-line")
+    Ok(code)
+
+pub fn cs_client_clamp_timeout_ms_v1(timeout_ms: i64) -> i64:
+    if timeout_ms <= 0:
+        return CS_CLIENT_DEFAULT_TIMEOUT_MS
+    if timeout_ms < CS_CLIENT_MIN_TIMEOUT_MS:
+        return CS_CLIENT_MIN_TIMEOUT_MS
+    if timeout_ms > CS_CLIENT_MAX_TIMEOUT_MS:
+        return CS_CLIENT_MAX_TIMEOUT_MS
+    timeout_ms
+
+pub fn cs_client_clamp_max_response_bytes_v1(max_bytes: i64) -> i64:
+    if max_bytes <= 0:
+        return CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES
+    if max_bytes < 1024:
+        return 1024
+    if max_bytes > CS_CLIENT_MAX_RESPONSE_BYTES_CEILING:
+        return CS_CLIENT_MAX_RESPONSE_BYTES_CEILING
+    max_bytes
+
+fn _redact_bearer_runs(input: text) -> text:
+    val n = input.byte_len()
+    if n < 7:
+        return input
+    var out = ""
+    var copy_start: i64 = 0
+    var i: i64 = 0
+    while i + 7 <= n:
+        val b0 = input.byte_at(i) as i64
+        val is_b = (b0 == 66 or b0 == 98)
+        if is_b:
+            val w = input.slice(i, i + 7).lower()
+            if w == "bearer ":
+                if i > copy_start:
+                    out = out + input.slice(copy_start, i)
+                out = out + input.slice(i, i + 7) + "[REDACTED]"
+                i = i + 7
+                while i < n and not _is_token_terminator(input.byte_at(i) as i64):
+                    i = i + 1
+                copy_start = i
+                continue
+        i = i + 1
+    if copy_start == 0:
+        return input
+    if copy_start < n:
+        out = out + input.slice(copy_start, n)
+    out
+
+pub fn cs_client_redact_secret_v1(raw: text, secret_token: text) -> text:
+    var out = raw
+    val tok = secret_token.trim()
+    if tok.byte_len() >= 4:
+        out = out.replace(tok, "[REDACTED]")
+    out = _redact_bearer_runs(out)
+    out = out.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim()
+    if out.byte_len() <= CS_CLIENT_MAX_ERROR_DETAIL_BYTES:
+        return out
+    var acc = ""
+    var acc_bytes: i64 = 0
+    for ch in out.chars():
+        val cb = ch.byte_len()
+        if acc_bytes + cb > CS_CLIENT_MAX_ERROR_DETAIL_BYTES:
+            return acc + "...(truncated)"
+        acc = acc + ch
+        acc_bytes = acc_bytes + cb
+    acc
+
+pub fn cs_client_json_escape_v1(s: text) -> text:
+    var out = ""
+    for ch in s.chars():
+        if ch == "\\":
+            out = out + "\\\\"
+        elif ch == "\"":
+            out = out + "\\\""
+        elif ch == "\n":
+            out = out + "\\n"
+        elif ch == "\r":
+            out = out + "\\r"
+        elif ch == "\t":
+            out = out + "\\t"
+        else:
+            val b0 = if ch.byte_len() > 0: ch.byte_at(0) as i64 else: 0
+            if ch.byte_len() == 1 and b0 < 32:
+                continue
+            out = out + ch
+    out
+
+pub fn cs_client_validate_cli_exe_v1(exe: text) -> Result<text, text>:
+    if cs_client_has_ctl_or_crlf_v1(exe):
+        return Err("cs-client-cli-exe-invalid")
+    val clean = exe.trim()
+    if clean == "":
+        return Err("cs-client-cli-exe-empty")
+    if clean.byte_len() > 1024:
+        return Err("cs-client-cli-exe-too-long")
+    if clean.starts_with("-"):
+        return Err("cs-client-cli-exe-option-refused")
+    if clean.contains("="):
+        return Err("cs-client-cli-exe-assignment-refused")
+    Ok(clean)
+
+pub fn cs_client_validate_env_pairs_v1(env_pairs: [text]) -> Result<[text], text>:
+    var out: [text] = []
+    for pair in env_pairs:
+        val eq = pair.find("=")
+        if eq <= 0:
+            return Err("cs-client-env-pair-invalid")
+        val key = pair.slice(0, eq)
+        val val_part = pair.slice(eq + 1, pair.byte_len())
+        if key.byte_len() > 128:
+            return Err("cs-client-env-key-too-long")
+        val k0 = key.byte_at(0) as i64
+        if not (_is_ascii_alpha(k0) or k0 == 95):
+            return Err("cs-client-env-key-invalid:" + key)
+        var i: i64 = 1
+        while i < key.byte_len():
+            val kb = key.byte_at(i) as i64
+            if not (_is_ascii_alnum(kb) or kb == 95):
+                return Err("cs-client-env-key-invalid:" + key)
+            i = i + 1
+        var j: i64 = 0
+        while j < val_part.byte_len():
+            val vb = val_part.byte_at(j) as i64
+            if vb == 0 or vb == 10 or vb == 13:
+                return Err("cs-client-env-value-invalid:" + key)
+            j = j + 1
+        out.push(pair)
+    Ok(out)
+
+export CS_CLIENT_DEFAULT_TIMEOUT_MS, CS_CLIENT_MIN_TIMEOUT_MS, CS_CLIENT_MAX_TIMEOUT_MS
+export CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES, CS_CLIENT_MAX_RESPONSE_BYTES_CEILING
+export CS_CLIENT_MAX_ERROR_DETAIL_BYTES
+export cs_client_ct_eq_v1, cs_client_has_ctl_or_crlf_v1
+export cs_client_validate_header_name_v1, cs_client_validate_header_value_v1
+export cs_client_is_loopback_host_v1, cs_client_validate_base_url_v1, cs_client_validate_loopback_url_v1
+export cs_client_validate_path_segment_v1, cs_client_validate_query_value_v1
+export cs_client_validate_setup_route_v1, cs_client_validate_event_format_v1
+export cs_client_validate_http_method_v1, cs_client_validate_control_path_v1
+export cs_client_parse_http_status_v1
+export cs_client_clamp_timeout_ms_v1, cs_client_clamp_max_response_bytes_v1
+export cs_client_redact_secret_v1, cs_client_json_escape_v1
+export cs_client_validate_cli_exe_v1, cs_client_validate_env_pairs_v1

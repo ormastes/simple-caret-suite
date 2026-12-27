@@ -16,6 +16,12 @@ use std.nogc_sync_mut.io.tcp.{
     tcp_fd_write_text,
     tcp_fd_close
 }
+use app.llm_caret.cs_client_hardening_v1.{
+    cs_client_has_ctl_or_crlf_v1,
+    cs_client_validate_header_name_v1,
+    cs_client_validate_header_value_v1,
+    cs_client_validate_http_method_v1
+}
 
 pub struct LoopbackHttpReqV1:
     method: text
@@ -80,95 +86,142 @@ fn _status_reason(code: i64) -> text:
         case 413: "Payload Too Large"
         case 422: "Unprocessable Entity"
         case 429: "Too Many Requests"
+        case 431: "Request Header Fields Too Large"
         case 500: "Internal Server Error"
+        case 501: "Not Implemented"
         case 502: "Bad Gateway"
         case 503: "Service Unavailable"
         case _: "OK"
 
 fn _write_http_response(fd: i64, resp: LoopbackHttpRespV1):
     val code = if resp.status_code > 0: resp.status_code else: 200
-    val ct = if resp.content_type.trim() == "": "application/json; charset=utf-8" else: resp.content_type
+    val raw_ct = resp.content_type.trim()
+    val ct = if raw_ct == "" or cs_client_has_ctl_or_crlf_v1(raw_ct): "application/json; charset=utf-8" else: raw_ct
     val reason = _status_reason(code)
     var out = "HTTP/1.1 " + code.to_text() + " " + reason + "\r\n"
     out = out + "Content-Type: " + ct + "\r\n"
     out = out + "Content-Length: " + resp.body.byte_len().to_text() + "\r\n"
     out = out + "Connection: close\r\n"
     for pair in resp.extra_headers:
-        val k = pair.0.trim()
-        if k != "":
-            out = out + k + ": " + pair.1 + "\r\n"
+        match cs_client_validate_header_name_v1(pair.0):
+            case Ok(k):
+                match cs_client_validate_header_value_v1(k, pair.1):
+                    case Ok(v):
+                        out = out + k + ": " + v + "\r\n"
+                    case Err(_): ()
+            case Err(_): ()
     out = out + "\r\n" + resp.body
     val _ok = tcp_fd_write_text(fd, out)
 
-fn _parse_request_line(line: text) -> Result<(text, text), text>:
+fn _is_ascii_digits_exact(s: text) -> bool:
+    if s.byte_len() == 0 or s.byte_len() > 10:
+        return false
+    var i: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
+pub fn loopback_http_parse_request_line_v1(line: text) -> Result<(text, text), text>:
     val clean = line.trim()
     if clean == "":
         return Err("empty-request-line")
+    if cs_client_has_ctl_or_crlf_v1(clean):
+        return Err("malformed-request-line")
     val sp1 = clean.find(" ")
     if sp1 <= 0:
         return Err("malformed-request-line")
-    val method = clean.slice(0, sp1).trim()
+    val raw_method = clean.slice(0, sp1).trim()
+    val method = cs_client_validate_http_method_v1(raw_method)?
     val rest = clean.slice(sp1 + 1, clean.byte_len()).trim()
     val sp2 = rest.find(" ")
     val path = if sp2 < 0: rest else: rest.slice(0, sp2).trim()
-    if method == "" or path == "":
+    if path == "" or not path.starts_with("/") or path.byte_len() > 4096:
+        return Err("malformed-request-line")
+    if cs_client_has_ctl_or_crlf_v1(path) or path.contains(" "):
         return Err("malformed-request-line")
     Ok((method, path))
 
-fn _handle_client_fd(fd: i64, handler: fn(LoopbackHttpReqV1) -> LoopbackHttpRespV1):
-    val _to = tcp_fd_set_read_timeout(fd, 5000)
-    val req_line = tcp_fd_read_line_bounded_or_empty(fd, 4096)
-    if req_line == "":
-        val _c = tcp_fd_close(fd)
-        return
-    val parsed = match _parse_request_line(req_line):
-        case Ok(p): p
-        case Err(_):
-            _write_http_response(fd, LoopbackHttpRespV1(
-                status_code: 400,
-                content_type: "application/json; charset=utf-8",
-                body: "{\"error\":\"malformed request line\"}",
-                extra_headers: []
-            ))
-            val _c = tcp_fd_close(fd)
-            return
+pub fn loopback_http_parse_headers_v1(lines: [text]) -> Result<([(text, text)], i64), (i64, text)>:
+    if lines.len() > 64:
+        return Err((431, "too many headers"))
     var headers: [(text, text)] = []
     var content_length: i64 = 0
-    var header_count: i64 = 0
-    while header_count < 64:
+    var saw_content_length = false
+    for raw_line in lines:
+        val trimmed = raw_line.trim()
+        if trimmed == "":
+            continue
+        if cs_client_has_ctl_or_crlf_v1(trimmed):
+            return Err((400, "malformed header"))
+        val colon = trimmed.find(":")
+        if colon <= 0:
+            return Err((400, "malformed header"))
+        val hname = match cs_client_validate_header_name_v1(trimmed.slice(0, colon)):
+            case Ok(n): n
+            case Err(_): return Err((400, "malformed header"))
+        val hval = trimmed.slice(colon + 1, trimmed.byte_len()).trim()
+        val low = hname.lower()
+        if low == "transfer-encoding":
+            return Err((501, "transfer-encoding unsupported"))
+        if low == "content-length":
+            if saw_content_length:
+                return Err((400, "duplicate content-length"))
+            if not _is_ascii_digits_exact(hval):
+                return Err((400, "invalid content-length"))
+            saw_content_length = true
+            content_length = loopback_parse_i64(hval)
+            if content_length < 0 or content_length > 1048576:
+                return Err((413, "payload too large"))
+        headers.push((hname, hval))
+    Ok((headers, content_length))
+
+pub fn loopback_http_read_request_v1(fd: i64) -> Result<LoopbackHttpReqV1, (i64, text)>:
+    val req_line = tcp_fd_read_line_bounded_or_empty(fd, 4096)
+    if req_line == "":
+        return Err((0, "empty"))
+    val parsed = match loopback_http_parse_request_line_v1(req_line):
+        case Ok(p): p
+        case Err(_): return Err((400, "malformed request line"))
+    var header_lines: [text] = []
+    while true:
         val line = tcp_fd_read_line_bounded_or_empty(fd, 4096)
         if line == "":
             break
         val trimmed = line.trim()
         if trimmed == "":
             break
-        val colon = trimmed.find(":")
-        if colon > 0:
-            val hname = trimmed.slice(0, colon).trim()
-            val hval = trimmed.slice(colon + 1, trimmed.byte_len()).trim()
-            headers.push((hname, hval))
-            if hname.lower() == "content-length":
-                content_length = loopback_parse_i64(hval)
-        header_count = header_count + 1
-    if content_length < 0 or content_length > 1048576:
-        _write_http_response(fd, LoopbackHttpRespV1(
-            status_code: 413,
-            content_type: "application/json; charset=utf-8",
-            body: "{\"error\":\"payload too large\"}",
-            extra_headers: []
-        ))
-        val _c = tcp_fd_close(fd)
-        return
+        if header_lines.len() >= 64:
+            return Err((431, "too many headers"))
+        header_lines.push(line)
+    val (headers, content_length) = loopback_http_parse_headers_v1(header_lines)?
     val body = if content_length > 0:
         tcp_fd_read_text_or_empty(fd, content_length.to_i32())
     else:
         ""
-    val req = LoopbackHttpReqV1(
+    Ok(LoopbackHttpReqV1(
         method: parsed.0,
         path: parsed.1,
         headers: headers,
         body: body
-    )
+    ))
+
+fn _handle_client_fd(fd: i64, handler: fn(LoopbackHttpReqV1) -> LoopbackHttpRespV1):
+    val _to = tcp_fd_set_read_timeout(fd, 5000)
+    val req = match loopback_http_read_request_v1(fd):
+        case Ok(r): r
+        case Err(err):
+            if err.0 > 0:
+                _write_http_response(fd, LoopbackHttpRespV1(
+                    status_code: err.0,
+                    content_type: "application/json; charset=utf-8",
+                    body: "{\"error\":\"" + err.1 + "\"}",
+                    extra_headers: []
+                ))
+            val _c = tcp_fd_close(fd)
+            return
     val resp = handler(req)
     _write_http_response(fd, resp)
     val _c = tcp_fd_close(fd)
@@ -193,4 +246,6 @@ pub fn loopback_http_serve_v1(
     val _cl = tcp_fd_close(listen_fd)
     Ok(())
 
-export LoopbackHttpReqV1, LoopbackHttpRespV1, loopback_parse_i64, loopback_http_serve_v1
+export LoopbackHttpReqV1, LoopbackHttpRespV1, loopback_parse_i64
+export loopback_http_parse_request_line_v1, loopback_http_parse_headers_v1
+export loopback_http_read_request_v1, loopback_http_serve_v1

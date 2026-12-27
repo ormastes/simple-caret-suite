@@ -16,7 +16,23 @@ use app.llm_caret.loopback_http_v1.{
     loopback_http_serve_v1
 }
 use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
-use app.llm_caret.json_helpers.{jo3, jo4, jo5, jo6, jp, js, ja, build_message_json}
+use app.llm_caret.json_helpers.{jo1, jo3, jo4, jo5, jo6, jp, js, ja, build_message_json}
+use app.llm_caret.cs_client_hardening_v1.{
+    CS_CLIENT_DEFAULT_TIMEOUT_MS,
+    CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+    cs_client_ct_eq_v1,
+    cs_client_validate_header_name_v1,
+    cs_client_validate_header_value_v1,
+    cs_client_validate_base_url_v1,
+    cs_client_validate_loopback_url_v1,
+    cs_client_validate_path_segment_v1,
+    cs_client_validate_query_value_v1,
+    cs_client_validate_setup_route_v1,
+    cs_client_validate_event_format_v1,
+    cs_client_clamp_timeout_ms_v1,
+    cs_client_clamp_max_response_bytes_v1,
+    cs_client_redact_secret_v1
+}
 use app.llm_caret.openai_compat.{
     CompatRequest,
     compat_models_url,
@@ -52,6 +68,9 @@ pub struct CsClientConfigV1:
     slang_server_url: text = "http://127.0.0.1:8721"
     agy_cli_path: text = "agy"
     expected_host: text = "local"
+    allow_insecure_remote_http: bool = false
+    timeout_ms: i64 = 30000
+    max_response_bytes: i64 = 4194304
 
 pub struct CsHelloResultV1:
     ok: bool
@@ -79,10 +98,14 @@ fn _bearer_ok(auth_header: text, required: text) -> bool:
     val prefix = "Bearer "
     if not auth_header.starts_with(prefix):
         return false
-    auth_header.slice(prefix.byte_len(), auth_header.byte_len()) == required
+    cs_client_ct_eq_v1(auth_header.slice(prefix.byte_len(), auth_header.byte_len()), required)
+
+pub fn cs_client_http_transport_with_timeout_v1(req: CompatRequest, timeout_ms: i64) -> (i64, text, text):
+    val bounded = cs_client_clamp_timeout_ms_v1(timeout_ms)
+    http_request_raw_timeout(req.method, req.url, req.headers, req.body, bounded)
 
 pub fn cs_client_http_transport_v1(req: CompatRequest) -> (i64, text, text):
-    http_request_raw_timeout(req.method, req.url, req.headers, req.body, 30000)
+    cs_client_http_transport_with_timeout_v1(req, CS_CLIENT_DEFAULT_TIMEOUT_MS)
 
 # ---------------------------------------------------------------------------
 # CS Server Local-LLM Bridge
@@ -163,49 +186,87 @@ pub fn cs_server_local_llm_start_v1(
 ) -> Result<(), text>:
     if required_token.trim() == "":
         return Err("cs-local-llm-empty-token-refused")
+    val safe_token = cs_client_validate_header_value_v1("required_token", required_token)?
+    val safe_slang_url = cs_client_validate_loopback_url_v1(slang_url)?
     val safe_host = slang_runner_validate_bind_host_v1(host)?
     val safe_port = if port > 0: port else: 8317
-    _CS_LOCAL_LLM_SLANG_URL = _trim_trailing_slash(slang_url)
+    _CS_LOCAL_LLM_SLANG_URL = safe_slang_url
     _CS_LOCAL_LLM_DEFAULT_MODEL = if default_model.trim() == "": "slang-local" else: default_model.trim()
-    _CS_LOCAL_LLM_TOKEN = required_token
+    _CS_LOCAL_LLM_TOKEN = safe_token
     loopback_http_serve_v1(safe_host, safe_port, _cs_local_llm_http_dispatch)
 
 # ---------------------------------------------------------------------------
 # CS Client API (local LLM via CS server, and `agy` via local `agy` CLI)
 # ---------------------------------------------------------------------------
 
+fn _cs_build_headers_checked(
+    cfg: CsClientConfigV1,
+    server_id: text = "",
+    account_id: text = "",
+    extra_headers: [(text, text)] = []
+) -> Result<text, text>:
+    var safe_tok = ""
+    if cfg.bearer_token.trim() != "":
+        safe_tok = cs_client_validate_header_value_v1("bearer_token", cfg.bearer_token)?
+    var h = build_compat_headers(safe_tok)
+    if server_id.trim() != "":
+        val safe_srv = cs_client_validate_header_value_v1("X-Caret-Server", server_id)?
+        h = "X-Caret-Server: " + safe_srv + "\n" + h
+    if account_id.trim() != "":
+        val safe_acct = cs_client_validate_header_value_v1("X-Caret-Account", account_id)?
+        h = "X-Caret-Account: " + safe_acct + "\n" + h
+    for pair in extra_headers:
+        val k = cs_client_validate_header_name_v1(pair.0)?
+        val v = cs_client_validate_header_value_v1(k, pair.1)?
+        h = k + ": " + v + "\n" + h
+    Ok(h)
+
+fn _cs_check_response_size(cfg: CsClientConfigV1, body: text) -> Result<(), text>:
+    val limit = cs_client_clamp_max_response_bytes_v1(cfg.max_response_bytes)
+    if body.byte_len() > limit:
+        return Err("cs-response-too-large")
+    Ok(())
+
+fn _cs_format_http_err(prefix: text, status: i64, body: text, transport_err: text, secret_token: text) -> text:
+    val raw = if transport_err.trim() != "": transport_err.trim()
+        elif body.trim() != "": body.trim()
+        else: "http error " + status.to_text()
+    prefix + status.to_text() + ":" + cs_client_redact_secret_v1(raw, secret_token)
+
 pub fn cs_client_health_v1(
     cfg: CsClientConfigV1,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val url = _trim_trailing_slash(cfg.cs_server_url) + "/v1/health"
+    val base = cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http)?
+    val hdrs = _cs_build_headers_checked(cfg, "", "", [])?
     val req = CompatRequest(
         method: "GET",
-        url: url,
-        headers: build_compat_headers(cfg.bearer_token),
+        url: base + "/v1/health",
+        headers: hdrs,
         body: ""
     )
     val res = transport(req)
+    _cs_check_response_size(cfg, res.1)?
     if res.0 != 200:
-        val err = if res.2.trim() != "": res.2.trim() else: res.1.trim()
-        return Err("cs-health-failed:" + res.0.to_text() + ":" + err)
+        return Err(_cs_format_http_err("cs-health-failed:", res.0, res.1, res.2, cfg.bearer_token))
     Ok(res.1)
 
 pub fn cs_client_models_v1(
     cfg: CsClientConfigV1,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<[text], text>:
-    val url = _trim_trailing_slash(cfg.cs_server_url) + "/v1/models"
+    val base = cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http)?
+    val hdrs = _cs_build_headers_checked(cfg, "", "", [])?
     val req = CompatRequest(
         method: "GET",
-        url: url,
-        headers: build_compat_headers(cfg.bearer_token),
+        url: base + "/v1/models",
+        headers: hdrs,
         body: ""
     )
     val res = transport(req)
+    _cs_check_response_size(cfg, res.1)?
     if res.0 != 200:
-        val err = if res.2.trim() != "": res.2.trim() else: res.1.trim()
-        return Err("cs-models-failed:" + res.0.to_text() + ":" + err)
+        return Err(_cs_format_http_err("cs-models-failed:", res.0, res.1, res.2, cfg.bearer_token))
     parse_compat_models_response(res.1)
 
 pub fn cs_client_hello_local_llm_v1(
@@ -216,11 +277,36 @@ pub fn cs_client_hello_local_llm_v1(
 ) -> CsHelloResultV1:
     val use_model = if model.trim() == "": "slang-local" else: model.trim()
     val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val base = match cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http):
+        case Ok(u): u
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: "cs_client->cs_server->slang_local_llm",
+                provider: "slang", model: use_model, content: "",
+                subscription_id: "", status_code: 400, error: e
+            )
+    val hdrs = match _cs_build_headers_checked(cfg, "", "", []):
+        case Ok(h): h
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: "cs_client->cs_server->slang_local_llm",
+                provider: "slang", model: use_model, content: "",
+                subscription_id: "", status_code: 400, error: e
+            )
     val messages_json = ja([build_message_json("user", use_prompt)])
-    val req = build_compat_request(cfg.cs_server_url, cfg.bearer_token, use_model, messages_json, 128, -1.0)
+    val raw_req = build_compat_request(base, cfg.bearer_token, use_model, messages_json, 128, -1.0)
+    val req = CompatRequest(method: raw_req.method, url: raw_req.url, headers: hdrs, body: raw_req.body)
     val res = transport(req)
+    match _cs_check_response_size(cfg, res.1):
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: "cs_client->cs_server->slang_local_llm",
+                provider: "slang", model: use_model, content: "",
+                subscription_id: "", status_code: 502, error: e
+            )
+        case Ok(_): ()
     if res.0 != 200:
-        val err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
+        val raw_err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
         return CsHelloResultV1(
             ok: false,
             route: "cs_client->cs_server->slang_local_llm",
@@ -229,7 +315,7 @@ pub fn cs_client_hello_local_llm_v1(
             content: "",
             subscription_id: "",
             status_code: res.0,
-            error: err
+            error: cs_client_redact_secret_v1(raw_err, cfg.bearer_token)
         )
     val parsed = parse_compat_response(res.1)
     if parsed.is_error:
@@ -241,7 +327,7 @@ pub fn cs_client_hello_local_llm_v1(
             content: "",
             subscription_id: "",
             status_code: 502,
-            error: parsed.error
+            error: cs_client_redact_secret_v1(parsed.error, cfg.bearer_token)
         )
     CsHelloResultV1(
         ok: true,
@@ -360,13 +446,29 @@ pub fn cs_client_hello_agy_subscription_live_v1(
 # CS Server multi-backend routing & management client API
 # ---------------------------------------------------------------------------
 
-fn _cs_json_headers(cfg: CsClientConfigV1, server_id: text = "", account_id: text = "") -> text:
-    var h = build_compat_headers(cfg.bearer_token)
-    if server_id.trim() != "":
-        h = "X-Caret-Server: " + server_id.trim() + "\n" + h
-    if account_id.trim() != "":
-        h = "X-Caret-Account: " + account_id.trim() + "\n" + h
-    h
+fn _cs_http_json_ex(
+    cfg: CsClientConfigV1,
+    method: text,
+    path: text,
+    server_id: text,
+    account_id: text,
+    extra_headers: [(text, text)],
+    body: text,
+    transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<text, text>:
+    val base = cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http)?
+    val hdrs = _cs_build_headers_checked(cfg, server_id, account_id, extra_headers)?
+    val req = CompatRequest(
+        method: method,
+        url: base + path,
+        headers: hdrs,
+        body: body
+    )
+    val res = transport(req)
+    _cs_check_response_size(cfg, res.1)?
+    if res.0 < 200 or res.0 >= 300:
+        return Err(_cs_format_http_err("cs-http-", res.0, res.1, res.2, cfg.bearer_token))
+    Ok(res.1)
 
 fn _cs_http_json(
     cfg: CsClientConfigV1,
@@ -375,17 +477,7 @@ fn _cs_http_json(
     body: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val req = CompatRequest(
-        method: method,
-        url: _trim_trailing_slash(cfg.cs_server_url) + path,
-        headers: _cs_json_headers(cfg, "", ""),
-        body: body
-    )
-    val res = transport(req)
-    if res.0 < 200 or res.0 >= 300:
-        val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
-        return Err("cs-http-" + res.0.to_text() + ":" + detail)
-    Ok(res.1)
+    _cs_http_json_ex(cfg, method, path, "", "", [], body, transport)
 
 pub fn cs_client_chat_via_server_v1(
     cfg: CsClientConfigV1,
@@ -397,6 +489,21 @@ pub fn cs_client_chat_via_server_v1(
 ) -> CsHelloResultV1:
     val use_model = if model.trim() == "": server_id.trim() else: model.trim()
     val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val route = "cs_client->cs_server->" + server_id
+    val base = match cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http):
+        case Ok(u): u
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: route, provider: server_id, model: use_model,
+                content: "", subscription_id: account_id, status_code: 400, error: e
+            )
+    val hdrs = match _cs_build_headers_checked(cfg, server_id, account_id, []):
+        case Ok(h): h
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: route, provider: server_id, model: use_model,
+                content: "", subscription_id: account_id, status_code: 400, error: e
+            )
     val messages_json = ja([build_message_json("user", use_prompt)])
     val req_body = jo4(
         jp("model", js(use_model)),
@@ -406,14 +513,20 @@ pub fn cs_client_chat_via_server_v1(
     )
     val req = CompatRequest(
         method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/v1/chat/completions",
-        headers: _cs_json_headers(cfg, server_id, account_id),
+        url: base + "/v1/chat/completions",
+        headers: hdrs,
         body: req_body
     )
     val res = transport(req)
-    val route = "cs_client->cs_server->" + server_id
+    match _cs_check_response_size(cfg, res.1):
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: route, provider: server_id, model: use_model,
+                content: "", subscription_id: account_id, status_code: 502, error: e
+            )
+        case Ok(_): ()
     if res.0 != 200:
-        val err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
+        val raw_err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
         return CsHelloResultV1(
             ok: false,
             route: route,
@@ -422,7 +535,7 @@ pub fn cs_client_chat_via_server_v1(
             content: "",
             subscription_id: account_id,
             status_code: res.0,
-            error: err
+            error: cs_client_redact_secret_v1(raw_err, cfg.bearer_token)
         )
     val parsed = parse_compat_response(res.1)
     if parsed.is_error:
@@ -434,7 +547,7 @@ pub fn cs_client_chat_via_server_v1(
             content: "",
             subscription_id: account_id,
             status_code: 502,
-            error: parsed.error
+            error: cs_client_redact_secret_v1(parsed.error, cfg.bearer_token)
         )
     CsHelloResultV1(
         ok: true,
@@ -482,7 +595,8 @@ pub fn cs_client_account_usage_v1(
     sub_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val path = if sub_id.trim() == "": "/v1/accounts/usage" else: "/v1/accounts/usage?sub_id=" + sub_id.trim()
+    val safe_sub = cs_client_validate_query_value_v1("sub_id", sub_id)?
+    val path = if safe_sub == "": "/v1/accounts/usage" else: "/v1/accounts/usage?sub_id=" + safe_sub
     _cs_http_json(cfg, "GET", path, "", transport)
 
 pub fn cs_client_register_server_v1(
@@ -555,7 +669,8 @@ pub fn cs_client_revoke_access_v1(
     grant_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    _cs_http_json(cfg, "DELETE", "/v1/access/" + grant_id.trim(), "", transport)
+    val safe_id = cs_client_validate_path_segment_v1("grant_id", grant_id)?
+    _cs_http_json(cfg, "DELETE", "/v1/access/" + safe_id, "", transport)
 
 pub fn cs_client_setup_html_v1(
     cfg: CsClientConfigV1,
@@ -607,20 +722,22 @@ pub fn cs_client_start_account_login_v1(
     user_code: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
+    val safe_sub = cs_client_validate_path_segment_v1("sub_id", sub_id)?
     val body = jo4(
         jp("owner_id", js(owner_id)),
-        jp("profile_label", js(sub_id)),
+        jp("profile_label", js(safe_sub)),
         jp("verification_uri", js(verification_uri)),
         jp("user_code", js(user_code))
     )
-    _cs_http_json(cfg, "POST", "/cs/v1/accounts/" + sub_id.trim() + "/login", body, transport)
+    _cs_http_json(cfg, "POST", "/cs/v1/accounts/" + safe_sub + "/login", body, transport)
 
 pub fn cs_client_logout_account_v1(
     cfg: CsClientConfigV1,
     sub_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    _cs_http_json(cfg, "POST", "/cs/v1/accounts/" + sub_id.trim() + "/logout", jo3(jp("sub_id", js(sub_id)), jp("action", js("logout")), jp("scope", js("local"))), transport)
+    val safe_sub = cs_client_validate_path_segment_v1("sub_id", sub_id)?
+    _cs_http_json(cfg, "POST", "/cs/v1/accounts/" + safe_sub + "/logout", jo3(jp("sub_id", js(safe_sub)), jp("action", js("logout")), jp("scope", js("local"))), transport)
 
 pub fn cs_client_list_approvals_v1(
     cfg: CsClientConfigV1,
@@ -634,18 +751,10 @@ pub fn cs_client_claim_approval_v1(
     device_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val hdrs = "X-Caret-Device: " + device_id.trim() + "\n" + _cs_json_headers(cfg, "", "")
-    val req = CompatRequest(
-        method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/approvals/" + approval_id.trim() + "/claim",
-        headers: hdrs,
-        body: jo3(jp("approval_id", js(approval_id)), jp("device_id", js(device_id)), jp("action", js("claim")))
-    )
-    val res = transport(req)
-    if res.0 < 200 or res.0 >= 300:
-        val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
-        return Err("cs-http-" + res.0.to_text() + ":" + detail)
-    Ok(res.1)
+    val safe_approval = cs_client_validate_path_segment_v1("approval_id", approval_id)?
+    val safe_device = cs_client_validate_header_value_v1("X-Caret-Device", device_id)?
+    val body = jo3(jp("approval_id", js(safe_approval)), jp("device_id", js(safe_device)), jp("action", js("claim")))
+    _cs_http_json_ex(cfg, "POST", "/cs/v1/approvals/" + safe_approval + "/claim", "", "", [("X-Caret-Device", safe_device)], body, transport)
 
 pub fn cs_client_config_validate_v1(
     cfg: CsClientConfigV1,
@@ -661,18 +770,8 @@ pub fn cs_client_config_apply_v1(
     policy_sdn: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val hdrs = "If-Match: " + expected_revision.to_text() + "\n" + _cs_json_headers(cfg, "", "")
-    val req = CompatRequest(
-        method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/config/apply",
-        headers: hdrs,
-        body: jo3(jp("policy_sdn", js(policy_sdn)), jp("action", js("apply")), jp("expected_revision", expected_revision.to_text()))
-    )
-    val res = transport(req)
-    if res.0 < 200 or res.0 >= 300:
-        val detail = if res.2.trim() != "": res.2.trim() else: res.1.trim()
-        return Err("cs-http-" + res.0.to_text() + ":" + detail)
-    Ok(res.1)
+    val body = jo3(jp("policy_sdn", js(policy_sdn)), jp("action", js("apply")), jp("expected_revision", expected_revision.to_text()))
+    _cs_http_json_ex(cfg, "POST", "/cs/v1/config/apply", "", "", [("If-Match", expected_revision.to_text())], body, transport)
 
 pub fn cs_client_config_rollback_v1(
     cfg: CsClientConfigV1,
@@ -691,6 +790,24 @@ pub fn cs_client_chat_with_idempotency_v1(
 ) -> CsHelloResultV1:
     val use_model = if model.trim() == "": server_id.trim() else: model.trim()
     val use_prompt = if prompt.trim() == "": "Say hello world" else: prompt
+    val route = "cs_client->cs_server->" + server_id
+    val base = match cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http):
+        case Ok(u): u
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: route, provider: server_id, model: use_model,
+                content: "", subscription_id: account_id, status_code: 400, error: e
+            )
+    var extras: [(text, text)] = []
+    if idempotency_key.trim() != "":
+        extras.push(("Idempotency-Key", idempotency_key.trim()))
+    val hdrs = match _cs_build_headers_checked(cfg, server_id, account_id, extras):
+        case Ok(h): h
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: route, provider: server_id, model: use_model,
+                content: "", subscription_id: account_id, status_code: 400, error: e
+            )
     val messages_json = ja([build_message_json("user", use_prompt)])
     val req_body = jo4(
         jp("model", js(use_model)),
@@ -698,28 +815,33 @@ pub fn cs_client_chat_with_idempotency_v1(
         jp("account", js(account_id.trim())),
         jp("messages", messages_json)
     )
-    var hdrs = _cs_json_headers(cfg, server_id, account_id)
-    if idempotency_key.trim() != "":
-        hdrs = "Idempotency-Key: " + idempotency_key.trim() + "\n" + hdrs
     val req = CompatRequest(
         method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/v1/chat/completions",
+        url: base + "/v1/chat/completions",
         headers: hdrs,
         body: req_body
     )
     val res = transport(req)
-    val route = "cs_client->cs_server->" + server_id
+    match _cs_check_response_size(cfg, res.1):
+        case Err(e):
+            return CsHelloResultV1(
+                ok: false, route: route, provider: server_id, model: use_model,
+                content: "", subscription_id: account_id, status_code: 502, error: e
+            )
+        case Ok(_): ()
     if res.0 != 200:
-        val err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
+        val raw_err = if res.2.trim() != "": res.2.trim() elif res.1.trim() != "": res.1.trim() else: "http error " + res.0.to_text()
         return CsHelloResultV1(
             ok: false, route: route, provider: server_id, model: use_model,
-            content: "", subscription_id: account_id, status_code: res.0, error: err
+            content: "", subscription_id: account_id, status_code: res.0,
+            error: cs_client_redact_secret_v1(raw_err, cfg.bearer_token)
         )
     val parsed = parse_compat_response(res.1)
     if parsed.is_error:
         return CsHelloResultV1(
             ok: false, route: route, provider: server_id, model: use_model,
-            content: "", subscription_id: account_id, status_code: 502, error: parsed.error
+            content: "", subscription_id: account_id, status_code: 502,
+            error: cs_client_redact_secret_v1(parsed.error, cfg.bearer_token)
         )
     CsHelloResultV1(
         ok: true, route: route, provider: server_id,
@@ -732,48 +854,21 @@ pub fn cs_client_setup_page_v1(
     route: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val path = if route.trim() == "": "/setup" else: route.trim()
-    val req = CompatRequest(
-        method: "GET",
-        url: _trim_trailing_slash(cfg.cs_server_url) + path,
-        headers: _cs_json_headers(cfg, "", ""),
-        body: ""
-    )
-    val res = transport(req)
-    if res.0 != 200:
-        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
-    Ok(res.1)
+    val safe_route = cs_client_validate_setup_route_v1(route)?
+    _cs_http_json_ex(cfg, "GET", safe_route, "", "", [], "", transport)
 
 pub fn cs_client_provider_capabilities_v1(
     cfg: CsClientConfigV1,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val req = CompatRequest(
-        method: "GET",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/providers/capabilities",
-        headers: _cs_json_headers(cfg, "", ""),
-        body: ""
-    )
-    val res = transport(req)
-    if res.0 != 200:
-        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
-    Ok(res.1)
+    _cs_http_json_ex(cfg, "GET", "/cs/v1/providers/capabilities", "", "", [], "", transport)
 
 pub fn cs_client_usage_ingest_v1(
     cfg: CsClientConfigV1,
     body_json: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val req = CompatRequest(
-        method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/usage/ingest",
-        headers: _cs_json_headers(cfg, "", ""),
-        body: body_json
-    )
-    val res = transport(req)
-    if res.0 != 200:
-        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
-    Ok(res.1)
+    _cs_http_json_ex(cfg, "POST", "/cs/v1/usage/ingest", "", "", [], body_json, transport)
 
 pub fn cs_client_server_action_v1(
     cfg: CsClientConfigV1,
@@ -781,30 +876,27 @@ pub fn cs_client_server_action_v1(
     action: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val req = CompatRequest(
-        method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/cs/v1/servers/" + server_id.trim() + "/actions",
-        headers: _cs_json_headers(cfg, "", ""),
-        body: "{\"action\":\"" + action.trim() + "\"}"
-    )
-    val res = transport(req)
-    if res.0 != 200:
-        return Err("cs-http-" + res.0.to_text() + ":" + res.1)
-    Ok(res.1)
+    val safe_server = cs_client_validate_path_segment_v1("server_id", server_id)?
+    val safe_action = cs_client_validate_path_segment_v1("action", action)?
+    val body = jo1(jp("action", js(safe_action)))
+    _cs_http_json_ex(cfg, "POST", "/cs/v1/servers/" + safe_server + "/actions", "", "", [], body, transport)
 
 pub fn cs_client_slang_capabilities_v1(
     slang_url: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
+    val safe_url = cs_client_validate_loopback_url_v1(slang_url)?
     val req = CompatRequest(
         method: "GET",
-        url: _trim_trailing_slash(slang_url) + "/v1/slang/capabilities",
+        url: safe_url + "/v1/slang/capabilities",
         headers: "",
         body: ""
     )
     val res = transport(req)
+    if res.1.byte_len() > CS_CLIENT_DEFAULT_MAX_RESPONSE_BYTES:
+        return Err("cs-response-too-large")
     if res.0 != 200:
-        return Err("slang-http-" + res.0.to_text() + ":" + res.1)
+        return Err(_cs_format_http_err("slang-http-", res.0, res.1, res.2, ""))
     Ok(res.1)
 
 pub fn cs_client_chat_multiturn_v1(
@@ -817,13 +909,22 @@ pub fn cs_client_chat_multiturn_v1(
     stream: bool,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> (i64, text, text):
+    val base = match cs_client_validate_base_url_v1(cfg.cs_server_url, cfg.allow_insecure_remote_http):
+        case Ok(u): u
+        case Err(e): return (400, "", e)
+    val hdrs = match _cs_build_headers_checked(cfg, server_id, account_id, []):
+        case Ok(h): h
+        case Err(e): return (400, "", e)
+    val msgs = messages_json.trim()
+    if not msgs.starts_with("[") or not msgs.ends_with("]"):
+        return (400, "", "cs-client-invalid-messages-json")
     val use_model = if model.trim() == "": server_id.trim() else: model.trim()
     val stream_txt = if stream: "true" else: "false"
     var req_body = jo5(
         jp("model", js(use_model)),
         jp("server", js(server_id.trim())),
         jp("account", js(account_id.trim())),
-        jp("messages", messages_json),
+        jp("messages", msgs),
         jp("stream", stream_txt)
     )
     if max_tokens > 0:
@@ -831,18 +932,22 @@ pub fn cs_client_chat_multiturn_v1(
             "," + jp("max_tokens", max_tokens.to_text()) + "}"
     val req = CompatRequest(
         method: "POST",
-        url: _trim_trailing_slash(cfg.cs_server_url) + "/v1/chat/completions",
-        headers: _cs_json_headers(cfg, server_id, account_id),
+        url: base + "/v1/chat/completions",
+        headers: hdrs,
         body: req_body
     )
-    transport(req)
+    val res = transport(req)
+    match _cs_check_response_size(cfg, res.1):
+        case Err(e): (502, "", e)
+        case Ok(_): res
 
 pub fn cs_client_get_operation_v1(
     cfg: CsClientConfigV1,
     op_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    _cs_http_json(cfg, "GET", "/cs/v1/operations/" + op_id.trim(), "", transport)
+    val safe_op = cs_client_validate_path_segment_v1("op_id", op_id)?
+    _cs_http_json(cfg, "GET", "/cs/v1/operations/" + safe_op, "", transport)
 
 pub fn cs_client_get_events_v1(
     cfg: CsClientConfigV1,
@@ -850,7 +955,9 @@ pub fn cs_client_get_events_v1(
     format: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    val fmt = format.trim().lower()
+    if since_id < 0:
+        return Err("cs-client-invalid-since-id")
+    val fmt = cs_client_validate_event_format_v1(format)?
     var path = "/cs/v1/events?since_id=" + since_id.to_text()
     if fmt != "":
         path = path + "&format=" + fmt
@@ -877,14 +984,16 @@ pub fn cs_client_resume_session_v1(
     session_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    _cs_http_json(cfg, "POST", "/cs/v1/sessions/" + session_id.trim() + "/resume", "{}", transport)
+    val safe_sid = cs_client_validate_path_segment_v1("session_id", session_id)?
+    _cs_http_json(cfg, "POST", "/cs/v1/sessions/" + safe_sid + "/resume", "{}", transport)
 
 pub fn cs_client_cancel_session_v1(
     cfg: CsClientConfigV1,
     session_id: text,
     transport: fn(CompatRequest) -> (i64, text, text)
 ) -> Result<text, text>:
-    _cs_http_json(cfg, "POST", "/cs/v1/sessions/" + session_id.trim() + "/cancel", "{}", transport)
+    val safe_sid = cs_client_validate_path_segment_v1("session_id", session_id)?
+    _cs_http_json(cfg, "POST", "/cs/v1/sessions/" + safe_sid + "/cancel", "{}", transport)
 
 pub fn cs_client_qualify_providers_v1(
     cfg: CsClientConfigV1,
@@ -892,7 +1001,7 @@ pub fn cs_client_qualify_providers_v1(
 ) -> Result<text, text>:
     _cs_http_json(cfg, "GET", "/cs/v1/providers/qualify", "", transport)
 
-export CsClientConfigV1, CsHelloResultV1, cs_client_http_transport_v1
+export CsClientConfigV1, CsHelloResultV1, cs_client_http_transport_v1, cs_client_http_transport_with_timeout_v1
 export cs_server_local_llm_handle_v1, cs_server_local_llm_start_v1
 export cs_client_health_v1, cs_client_models_v1
 export cs_client_hello_local_llm_v1, cs_client_hello_agy_subscription_v1
