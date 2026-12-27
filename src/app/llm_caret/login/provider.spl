@@ -291,8 +291,32 @@ pub fn login_slash_command_safe_v1(kind: LoginProviderKindV1, command_text: text
         return Err("slash-command-unsupported-do-not-send-as-prompt:" + caps.program)
     Ok(clean)
 
+pub fn login_provider_to_sdk_name_v1(kind: LoginProviderKindV1) -> text:
+    # Maps Caret login providers to SDK `ProviderCliProviderV1` wire names.
+    # Returns "" for Caret-local `Slang` (runtime-backed, not a provider CLI).
+    match kind:
+        case LoginProviderKindV1.Agy: "agy"
+        case LoginProviderKindV1.Codex: "codex"
+        case LoginProviderKindV1.Claude: "claude"
+        case LoginProviderKindV1.Kimi: "kimi"
+        case LoginProviderKindV1.Gemini: "gemini"
+        case LoginProviderKindV1.Slang: ""
+
+pub fn login_provider_from_sdk_name_v1(name: text) -> Option<LoginProviderKindV1>:
+    match name.trim().lower():
+        case "agy": Some(LoginProviderKindV1.Agy)
+        case "codex": Some(LoginProviderKindV1.Codex)
+        case "claude": Some(LoginProviderKindV1.Claude)
+        case "kimi": Some(LoginProviderKindV1.Kimi)
+        case "gemini": Some(LoginProviderKindV1.Gemini)
+        case _: None
+
+pub fn login_provider_is_sdk_contract_v1(kind: LoginProviderKindV1) -> bool:
+    login_provider_to_sdk_name_v1(kind) != ""
+
 export LoginProviderKindV1, LoginAuthModeV1, LoginIsolationPolicyV1, ProviderCapabilityV1
 export login_provider_name_v1, login_provider_from_name_v1
+export login_provider_to_sdk_name_v1, login_provider_from_sdk_name_v1, login_provider_is_sdk_contract_v1
 export login_auth_mode_name_v1, login_auth_mode_from_name_v1
 export login_isolation_name_v1, login_isolation_from_name_v1, login_isolation_is_strong_v1
 export login_provider_capabilities_v1, login_filter_override_env_v1

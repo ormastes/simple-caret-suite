@@ -11,6 +11,25 @@ use app.llm_caret.client.bootstrap.{
     cs_server_mode_name_v1,
     cs_server_mode_resolve_v1
 }
+use app.llm_caret.login.provider.{
+    LoginProviderKindV1,
+    login_provider_to_sdk_name_v1,
+    login_provider_from_sdk_name_v1,
+    login_provider_is_sdk_contract_v1
+}
+use app.llm_caret.login.manager.{
+    LoginProfileV1,
+    login_profile_to_subscription_fields_v1,
+    login_profile_matches_subscription_v1
+}
+use app.llm_caret.login.observations.{
+    ObservationStatusV1,
+    QuotaBucketV1,
+    QuotaGroupV1,
+    UsageObservationV1,
+    usage_observation_allowance_summary_v1,
+    usage_observation_inapplicable_v1
+}
 
 describe "LLM Login Manager — Three Execution & Server Modes":
     it "LLM-10: defaults to Mode 1 direct_local with zero daemon probes or spawns":
@@ -85,3 +104,26 @@ describe "LLM Login Manager — Three Execution & Server Modes":
         val p_env = cs_server_mode_resolve_v1(CsServerModeInputsV1(env_local_scv_temp_server: true))
         expect(p_env.exit_code).to_equal(0)
         expect(p_env.mode_name).to_equal("local_temp_daemon")
+
+    it "MDSOC+ dedup bridges link login/* cleanly to SDK ProviderCliProviderV1, auth store, and usage summary":
+        expect(login_provider_to_sdk_name_v1(LoginProviderKindV1.Agy)).to_equal("agy")
+        expect(login_provider_to_sdk_name_v1(LoginProviderKindV1.Slang)).to_equal("")
+        expect(login_provider_is_sdk_contract_v1(LoginProviderKindV1.Codex)).to_equal(true)
+        expect(login_provider_is_sdk_contract_v1(LoginProviderKindV1.Slang)).to_equal(false)
+        expect(login_provider_from_sdk_name_v1("claude").?).to_equal(true)
+        expect(login_provider_from_sdk_name_v1("slang").?).to_equal(false)
+
+        val prof = LoginProfileV1(id: "agy/personal", alias: "personal", provider: LoginProviderKindV1.Agy, config_dir: "/home/u")
+        expect(login_profile_to_subscription_fields_v1(prof)).to_contain("sub_id=personal;provider=agy;label=agy/personal")
+        expect(login_profile_matches_subscription_v1(prof, "personal", "agy", "/home/u")).to_equal(true)
+        expect(login_profile_matches_subscription_v1(prof, "work", "agy", "/home/u")).to_equal(false)
+
+        val u_inapp = usage_observation_inapplicable_v1("local_slang", 1000)
+        expect(usage_observation_allowance_summary_v1(u_inapp)).to_equal("inapplicable")
+        val u_obs = UsageObservationV1(
+            status: ObservationStatusV1.Observed,
+            observed_at_utc_ms: 1000,
+            source: "agy_usage_json",
+            groups: [QuotaGroupV1(name: "g", buckets: [QuotaBucketV1(id: "g-5h", name: "5h", window: "5h", remaining_pct: 55, has_remaining: true, unlimited: false, reset_time_utc: "")])]
+        )
+        expect(usage_observation_allowance_summary_v1(u_obs)).to_equal("g-5h=55%")

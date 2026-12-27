@@ -305,8 +305,12 @@ Caret Suite supports three explicit launch modes across `cs` and `cs-login`:
 - `--direct` + any server/temp-server flag or env -> exit `2` (`conflicting_direct_and_server_flags`).
 - Explicit specified server (`--server` / `CS_SERVER_URL` / `SCV_SERVER_URL`) + local temp server flag or env -> exit `5` (`conflicting_specified_and_local_temp_server`).
 
-### Interactive CS TUI Pane Wrapping
-When `--tmux-target <S:W>` is requested, `cs-login agy` launches **`cs-login tui`** (unless `--raw-cli` is explicitly passed) so the user sees the full Caret Suite (`cs`) TUI banner (mode, server endpoint, profile, identity, verification state), roster & quota bar, bordered live agent viewport (attached to detached SMUX/tmux session `cs-smux-<alias>`), status line, and interactive `cs>` composer (`/switch`, `/usage`, `/mode`, `/server`, `/quit`).
+### Interactive CS TUI, Desktop GUI & Future Mobile GUI Surfaces
+Interactive panes launched with `--tmux-target <S:W>` MUST use the canonical **`cs`** binary (`src/app/llm_caret/cs_main.spl`, 2-column split TUI in `src/app/llm_caret/cs_dashboard.spl`), never a parallel TUI shim (the temporary `src/app/llm_caret/login/tui.spl` shim was removed during MDSOC+ deduplication). If no native `cs` binary is installed yet, `cs-login agy --tmux-target` fails closed (`exit 4`, `cs_tui_binary_not_installed`) unless `--raw-cli` is explicitly passed for a bare provider CLI.
+
+Desktop GUI (`cs_gui.spl`, `cs_gui_native_host.spl`, A2UI) and the future Mobile GUI (responsive iOS/Android touch client over A2UI + authenticated TLS `simple-cs-server`, Mode 2 only) share the same `30.app_core` contract. See:
+- [`doc/04_architecture/caret_suite_mdsoc_plus_architecture.md`](../04_architecture/caret_suite_mdsoc_plus_architecture.md)
+- [`doc/05_design/caret_suite_surfaces_tui_gui_mobile.md`](caret_suite_surfaces_tui_gui_mobile.md)
 
 ### Additional Release Gates
 - **LLM-10** — Default Mode 1 (`direct_local`) starts zero daemons, makes zero daemon probes, and opens local CLI whether locally signed in or not. Explicit `--account` with `--non-interactive` preserves `LLM-01`.

@@ -21,11 +21,9 @@ Support three explicit, predictable launch modes across `cs` and `cs-login` whil
 3. Explicit specified server (`--server` / `CS_SERVER_URL` / `SCV_SERVER_URL`) combined with local-temp-server flag/env -> fail closed with **exit `5`** (`conflicting_specified_and_local_temp_server`).
 4. Mode 2 unreachable daemon -> fail closed with **exit `4`** (`specified_server_unreachable`); never spawns a local daemon and never redirects locally.
 
-## CS TUI Pane Wrapping Contract
+## Canonical `cs` Surface Ownership (Updated after MDSOC+ Deduplication)
 
-Previously, `cs-login agy --tmux-target <S:W>` split a tmux pane running raw `agy` directly, leaving no visible Caret Suite TUI header, roster, mode indicator, server endpoint, or composer bar.
-
-With `src/app/llm_caret/login/tui.spl`:
-- `cs-login agy --tmux-target <S:W>` launches **`cs-login tui`** (forwarding `--account`, `--launch-mode`, `--server`, `--port`, `--state-dir`, `--workdir`, and `CARET_LOGIN_STORE_PATH`) unless `--raw-cli` is explicitly requested.
-- The TUI uses pure ASCII borders (`+`, `-`, `|`, `=`) and ANSI color escapes (`\x1b[...m`) over lightweight `std.nogc_sync_mut.tui.terminal` primitives, avoiding UTF-8 truncation issues and keeping the native binary build fast and low-RSS.
-- The backing LLM CLI runs in a detached tmux/SMUX session (`cs-smux-<alias>`), keeping session state alive across TUI detach/reattach and supporting `/switch <alias>` safely (preserving the original session if target auth fails, `LLM-04`), `/usage`, `/mode`, `/server <op>`, and `/quit`.
+The interim single-column `src/app/llm_caret/login/tui.spl` shim has been **deleted** to avoid duplicating the real Caret Suite dashboard:
+- `cs-login agy --tmux-target <S:W>` resolves the **canonical `cs` binary** (`src/app/llm_caret/cs_main.spl`, 2-column split TUI in `src/app/llm_caret/cs_dashboard.spl`) unless `--raw-cli` is explicitly requested.
+- If no native `cs` binary is installed yet, it fails closed with **exit `4`** (`cs_tui_binary_not_installed`).
+- All three surfaces (**TUI**, **Desktop GUI**, and **future Mobile GUI**) share `30.app_core` (`a2ui/cs_app_interface.spl`); see [`doc/04_architecture/caret_suite_mdsoc_plus_architecture.md`](../../04_architecture/caret_suite_mdsoc_plus_architecture.md) and [`doc/05_design/caret_suite_surfaces_tui_gui_mobile.md`](../../05_design/caret_suite_surfaces_tui_gui_mobile.md).

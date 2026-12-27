@@ -209,7 +209,27 @@ pub fn usage_observation_json_v1(u: UsageObservationV1) -> text:
         "\",\"unavailable_reason\":\"" + cs_client_json_escape_v1(u.unavailable_reason) +
         "\",\"groups\":[" + groups_json.join(",") + "]}")
 
+pub fn usage_observation_allowance_summary_v1(u: UsageObservationV1) -> text:
+    # Compact allowance summary aligned with `auth/account_usage_v1.spl`
+    # (`AccountAllowanceSnapshotV1`). Never coerces missing/unknown to 0.
+    if u.status == ObservationStatusV1.Inapplicable:
+        return "inapplicable"
+    if u.status != ObservationStatusV1.Observed:
+        if u.unavailable_reason != "":
+            return "unknown:" + u.unavailable_reason
+        return "unknown"
+    var parts: [text] = []
+    for g in u.groups:
+        for b in g.buckets:
+            if b.unlimited:
+                parts.push(b.id + "=unlimited")
+            elif b.has_remaining:
+                parts.push(b.id + "=" + b.remaining_pct.to_text() + "%")
+            else:
+                parts.push(b.id + "=unknown")
+    if parts.len() > 0: parts.join(" ") else: "unknown"
+
 export ObservationStatusV1, QuotaBucketV1, QuotaGroupV1, UsageObservationV1, LoginObservationV1
 export observation_status_name_v1, usage_observation_unknown_v1, usage_observation_inapplicable_v1
 export login_observation_unknown_v1, login_redact_diagnostics_v1
-export quota_bucket_json_v1, usage_observation_json_v1
+export quota_bucket_json_v1, usage_observation_json_v1, usage_observation_allowance_summary_v1

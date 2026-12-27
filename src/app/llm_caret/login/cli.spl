@@ -18,7 +18,6 @@ use app.llm_caret.client.bootstrap.{
     CsServerModePlanV1,
     cs_server_mode_resolve_v1
 }
-use app.llm_caret.login.tui.{cs_login_tui_run_v1}
 use app.llm_caret.cs_client_hardening_v1.{
     cs_client_is_loopback_host_v1,
     cs_client_parse_http_status_v1,
@@ -254,14 +253,18 @@ fn _ensure_local_server_inner(host: text, port: i64, state_dir: text) -> (i64, b
         waited = waited + 200
     (LOGIN_EXIT_SERVICE_UNAVAILABLE, false, "readiness_timeout", daemon_pid)
 
-fn _resolve_self_bin() -> text:
+fn _resolve_real_cs_bin() -> Result<text, text>:
     val home = _env_or("HOME", "")
-    val explicit = env_get("CS_LOGIN_BIN")
-    if explicit != "" and file_exists(explicit):
-        return explicit
-    if home != "" and file_exists(home + "/.local/bin/cs-login"):
-        return home + "/.local/bin/cs-login"
-    "cs-login"
+    val candidates = [
+        env_get("SIMPLE_CS_NATIVE"),
+        (if home != "": home + "/.local/bin/cs" else: ""),
+        "build/bootstrap/caret-package/cs",
+        "bin/release/x86_64-unknown-linux-gnu/cs"
+    ]
+    for c in candidates:
+        if c != "" and file_exists(c):
+            return cs_client_validate_cli_exe_v1(c)
+    Err("cs_tui_binary_not_installed")
 
 fn _spawn_tmux_pane(tmux_target: text, cmd: text) -> Result<text, text>:
     val tmux_fmt = "#" + "{" + "pane_id" + "}"
@@ -270,25 +273,23 @@ fn _spawn_tmux_pane(tmux_target: text, cmd: text) -> Result<text, text>:
         return Err("tmux_split_failed")
     Ok(sp.0.trim())
 
-fn _build_tui_tmux_cmd(alias: text, mode_plan: CsServerModePlanV1, server_ep: text, port: i64, state_dir: text, workdir: text) -> text:
+fn _build_real_cs_tmux_cmd(cs_bin: text, mode_plan: CsServerModePlanV1, server_ep: text, port: i64, state_dir: text, workdir: text) -> text:
     var parts: [text] = []
     val store = env_get("CARET_LOGIN_STORE_PATH")
     if store != "":
         parts.push("CARET_LOGIN_STORE_PATH='" + store.replace("'", "'\\''") + "'")
-    val self_bin = _resolve_self_bin()
     var cmd = ""
-    if parts.len() > 0:
-        cmd = "env " + parts.join(" ") + " "
-    cmd = cmd + "'" + self_bin.replace("'", "'\\''") + "' tui"
-    if alias != "":
-        cmd = cmd + " --account '" + alias.replace("'", "'\\''") + "'"
-    cmd = cmd + " --launch-mode '" + mode_plan.mode_name + "'"
-    if server_ep != "":
-        cmd = cmd + " --server '" + server_ep.replace("'", "'\\''") + "'"
-    if mode_plan.mode == CsServerLaunchModeV1.LocalHiddenTempDaemon:
-        cmd = cmd + " --local-temp-server --port " + port.to_text() + " --state-dir '" + state_dir.replace("'", "'\\''") + "'"
     if workdir != "":
-        cmd = cmd + " --workdir '" + workdir.replace("'", "'\\''") + "'"
+        cmd = "cd '" + workdir.replace("'", "'\\''") + "' && "
+    if parts.len() > 0:
+        cmd = cmd + "env " + parts.join(" ") + " "
+    cmd = cmd + "'" + cs_bin.replace("'", "'\\''") + "'"
+    if mode_plan.mode == CsServerLaunchModeV1.SpecifiedDaemonServer:
+        cmd = cmd + " --use-scv-server --server '" + server_ep.replace("'", "'\\''") + "'"
+    elif mode_plan.mode == CsServerLaunchModeV1.LocalHiddenTempDaemon:
+        cmd = cmd + " --local-temp-server"
+    else:
+        cmd = cmd + " --direct"
     cmd
 
 fn _cmd_mode(args: [text]) -> i64:
@@ -723,7 +724,12 @@ fn _agy_server_managed_launch(args: [text], mode_plan: CsServerModePlanV1, serve
             if workdir != "":
                 cmd = "cd '" + workdir.replace("'", "'\\''") + "' && " + cmd
         else:
-            cmd = _build_tui_tmux_cmd(p.alias, mode_plan, server_ep, port, state_dir, workdir)
+            val cs_bin = match _resolve_real_cs_bin():
+                case Ok(cb): cb
+                case Err(_):
+                    print "{\"launch_mode\":\"" + mode_plan.mode_name + "\",\"daemon_used\":true,\"server_endpoint\":\"" + cs_client_json_escape_v1(server_ep) + "\",\"error\":\"cs_tui_binary_not_installed\",\"hint\":\"build/install real cs from src/app/llm_caret/cs_main.spl or pass --raw-cli for bare provider CLI\"}"
+                    return LOGIN_EXIT_SERVICE_UNAVAILABLE
+            cmd = _build_real_cs_tmux_cmd(cs_bin, mode_plan, server_ep, port, state_dir, workdir)
         val pane_id = match _spawn_tmux_pane(tmux_target, cmd):
             case Ok(id): id
             case Err(e):
@@ -843,7 +849,12 @@ fn _cmd_agy(args: [text]) -> i64:
             if workdir != "":
                 cmd = "cd '" + workdir.replace("'", "'\\''") + "' && " + cmd
         else:
-            cmd = _build_tui_tmux_cmd(alias, mode_plan, "", port, state_dir, workdir)
+            val cs_bin = match _resolve_real_cs_bin():
+                case Ok(cb): cb
+                case Err(_):
+                    print "{\"launch_mode\":\"direct_local\",\"daemon_used\":false,\"error\":\"cs_tui_binary_not_installed\",\"hint\":\"build/install real cs from src/app/llm_caret/cs_main.spl or pass --raw-cli for bare provider CLI\"}"
+                    return LOGIN_EXIT_SERVICE_UNAVAILABLE
+            cmd = _build_real_cs_tmux_cmd(cs_bin, mode_plan, "", port, state_dir, workdir)
         val pane_id = match _spawn_tmux_pane(tmux_target, cmd):
             case Ok(id): id
             case Err(e):
@@ -868,59 +879,17 @@ fn _cmd_agy(args: [text]) -> i64:
         "\",\"bin\":\"" + cs_client_json_escape_v1(bin) + "\"}"
     LOGIN_EXIT_OK
 
-fn _cmd_tui(args: [text]) -> i64:
-    val mode_plan = _resolve_launch_mode(args)
-    if mode_plan.exit_code != LOGIN_EXIT_OK:
-        print "cs-tui error: " + mode_plan.reason
-        return mode_plan.exit_code
-    val alias_in = _flag_value(args, "--account", _flag_value(args, "--profile", ""))
-    val workdir = _flag_value(args, "--workdir", "")
-    val frame_once = _has_flag(args, "--frame-once")
-    var mgr = match _load_manager():
-        case Ok(m): m
-        case Err(_): LlmLoginManagerV1.new()
-    var alias = alias_in
-    var config_dir = ""
-    if alias == "":
-        for pr in mgr.profiles:
-            if pr.provider == LoginProviderKindV1.Agy and pr.is_default:
-                alias = pr.alias
-                config_dir = pr.config_dir
-                break
-    else:
-        match mgr.find_profile("agy/" + alias):
-            case Some(pr): config_dir = pr.config_dir
-            case None: ()
-    val bin = match _resolve_agy_bin():
-        case Ok(b): b
-        case Err(e):
-            print "cs-tui error: " + e
-            return LOGIN_EXIT_SERVICE_UNAVAILABLE
-    val probe_prof = LoginProfileV1(
-        id: "agy/" + (if alias != "": alias else: "local"),
-        alias: if alias != "": alias else: "local",
-        provider: LoginProviderKindV1.Agy,
-        config_dir: config_dir
-    )
-    val sr = _run_agy_status(probe_prof)
-    val parsed = agy_parse_login_status_v1(sr.0, sr.1, sr.2, _now_ms())
-    val badge = if parsed.authenticated: "VERIFIED" else: "LOCAL"
-    cs_login_tui_run_v1(
-        mgr, alias, config_dir, mode_plan.mode_name, mode_plan.endpoint,
-        bin, workdir, parsed.identity, badge, frame_once
-    )
-
 pub fn cs_login_cli_run_v1(raw_args: [text]) -> i64:
     if raw_args.len() == 0 or raw_args[0] == "-h" or raw_args[0] == "--help":
         print "cs-login -- Caret Suite LLM Login Manager CLI"
         print "  mode [--direct | --server ADDR | --use-cs-server | --use-scv-server | --local-temp-server | --local-scv-temp-server | --launch-mode MODE]"
         print "  server ensure|status|stop [--host H] [--port P] [--state-dir DIR]"
         print "  login add|list|inspect|usage|authorize|use|logout ..."
-        print "  tui [--account ALIAS] [--launch-mode MODE] [--server ADDR] [--workdir DIR] [--frame-once]"
         print "  agy [--account ALIAS] [--non-interactive] [--tmux-target S:W] [--raw-cli] [--workdir DIR] [--show] [--hello PROMPT] [--mode MODE]"
         print "      Mode 1 (default): direct_local (no daemon)"
         print "      Mode 2: --server ADDR | --use-cs-server | --use-scv-server (specified daemon, fail-closed)"
         print "      Mode 3: --local-temp-server | --local-scv-temp-server | --cs-server-auto (hidden local temp daemon)"
+        print "      Interactive UI uses canonical cs (src/app/llm_caret/cs_main.spl); pass --raw-cli for bare provider CLI."
         return LOGIN_EXIT_OK
     val cmd = raw_args[0]
     if cmd == "mode":
@@ -929,8 +898,6 @@ pub fn cs_login_cli_run_v1(raw_args: [text]) -> i64:
         return _cmd_server(raw_args)
     if cmd == "login":
         return _cmd_login(raw_args)
-    if cmd == "tui":
-        return _cmd_tui(raw_args)
     if cmd == "agy":
         return _cmd_agy(raw_args)
     print "unknown command: " + cmd
