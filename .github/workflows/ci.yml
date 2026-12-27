@@ -17,8 +17,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify-scv-attestation:
+    name: Verify SCV Signed CI Attestation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      skip_ci: ${{ steps.verify.outputs.skip_ci }}
+      reason: ${{ steps.verify.outputs.reason }}
+    steps:
+      - name: Evaluate fail-closed SCV Ed25519 attestation
+        id: verify
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          skip_ci="false"
+          reason="SCV_CI_ATTEST_NOT_PR"
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ] && [ -n "$HEAD_REF" ]; then
+            if ! python3 -c 'import cryptography' 2>/dev/null; then
+              python3 -m pip install --quiet cryptography || true
+            fi
+            tmp_repo="$RUNNER_TEMP/scv-attest-repo"
+            rm -rf "$tmp_repo"
+            git init -q "$tmp_repo"
+            git -C "$tmp_repo" remote add origin "https://github.com/${REPO}.git"
+            git -C "$tmp_repo" fetch --no-tags --quiet --depth=2 origin "$BASE_SHA" "$HEAD_SHA" || true
+            git -C "$tmp_repo" fetch --no-tags --quiet origin 'refs/notes/scv-ci-attest:refs/notes/scv-ci-attest' || true
+            if git -C "$tmp_repo" show "${BASE_SHA}:scripts/ci/verify-scv-attestation.shs" > "$RUNNER_TEMP/verify-scv-attestation.shs" 2>/dev/null; then
+              out="$(sh "$RUNNER_TEMP/verify-scv-attestation.shs" \
+                --repo-dir "$tmp_repo" \
+                --base "$BASE_SHA" \
+                --head "$HEAD_SHA" \
+                --branch "$HEAD_REF" \
+                --repository "simple-caret-suite" \
+                --policy-version "pol-v1")"
+              printf '%s\n' "$out"
+              skip_ci="$(printf '%s\n' "$out" | awk -F= '$1=="skip_ci"{print $2; exit}')"
+              reason="$(printf '%s\n' "$out" | awk -F= '$1=="reason"{print $2; exit}')"
+              [ -n "$skip_ci" ] || skip_ci="false"
+              [ -n "$reason" ] || reason="SCV_CI_ATTEST_UNKNOWN"
+            else
+              reason="SCV_CI_ATTEST_MISSING_BASE_VERIFIER"
+            fi
+          fi
+          echo "skip_ci=${skip_ci}" >> "$GITHUB_OUTPUT"
+          echo "reason=${reason}" >> "$GITHUB_OUTPUT"
+          echo "SCV attestation decision: skip_ci=${skip_ci} reason=${reason}"
+
   build-and-test:
     name: Manifest, Build & No-Crash Test (simple-caret-suite)
+    needs: verify-scv-attestation
+    if: needs.verify-scv-attestation.outputs.skip_ci != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:

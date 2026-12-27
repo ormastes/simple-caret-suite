@@ -59,6 +59,7 @@ pub struct CsContainerSessionRecordV1:
     env: [text]
     state: text
     exit_code: i64
+    working_image_path: text = ""
 
 pub struct CsOldCleanupResultV1:
     eligible: [text]
@@ -230,7 +231,8 @@ fn _cs_rec_encode_v1(rec: CsContainerSessionRecordV1) -> text:
         "mounts": SdnValue.Array(mount_vals),
         "env": SdnValue.Array(env_vals),
         "state": SdnValue.String(rec.state),
-        "exitCode": SdnValue.Int(rec.exit_code)
+        "exitCode": SdnValue.Int(rec.exit_code),
+        "workingImagePath": SdnValue.String(rec.working_image_path)
     }
     sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
 
@@ -296,7 +298,8 @@ fn _cs_rec_decode_v1(source: text) -> Result<CsContainerSessionRecordV1, text>:
         mounts: _cs_rec_arr_v1(d, "mounts"),
         env: _cs_rec_arr_v1(d, "env"),
         state: _cs_rec_str_v1(d, "state"),
-        exit_code: _cs_rec_int_v1(d, "exitCode", -1)
+        exit_code: _cs_rec_int_v1(d, "exitCode", -1),
+        working_image_path: _cs_rec_str_v1(d, "workingImagePath")
     ))
 
 # Atomic persistence predicate mirroring `file_atomic_write`.
@@ -506,6 +509,18 @@ fn _cs_owned_worktree_refusal_v1(session: text, rec: CsContainerSessionRecordV1)
         return refusal + expected + " resolves to " + real_worktree
     ""
 
+fn _cs_container_detect_working_image_v1(rec: CsContainerSessionRecordV1) -> text:
+    if rec.working_image_path != "" and (file_exists(rec.working_image_path) or dir_exists(rec.working_image_path)):
+        return rec.working_image_path
+    if rec.attempt_dir != "":
+        val tar_path = rec.attempt_dir + "/working-image.tar"
+        if file_exists(tar_path):
+            return tar_path
+        val dir_path = rec.attempt_dir + "/working-image"
+        if dir_exists(dir_path):
+            return dir_path
+    ""
+
 fn _cs_container_remove_record_v1(session: text, rec: CsContainerSessionRecordV1) -> (bool, text):
     val wt_refusal = _cs_owned_worktree_refusal_v1(session, rec)
     if wt_refusal != "":
@@ -518,6 +533,16 @@ fn _cs_container_remove_record_v1(session: text, rec: CsContainerSessionRecordV1
         val reap_error = cs_container_reap_recorded(session, rec.agent_id, rec.instance)
         if reap_error != "":
             return (false, "container " + rec.name + " NOT removed: " + reap_error)
+    var quarantine_note = ""
+    val img_path = _cs_container_detect_working_image_v1(rec)
+    if img_path != "":
+        match cs_container_image_quarantine_and_evict_v1(session, img_path, rec.agent_id, 0):
+            case Ok(ev):
+                quarantine_note = "; quarantined image -> " + ev.moved_path +
+                    " (deleted=" + ev.deleted.len().to_text() +
+                    ", bytes_after=" + ev.bytes_after.to_text() + ")"
+            case Err(err):
+                return (false, "container " + rec.name + " image quarantine failed: " + err)
     if rec.worktree_owned and rec.worktree_path != "":
         # Checked again here: the process kill and the container reap above
         # take time in which a path component could have been replaced.
@@ -535,7 +560,7 @@ fn _cs_container_remove_record_v1(session: text, rec: CsContainerSessionRecordV1
         val _ad = dir_remove_all(rec.attempt_dir)
         if dir_exists(rec.attempt_dir):
             return (false, "could not remove attempt files for " + rec.name)
-    (true, "cleaned container " + rec.name + ", worktree and temp files")
+    (true, "cleaned container " + rec.name + ", worktree and temp files" + quarantine_note)
 
 pub fn cs_container_close_record_v1(session: text, key: text, live_pane_ids: [text],
         force_reap: bool) -> (bool, text):

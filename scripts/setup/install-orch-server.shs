@@ -420,14 +420,22 @@ pidfile_start_one() {
     if [ "$name" = "$CARET_UNIT" ]; then
         (
             cd "$WORK_DIR"
-            nohup "$CARET_CURRENT" caret-serve --runtime-dir "$CARET_RUNTIME" --config "$SERVERS_CFG" --controller-id "$CARET_CONTROLLER_ID" --session "$CARET_SESSION" >> "$log" 2>&1 &
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$CARET_CURRENT" caret-serve --runtime-dir "$CARET_RUNTIME" --config "$SERVERS_CFG" --controller-id "$CARET_CONTROLLER_ID" --session "$CARET_SESSION" </dev/null >> "$log" 2>&1 &
+            else
+                nohup "$CARET_CURRENT" caret-serve --runtime-dir "$CARET_RUNTIME" --config "$SERVERS_CFG" --controller-id "$CARET_CONTROLLER_ID" --session "$CARET_SESSION" </dev/null >> "$log" 2>&1 &
+            fi
             echo $! > "$pf"
         )
     else
         write_worker_wrapper
         (
             cd "$WORK_DIR"
-            nohup "$RUN_WORKER_SCRIPT" >> "$log" 2>&1 &
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$RUN_WORKER_SCRIPT" </dev/null >> "$log" 2>&1 &
+            else
+                nohup "$RUN_WORKER_SCRIPT" </dev/null >> "$log" 2>&1 &
+            fi
             echo $! > "$pf"
         )
     fi

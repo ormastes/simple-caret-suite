@@ -97,6 +97,15 @@ fn _ci_cmd_field_text_v1(fields: Dict<text, SdnValue>, key: text) -> text:
 pub fn scv_gateway_ci_command_help_v1() -> text:
     "scv gateway ci status --repository <id> --principal <id> --operation-id <id> [--local-store <dir>] [--store-root <dir>] [--queue-root <dir>] [--upstream-reachable]; scv gateway ci restore-verify --repository <id> --principal <id> --operation-id <id> --src-store <dir> --dst-store <dir> [--src-queue <dir>] [--dst-queue <dir>]; scv gateway ci verify-attestation --attestation <path> --trusted-keys <path> --repository <id> --branch <ref> --base <40hex> --tree <64hex> --candidate <40hex> --policy-version <id> [--now <epoch>]; scv gateway ci serve --config <native.sdn> --ci-scratch <dir> --development-loopback --reason <audit reason> [--signer-key-id <id> --signer-seed-env <ENV>]; scv gateway ci client <intake|run|sign-attestation|verify-attestation|approve|status> --url <http://127.0.0.1:port/scv/v2/ci> --repository <id> --token-env <ENV> --operation-id <id> [--development-loopback] ..."
 
+fn _ci_safe_trusted_keys_err_v1(reason: text) -> text:
+    if (reason == "SCV_CI_ATTEST_ENCODING" or
+        reason == "SCV_CI_ATTEST_KEY_LIMIT" or
+        reason == "SCV_CI_ATTEST_UNTRUSTED_KEY" or
+        reason == "SCV_CI_ATTEST_KEY_DUPLICATE" or
+        reason == "SCV_CI_ATTEST_FORMAT_INVALID"):
+        return reason
+    "SCV_CI_ATTEST_TRUSTED_KEYS_INVALID"
+
 fn _ci_cmd_verify_attestation_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
     var values: Dict<text, text> = {}
     var index = 1
@@ -132,7 +141,7 @@ fn _ci_cmd_verify_attestation_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
         case Err(_): return _ci_cmd_result_v1(1, "trusted_keys_unreadable", "Cannot read --trusted-keys")
     val trusted_keys = match scv_ci_trusted_keys_decode_v1(keys_bytes):
         case Ok(v): v
-        case Err(reason): return _ci_cmd_result_v1(1, "trusted_keys_invalid", reason)
+        case Err(reason): return _ci_cmd_result_v1(1, "trusted_keys_invalid", _ci_safe_trusted_keys_err_v1(reason))
     var att_opt: ScvCiSignedAttestationV1? = None
     match file_read_regular_no_follow_bounded_bytes(values["--attestation"], 16384):
         case Ok(att_bytes):
@@ -317,7 +326,7 @@ fn _ci_cmd_client_v1(args: [text]) -> ScvGatewayCiCommandResultV1:
             case Err(_): return _ci_cmd_result_v1(1, "trusted_keys_unreadable", "Cannot read --trusted-keys")
         val trusted_keys = match scv_ci_trusted_keys_decode_v1(keys_bytes):
             case Ok(v): v
-            case Err(reason): return _ci_cmd_result_v1(1, "trusted_keys_invalid", reason)
+            case Err(reason): return _ci_cmd_result_v1(1, "trusted_keys_invalid", _ci_safe_trusted_keys_err_v1(reason))
         val att_sdn = if values.contains_key("--attestation"):
             match file_read_regular_no_follow_bounded(values["--attestation"], 16384):
                 case Ok(t): t
