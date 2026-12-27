@@ -1,0 +1,64 @@
+use std.spec.{describe, it, expect}
+use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_parse_v2}
+use app.scv.gateway_publish_service_v2.{scv_gateway_publish_handle_v2}
+use app.scv.gateway_github_v1.{
+    ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1
+}
+use std.common.encoding.external_text.{bytes_to_text_checked, CodecErrorKind}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpStatus, HttpMethod}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+fn _convert_pane_display_bytes_v1(display: [u8]) -> Result<text, text>:
+    val decoded = match bytes_to_text_checked(display):
+        case Ok(text_value): text_value
+        case Err(_): return Err("caret-remote-pane-display-utf8")
+    Ok(decoded)
+
+describe "SCV gateway v2 and Caret remote pane error conversions":
+    it "converts strict SDN parse errors to text GatewayPublishConfigSyntax in scv_gateway_publish_config_parse_v2":
+        val unclosed = "version: \"unterminated\n".bytes()
+        val parsed = scv_gateway_publish_config_parse_v2(unclosed)
+        expect(parsed.is_err()).to_equal(true)
+        val err_code: text = parsed.unwrap_err()
+        expect(err_code).to_equal("GatewayPublishConfigSyntax")
+
+        val invalid_utf8: [u8] = [0xffu8, 0xfeu8]
+        val bad_utf8 = scv_gateway_publish_config_parse_v2(invalid_utf8)
+        expect(bad_utf8.is_err()).to_equal(true)
+        expect(bad_utf8.unwrap_err()).to_equal("GatewayPublishConfigSyntax")
+
+    it "rejects malformed strict SDN wire bodies with 400 gateway_invalid_request in scv_gateway_publish_handle_v2":
+        val valid_cfg = "version: 2\nrepository: repo-42\nlisten_host: 127.0.0.1\nlisten_port: 24321\n" +
+            "bearer_token_env: SCV_GATEWAY_TOKEN\ngithub_host: github.com\ngithub_owner: simple-org\n" +
+            "github_repository: simple-repo\ngithub_repository_id: \"4242\"\n" +
+            "remote: \"https://github.com/simple-org/simple-repo\"\nsource_root: /srv/scv/repository\n" +
+            "scratch_parent: /var/tmp/scv-publish\noutbox_root: /var/lib/scv/publish-outbox\n" +
+            "principal_id: scv-service\nbase_ref: refs/heads/main\n" +
+            "allow_prepare: true\nallow_reconcile: true\nallow_topic_publish: false\n"
+        val cfg = scv_gateway_publish_config_parse_v2(valid_cfg.bytes()).unwrap()
+        val tok = "abcdefghijklmnopqrstuvwxyz012345"
+        val bad_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+            headers: [("Authorization", "Bearer " + tok), ("Content-Type", "application/sdn")],
+            body: "version: [unclosed")
+        val stub_read = \_p, rreq:
+            Ok(ScvGithubReadResultV1(repository_id: "repo-42",
+                github_repository_id: "4242", kind: ScvGithubReadKindV1.Ref,
+                selector: rreq.selector, oid: "1".repeat(40), tree_oid: "",
+                parents: [], blob: [], requests: 1u64,
+                verification: ScvGithubVerificationV1.RefOidFieldMatched))
+        val resp = scv_gateway_publish_handle_v2(cfg.gateway, cfg.policy, tok, bad_http, stub_read, \: false)
+        expect(resp.status).to_equal(HttpStatus.BadRequest)
+        expect(resp.body).to_contain("gateway_invalid_request")
+
+    it "converts CodecError from bytes_to_text_checked to text caret-remote-pane-display-utf8 in remote_pane_view_v1":
+        val ok_bytes: [u8] = [79u8, 75u8, 92u8, 120u8, 48u8, 48u8, 10u8]
+        expect(_convert_pane_display_bytes_v1(ok_bytes).unwrap()).to_equal("OK\\x00\n")
+
+        val bad_bytes: [u8] = [0xffu8, 0xfeu8]
+        val raw_err = bytes_to_text_checked(bad_bytes).unwrap_err()
+        expect(raw_err.kind).to_equal(CodecErrorKind.InvalidUtf8)
+        expect(_convert_pane_display_bytes_v1(bad_bytes).unwrap_err()).to_equal("caret-remote-pane-display-utf8")
+
+        val pane_src = file_read_text("src/app/llm_caret/workbench/remote_pane_view_v1.spl")
+        expect(pane_src.contains("bytes_to_text_checked(display)?")).to_equal(false)
+        expect(pane_src).to_contain("caret-remote-pane-display-utf8")
