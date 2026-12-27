@@ -1,0 +1,535 @@
+#!/bin/sh
+# install-orchestrator-server.shs — one-command installer for the pure-Simple
+# packed, Podman-backed Simple Orchestrator server + HelloWorld verification.
+#
+# Builds pure-Simple native binaries (`simple-orchestrator-server`,
+# `simple-helloworld`, `simple-oci-pack`, `simple-orchestrator-client`), packs
+# a minimal self-verified OCI Image Spec v1.0.0 archive purely in Simple, loads
+# it into rootless Podman, starts the server container, verifies RPC `status`,
+# and installs `<prefix>/bin/simple-orchestrator-ctl`.
+#
+# Usage:
+#   sh scripts/orchestrator/install-orchestrator-server.shs [--apply] [OPTIONS]
+#   sh scripts/orchestrator/install-orchestrator-server.shs --pack-only [OPTIONS]
+#   sh scripts/orchestrator/install-orchestrator-server.shs --check [OPTIONS]
+#   sh scripts/orchestrator/install-orchestrator-server.shs --hello [WHO] [OPTIONS]
+#
+# Options:
+#   --name NAME                Container name (default: simple-orchestrator-server)
+#   --image REF                OCI image ref (default: localhost/simple-orchestrator:v1)
+#   --port PORT                Loopback TCP port (default: 24419)
+#   --controller-id ID         Controller ID (default: simple-orch-oci)
+#   --network bridge|host      Podman network mode (default: bridge)
+#   --prefix DIR               Install prefix for CLI wrapper (default: $HOME/.local)
+#   --data-dir DIR             Persistent data/build dir (default: ${XDG_DATA_HOME:-$HOME/.local/share}/simple-orchestrator-oci)
+#   --runtime-dir DIR          Bind-mounted server.sdn dir (default: <data-dir>/runtime)
+#   --simple-bin PATH          Pure-Simple compiler binary (refuses Rust bootstrap seed)
+#   --simple-lib DIR           Simple stdlib root (src/lib)
+#   --orch-bin PATH            Reuse prebuilt simple-orchestrator-server binary
+#   --hello-bin PATH           Reuse prebuilt simple-helloworld binary
+#   --packer-bin PATH          Reuse prebuilt simple-oci-pack binary
+#   --client-bin PATH          Reuse prebuilt simple-orchestrator-client binary
+#   --threads N                native-build worker threads (default: 8)
+#   -h, --help                 Show this help
+set -eu
+
+SCRIPT_PATH="$0"
+case "$SCRIPT_PATH" in
+    /*) ;;
+    *) SCRIPT_PATH="$(pwd)/$SCRIPT_PATH" ;;
+esac
+REPO_ROOT="$(cd "$(dirname "$SCRIPT_PATH")/../.." && pwd)"
+
+ACTION="apply"
+HELLO_WHO=""
+CONTAINER_NAME="simple-orchestrator-server"
+IMAGE_REF="localhost/simple-orchestrator:v1"
+PORT="24419"
+CONTROLLER_ID="simple-orch-oci"
+NET_MODE="bridge"
+PREFIX="${HOME}/.local"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/simple-orchestrator-oci"
+RUNTIME_DIR=""
+SIMPLE_BIN="${SIMPLE_BIN:-}"
+SIMPLE_LIB="${SIMPLE_LIB:-}"
+ORCH_BIN=""
+HELLO_BIN=""
+PACKER_BIN=""
+CLIENT_BIN=""
+THREADS="8"
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+print_help() {
+    sed -n '2,33p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --apply|--install) ACTION="apply" ;;
+        --pack-only) ACTION="pack-only" ;;
+        --check|--status) ACTION="check" ;;
+        --hello)
+            ACTION="hello"
+            if [ $# -ge 2 ]; then
+                case "$2" in
+                    -*) ;;
+                    *) HELLO_WHO="$2"; shift ;;
+                esac
+            fi
+            ;;
+        --name)
+            [ $# -ge 2 ] || die "--name requires a value"
+            CONTAINER_NAME="$2"; shift
+            ;;
+        --image)
+            [ $# -ge 2 ] || die "--image requires a value"
+            IMAGE_REF="$2"; shift
+            ;;
+        --port)
+            [ $# -ge 2 ] || die "--port requires a value"
+            PORT="$2"; shift
+            ;;
+        --controller-id)
+            [ $# -ge 2 ] || die "--controller-id requires a value"
+            CONTROLLER_ID="$2"; shift
+            ;;
+        --network)
+            [ $# -ge 2 ] || die "--network requires bridge|host"
+            NET_MODE="$2"; shift
+            ;;
+        --prefix)
+            [ $# -ge 2 ] || die "--prefix requires a directory"
+            PREFIX="$2"; shift
+            ;;
+        --data-dir)
+            [ $# -ge 2 ] || die "--data-dir requires a directory"
+            DATA_DIR="$2"; shift
+            ;;
+        --runtime-dir)
+            [ $# -ge 2 ] || die "--runtime-dir requires a directory"
+            RUNTIME_DIR="$2"; shift
+            ;;
+        --simple-bin)
+            [ $# -ge 2 ] || die "--simple-bin requires a path"
+            SIMPLE_BIN="$2"; shift
+            ;;
+        --simple-lib)
+            [ $# -ge 2 ] || die "--simple-lib requires a directory"
+            SIMPLE_LIB="$2"; shift
+            ;;
+        --orch-bin)
+            [ $# -ge 2 ] || die "--orch-bin requires a path"
+            ORCH_BIN="$2"; shift
+            ;;
+        --hello-bin)
+            [ $# -ge 2 ] || die "--hello-bin requires a path"
+            HELLO_BIN="$2"; shift
+            ;;
+        --packer-bin)
+            [ $# -ge 2 ] || die "--packer-bin requires a path"
+            PACKER_BIN="$2"; shift
+            ;;
+        --client-bin)
+            [ $# -ge 2 ] || die "--client-bin requires a path"
+            CLIENT_BIN="$2"; shift
+            ;;
+        --threads)
+            [ $# -ge 2 ] || die "--threads requires a number"
+            THREADS="$2"; shift
+            ;;
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        *) die "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+[ -n "$RUNTIME_DIR" ] || RUNTIME_DIR="${DATA_DIR}/runtime"
+BIN_CACHE="${DATA_DIR}/bin"
+WRAPPER_DIR="${PREFIX}/bin"
+WRAPPER_PATH="${WRAPPER_DIR}/simple-orchestrator-ctl"
+ARCHIVE_PATH="${DATA_DIR}/simple-orchestrator-oci.tar"
+RECEIPT_PATH="${DATA_DIR}/oci-pack-receipt.sdn"
+MANIFEST_PATH="${DATA_DIR}/install-manifest.sdn"
+
+case "$NET_MODE" in
+    bridge|host) ;;
+    *) die "invalid --network value: $NET_MODE (expected bridge or host)" ;;
+esac
+
+case "$PORT" in
+    ''|*[!0-9]*) die "invalid --port value: $PORT" ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    die "--port out of range (1..65535): $PORT"
+fi
+
+case "$THREADS" in
+    ''|*[!0-9]*) die "invalid --threads value: $THREADS" ;;
+esac
+
+require_podman() {
+    command -v podman >/dev/null 2>&1 || die "podman is not installed or not on PATH"
+}
+
+resolve_simple_toolchain() {
+    if [ -z "$SIMPLE_BIN" ]; then
+        for cand in \
+            "${REPO_ROOT}/../simple/bin/release/x86_64-unknown-linux-gnu/simple" \
+            "${HOME}/dev/simple/bin/release/x86_64-unknown-linux-gnu/simple" \
+            "$(command -v simple 2>/dev/null || true)"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+                SIMPLE_BIN="$cand"
+                break
+            fi
+        done
+    fi
+    if [ -z "$SIMPLE_LIB" ]; then
+        for cand in \
+            "${REPO_ROOT}/../simple/src/lib" \
+            "${HOME}/dev/simple/src/lib"; do
+            if [ -d "$cand" ]; then
+                SIMPLE_LIB="$cand"
+                break
+            fi
+        done
+    fi
+    [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ] || die "pure-Simple compiler not found; pass --simple-bin PATH"
+    case "$SIMPLE_BIN" in
+        *compiler_rust/target/bootstrap/*)
+            die "refusing Rust bootstrap seed ($SIMPLE_BIN); use pure-Simple bin/release/<triple>/simple"
+            ;;
+    esac
+    [ -n "$SIMPLE_LIB" ] && [ -d "$SIMPLE_LIB" ] || die "Simple stdlib not found; pass --simple-lib DIR"
+}
+
+STAGE_DIR="${DATA_DIR}/build-src"
+STAGE_READY=0
+
+prepare_build_stage() {
+    if [ "$STAGE_READY" -eq 1 ]; then
+        return 0
+    fi
+    resolve_simple_toolchain
+    lib_src="$SIMPLE_LIB"
+    if [ -d "${SIMPLE_LIB}/lib" ]; then
+        lib_src="${SIMPLE_LIB}/lib"
+    fi
+    if [ -d "${STAGE_DIR}/.git" ] && [ -d "${STAGE_DIR}/src/lib" ]; then
+        echo "[stage] reusing warm build workspace -> $STAGE_DIR"
+        mkdir -p "${STAGE_DIR}/src/app"
+        cp -a "${REPO_ROOT}/src/app/orchestrator/." "${STAGE_DIR}/src/app/orchestrator/"
+        (
+            cd "$STAGE_DIR"
+            git add src/app/orchestrator >/dev/null 2>&1 || true
+            if ! git diff --cached --quiet; then
+                git -c user.name=simple-build -c user.email=build@local commit -qm "refresh orchestrator"
+            fi
+        )
+    else
+        echo "[stage] preparing pure-Simple build workspace -> $STAGE_DIR"
+        rm -rf "$STAGE_DIR"
+        mkdir -p "${STAGE_DIR}/src/app"
+        cp -a "$lib_src" "${STAGE_DIR}/src/lib"
+        cp -a "${REPO_ROOT}/src/app/orchestrator" "${STAGE_DIR}/src/app/orchestrator"
+        (
+            cd "$STAGE_DIR"
+            git init -q
+            git -c user.name=simple-build -c user.email=build@local commit --allow-empty -qm "stage"
+        )
+    fi
+    STAGE_READY=1
+}
+
+build_native_if_needed() {
+    provided="$1"
+    entry_rel="$2"
+    out_path="$3"
+    label="$4"
+    if [ -n "$provided" ]; then
+        [ -x "$provided" ] || die "$label binary is not executable: $provided"
+        if [ "$provided" != "$out_path" ]; then
+            cp -f "$provided" "$out_path"
+            chmod 0755 "$out_path"
+        fi
+        return 0
+    fi
+    prepare_build_stage
+    echo "[build] $label -> $out_path"
+    (
+        cd "$STAGE_DIR"
+        SIMPLE_LIB="${STAGE_DIR}/src" "$SIMPLE_BIN" native-build \
+            --threads "$THREADS" \
+            --source src/lib \
+            --source src/app \
+            --entry-closure \
+            --entry "$entry_rel" \
+            -o "$out_path"
+    )
+    chmod 0755 "$out_path"
+}
+
+collect_elf_libs() {
+    bin_list="$1"
+    seen=""
+    # Always include the dynamic loader at its canonical ELF PT_INTERP path.
+    if [ -e "/lib64/ld-linux-x86-64.so.2" ]; then
+        printf '%s\n' "/lib64/ld-linux-x86-64.so.2:lib64/ld-linux-x86-64.so.2:0755"
+        seen=" /lib64/ld-linux-x86-64.so.2 "
+    fi
+    for bin_path in $bin_list; do
+        ldd "$bin_path" 2>/dev/null | awk '
+            $2 == "=>" && $3 ~ /^\// { print $3 }
+            $1 ~ /^\/lib64\/ld-linux/ { print $1 }
+        ' | while IFS= read -r lib_path; do
+            [ -n "$lib_path" ] || continue
+            [ -e "$lib_path" ] || continue
+            case "$lib_path" in
+                /lib64/ld-linux-x86-64.so.2) continue ;;
+            esac
+            base="$(basename "$lib_path")"
+            case "$seen" in
+                *" $lib_path "*) continue ;;
+            esac
+            printf '%s\n' "${lib_path}:lib/x86_64-linux-gnu/${base}:0644"
+            seen="${seen}${lib_path} "
+        done
+    done
+}
+
+write_manifest() {
+    cat > "$MANIFEST_PATH" <<EOF
+name: "${CONTAINER_NAME}"
+image: "${IMAGE_REF}"
+port: ${PORT}
+controllerId: "${CONTROLLER_ID}"
+network: "${NET_MODE}"
+prefix: "${PREFIX}"
+dataDir: "${DATA_DIR}"
+runtimeDir: "${RUNTIME_DIR}"
+archivePath: "${ARCHIVE_PATH}"
+receiptPath: "${RECEIPT_PATH}"
+EOF
+}
+
+write_ctl_wrapper() {
+    mkdir -p "$WRAPPER_DIR"
+    cat > "$WRAPPER_PATH" <<EOF
+#!/bin/sh
+set -eu
+DATA_DIR='${DATA_DIR}'
+RUNTIME_DIR='${RUNTIME_DIR}'
+CONTAINER_NAME='${CONTAINER_NAME}'
+IMAGE_REF='${IMAGE_REF}'
+PREFIX='${PREFIX}'
+UNINSTALL_SCRIPT='${REPO_ROOT}/scripts/orchestrator/uninstall-orchestrator-server.shs'
+CLIENT_BIN='${BIN_CACHE}/simple-orchestrator-client'
+
+cmd="\${1:-status}"
+if [ \$# -gt 0 ]; then
+    shift
+fi
+
+case "\$cmd" in
+    status|check)
+        "\$CLIENT_BIN" --runtime-dir "\$RUNTIME_DIR" status
+        ;;
+    hello)
+        if [ \$# -gt 0 ]; then
+            "\$CLIENT_BIN" --runtime-dir "\$RUNTIME_DIR" run-hello "\$1"
+        else
+            "\$CLIENT_BIN" --runtime-dir "\$RUNTIME_DIR" run-hello
+        fi
+        ;;
+    logs)
+        podman logs "\$CONTAINER_NAME"
+        ;;
+    stop)
+        "\$CLIENT_BIN" --runtime-dir "\$RUNTIME_DIR" shutdown >/dev/null 2>&1 || true
+        podman stop -t 2 "\$CONTAINER_NAME" >/dev/null 2>&1 || true
+        ;;
+    start)
+        podman start "\$CONTAINER_NAME"
+        ;;
+    uninstall)
+        exec sh "\$UNINSTALL_SCRIPT" \\
+            --name "\$CONTAINER_NAME" \\
+            --image "\$IMAGE_REF" \\
+            --prefix "\$PREFIX" \\
+            --data-dir "\$DATA_DIR" \\
+            --runtime-dir "\$RUNTIME_DIR" "\$@"
+        ;;
+    *)
+        echo "usage: simple-orchestrator-ctl <status|hello [who]|logs|stop|start|uninstall [flags]>" >&2
+        exit 2
+        ;;
+esac
+EOF
+    chmod 0755 "$WRAPPER_PATH"
+}
+
+run_check() {
+    require_podman
+    podman container exists "$CONTAINER_NAME" || die "container not found: $CONTAINER_NAME"
+    [ -x "${BIN_CACHE}/simple-orchestrator-client" ] || die "client binary missing: ${BIN_CACHE}/simple-orchestrator-client"
+    "${BIN_CACHE}/simple-orchestrator-client" --runtime-dir "$RUNTIME_DIR" status
+}
+
+run_hello() {
+    require_podman
+    [ -x "${BIN_CACHE}/simple-orchestrator-client" ] || die "client binary missing: ${BIN_CACHE}/simple-orchestrator-client"
+    if [ -n "$HELLO_WHO" ]; then
+        "${BIN_CACHE}/simple-orchestrator-client" --runtime-dir "$RUNTIME_DIR" run-hello "$HELLO_WHO"
+    else
+        "${BIN_CACHE}/simple-orchestrator-client" --runtime-dir "$RUNTIME_DIR" run-hello
+    fi
+}
+
+if [ "$ACTION" = "check" ]; then
+    run_check
+    exit 0
+fi
+
+if [ "$ACTION" = "hello" ]; then
+    run_hello
+    exit 0
+fi
+
+require_podman
+mkdir -p "$BIN_CACHE" "$RUNTIME_DIR"
+chmod 0700 "$RUNTIME_DIR"
+
+ORCH_OUT="${BIN_CACHE}/simple-orchestrator-server"
+HELLO_OUT="${BIN_CACHE}/simple-helloworld"
+PACKER_OUT="${BIN_CACHE}/simple-oci-pack"
+CLIENT_OUT="${BIN_CACHE}/simple-orchestrator-client"
+
+build_native_if_needed "$ORCH_BIN" "src/app/orchestrator/oci_server_v1.spl" "$ORCH_OUT" "simple-orchestrator-server"
+build_native_if_needed "$HELLO_BIN" "src/app/orchestrator/oci_helloworld_v1.spl" "$HELLO_OUT" "simple-helloworld"
+build_native_if_needed "$PACKER_BIN" "src/app/orchestrator/oci_pack_main_v1.spl" "$PACKER_OUT" "simple-oci-pack"
+build_native_if_needed "$CLIENT_BIN" "src/app/orchestrator/oci_client_v1.spl" "$CLIENT_OUT" "simple-orchestrator-client"
+
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    x86_64|amd64) OCI_ARCH="amd64" ;;
+    aarch64|arm64) OCI_ARCH="arm64" ;;
+    *) OCI_ARCH="$HOST_ARCH" ;;
+esac
+
+LIB_LINES="$(collect_elf_libs "$ORCH_OUT $HELLO_OUT" | sort -u)"
+
+echo "[pack] pure-Simple OCI archive -> $ARCHIVE_PATH ($IMAGE_REF)"
+set -- \
+    --output "$ARCHIVE_PATH" \
+    --image-ref "$IMAGE_REF" \
+    --os linux \
+    --arch "$OCI_ARCH" \
+    --entrypoint /bin/simple-orchestrator-server \
+    --env PATH=/bin \
+    --env LANG=C.UTF-8 \
+    --workdir /var/run/orchestrator \
+    --label io.simpleorch.oci.packer=pure-simple-v1 \
+    --add-keep tmp/.keep \
+    --add-keep var/run/orchestrator/.keep \
+    --add-file "${ORCH_OUT}:bin/simple-orchestrator-server:0755" \
+    --add-file "${HELLO_OUT}:bin/simple-helloworld:0755"
+
+OLD_IFS="$IFS"
+IFS='
+'
+for lib_spec in $LIB_LINES; do
+    [ -n "$lib_spec" ] || continue
+    set -- "$@" --add-file "$lib_spec"
+done
+IFS="$OLD_IFS"
+
+"$PACKER_OUT" "$@" > "$RECEIPT_PATH"
+cat "$RECEIPT_PATH"
+
+echo "[load] podman load -i $ARCHIVE_PATH"
+podman load -i "$ARCHIVE_PATH"
+
+if [ "$ACTION" = "pack-only" ]; then
+    write_manifest
+    echo "OK: packed and loaded $IMAGE_REF (pack-only mode)"
+    exit 0
+fi
+
+# Clean any stale runtime descriptor or prior container with the exact same name.
+rm -f "${RUNTIME_DIR}/server.sdn"
+if podman container exists "$CONTAINER_NAME"; then
+    echo "[replace] removing existing container $CONTAINER_NAME"
+    podman rm -f -t 2 "$CONTAINER_NAME" >/dev/null
+fi
+
+if [ "$NET_MODE" = "host" ]; then
+    echo "[start] launching $CONTAINER_NAME (network=host, listen=127.0.0.1:${PORT})"
+    podman run -d \
+        --name "$CONTAINER_NAME" \
+        --network host \
+        --label io.simpleorch.managed=true \
+        --label "io.simpleorch.container=${CONTAINER_NAME}" \
+        --label io.simpleorch.oci.packer=pure-simple-v1 \
+        -v "${RUNTIME_DIR}:/var/run/orchestrator:rw" \
+        "$IMAGE_REF" \
+        --runtime-dir /var/run/orchestrator \
+        --controller-id "$CONTROLLER_ID" \
+        --listen-addr "127.0.0.1:${PORT}" \
+        --hello-bin /bin/simple-helloworld >/dev/null
+else
+    echo "[start] launching $CONTAINER_NAME (network=bridge, publish=127.0.0.1:${PORT}:${PORT})"
+    podman run -d \
+        --name "$CONTAINER_NAME" \
+        -p "127.0.0.1:${PORT}:${PORT}" \
+        --label io.simpleorch.managed=true \
+        --label "io.simpleorch.container=${CONTAINER_NAME}" \
+        --label io.simpleorch.oci.packer=pure-simple-v1 \
+        -v "${RUNTIME_DIR}:/var/run/orchestrator:rw" \
+        "$IMAGE_REF" \
+        --runtime-dir /var/run/orchestrator \
+        --controller-id "$CONTROLLER_ID" \
+        --listen-addr "0.0.0.0:${PORT}" \
+        --advertise-addr "127.0.0.1:${PORT}" \
+        --hello-bin /bin/simple-helloworld >/dev/null
+fi
+
+# Bounded wait for server.sdn and RPC status readiness (up to 10 seconds).
+READY=0
+ATTEMPT=0
+while [ "$ATTEMPT" -lt 40 ]; do
+    if [ -s "${RUNTIME_DIR}/server.sdn" ]; then
+        if "$CLIENT_OUT" --runtime-dir "$RUNTIME_DIR" status >/dev/null 2>&1; then
+            READY=1
+            break
+        fi
+    fi
+    ATTEMPT=$((ATTEMPT + 1))
+    sleep 0.25
+done
+
+if [ "$READY" -ne 1 ]; then
+    echo "ERROR: orchestrator server did not become ready in time; container logs:" >&2
+    podman logs "$CONTAINER_NAME" >&2 || true
+    exit 1
+fi
+
+write_manifest
+write_ctl_wrapper
+
+echo "[verify] status:"
+"$CLIENT_OUT" --runtime-dir "$RUNTIME_DIR" status
+echo ""
+echo "Installed Simple Orchestrator server (Podman-backed, pure-Simple OCI image):"
+echo "  container : ${CONTAINER_NAME}"
+echo "  image     : ${IMAGE_REF}"
+echo "  endpoint  : 127.0.0.1:${PORT} (network=${NET_MODE})"
+echo "  runtime   : ${RUNTIME_DIR}"
+echo "  wrapper   : ${WRAPPER_PATH}"
+echo "  try hello : ${WRAPPER_PATH} hello"
+echo "  uninstall : ${WRAPPER_PATH} uninstall --purge"

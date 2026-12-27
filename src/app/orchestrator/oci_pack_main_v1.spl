@@ -1,0 +1,178 @@
+# Lean standalone CLI entrypoint that packs host files into a self-verified
+# OCI Image Spec v1.0.0 `oci-archive` tar loadable by `podman load -i`.
+#
+# Intentionally avoids importing `package_sffi` so `simple native-build` links
+# cleanly without extra runtime object stubs.
+
+use std.nogc_sync_mut.sffi.cli_args.cli_get_args
+use std.nogc_sync_mut.io.file_ops.file_read_regular_no_follow_bounded_bytes
+use std.nogc_sync_mut.sffi.fs.file_canonicalize
+use std.nogc_sync_mut.sffi.file_bytes.file_write_bytes_tagged_native
+use std.common.archive.ustar.UstarFile
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use app.orchestrator.oci_image_pack_v1.{
+    OciPackSpecV1, OCI_PACK_DEFAULT_MAX_BYTES_V1, oci_pack_archive_v1}
+
+const MAX_PACK_INPUT_FILE_BYTES: i64 = 67108864
+
+fn _pack_error(code: text) -> i64:
+    val doc: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-oci-pack-receipt"),
+        "ok": SdnValue.Bool(false),
+        "code": SdnValue.String(code)
+    }
+    print(sdn_encode_canonical(SdnValue.Dict(doc)))
+    1
+
+fn _parse_octal_mode(raw: text) -> Result<i64, text>:
+    if raw == "" or raw.byte_len() > 4:
+        return Err("oci-pack-mode-invalid:" + raw)
+    var acc: i64 = 0
+    var i = 0
+    val n = raw.byte_len()
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 55:
+            return Err("oci-pack-mode-invalid:" + raw)
+        acc = acc * 8 + (b - 48)
+        i = i + 1
+    if acc < 0 or acc > 511:
+        return Err("oci-pack-mode-invalid:" + raw)
+    Ok(acc)
+
+fn _parse_add_file_spec(raw: text) -> Result<(text, text, i64), text>:
+    val parts = raw.split(":")
+    if parts.len() != 3:
+        return Err("oci-pack-add-file-invalid:" + raw)
+    val host_path = parts[0]
+    val container_rel = parts[1]
+    val mode = _parse_octal_mode(parts[2])?
+    if host_path == "" or container_rel == "":
+        return Err("oci-pack-add-file-invalid:" + raw)
+    Ok((host_path, container_rel, mode))
+
+fn main() -> i64:
+    val raw = cli_get_args()
+    var args: [text] = []
+    var index = 1
+    if raw.len() > 2 and raw[1] == "run" and raw[2].ends_with(".spl"):
+        index = 3
+    elif raw.len() > 1 and (raw[0] == "run" or raw[1].ends_with(".spl")):
+        index = 2
+    while index < raw.len():
+        args.push(raw[index])
+        index = index + 1
+
+    var output_path = ""
+    var image_ref = "localhost/simple-orchestrator:v1"
+    var os_name = "linux"
+    var arch_name = "amd64"
+    var workdir = "/var/run/orchestrator"
+    var entrypoint: [text] = []
+    var cmd_args: [text] = []
+    var env_vars: [text] = []
+    var labels: Dict<text, text> = {}
+    var add_files: [text] = []
+    var add_keeps: [text] = []
+
+    var i = 0
+    while i < args.len():
+        val flag = args[i]
+        if flag == "--output" and i + 1 < args.len():
+            output_path = args[i + 1]
+            i = i + 2
+        elif flag == "--image-ref" and i + 1 < args.len():
+            image_ref = args[i + 1]
+            i = i + 2
+        elif flag == "--os" and i + 1 < args.len():
+            os_name = args[i + 1]
+            i = i + 2
+        elif flag == "--arch" and i + 1 < args.len():
+            arch_name = args[i + 1]
+            i = i + 2
+        elif flag == "--workdir" and i + 1 < args.len():
+            workdir = args[i + 1]
+            i = i + 2
+        elif flag == "--entrypoint" and i + 1 < args.len():
+            entrypoint.push(args[i + 1])
+            i = i + 2
+        elif flag == "--cmd" and i + 1 < args.len():
+            cmd_args.push(args[i + 1])
+            i = i + 2
+        elif flag == "--env" and i + 1 < args.len():
+            env_vars.push(args[i + 1])
+            i = i + 2
+        elif flag == "--label" and i + 1 < args.len():
+            val kv = args[i + 1]
+            val eq = kv.index_of("=")
+            if eq <= 0:
+                return _pack_error("oci-pack-label-invalid:" + kv)
+            labels[kv.substring(0, eq)] = kv.substring(eq + 1, kv.byte_len())
+            i = i + 2
+        elif flag == "--add-file" and i + 1 < args.len():
+            add_files.push(args[i + 1])
+            i = i + 2
+        elif flag == "--add-keep" and i + 1 < args.len():
+            add_keeps.push(args[i + 1])
+            i = i + 2
+        else:
+            return _pack_error("oci-pack-argument-invalid:" + flag)
+
+    if output_path == "":
+        return _pack_error("usage: simple-oci-pack --output <file> [--image-ref <ref>] [--os linux] [--arch amd64] [--entrypoint <arg>...] [--cmd <arg>...] [--env K=V...] [--workdir <dir>] [--label K=V...] [--add-file <host>:<rel>:<octal-mode>...] [--add-keep <rel>...]")
+
+    var rootfs_files: [UstarFile] = []
+    for raw_spec in add_files:
+        val parsed = match _parse_add_file_spec(raw_spec):
+            case Ok(t): t
+            case Err(e): return _pack_error(e)
+        val host_path = parsed.0
+        val container_rel = parsed.1
+        val mode = parsed.2
+        val real_path = match file_canonicalize(host_path):
+            case Some(p): p
+            case None: host_path
+        val bytes = match file_read_regular_no_follow_bounded_bytes(real_path, MAX_PACK_INPUT_FILE_BYTES):
+            case Ok(b): b
+            case Err(e): return _pack_error("oci-pack-read-failed:" + real_path + ":" + e)
+        rootfs_files.push(UstarFile(path: container_rel, mode: mode, data: bytes))
+
+    for keep_rel in add_keeps:
+        rootfs_files.push(UstarFile(path: keep_rel, mode: 420, data: []))
+
+    val spec = OciPackSpecV1(
+        image_ref: image_ref,
+        os: os_name,
+        architecture: arch_name,
+        entrypoint: entrypoint,
+        cmd: cmd_args,
+        env: env_vars,
+        working_dir: workdir,
+        labels: labels,
+        max_archive_bytes: OCI_PACK_DEFAULT_MAX_BYTES_V1
+    )
+    val packed = match oci_pack_archive_v1(spec, rootfs_files):
+        case Ok(p): p
+        case Err(e): return _pack_error(e)
+
+    if not file_write_bytes_tagged_native(output_path, packed.archive_bytes):
+        return _pack_error("oci-pack-write-failed:" + output_path)
+
+    val receipt: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-oci-pack-receipt"),
+        "ok": SdnValue.Bool(true),
+        "imageRef": SdnValue.String(packed.image_ref),
+        "output": SdnValue.String(output_path),
+        "manifestDigest": SdnValue.String(packed.manifest_digest),
+        "configDigest": SdnValue.String(packed.config_digest),
+        "layerDigest": SdnValue.String(packed.layer_digest),
+        "layerBytes": SdnValue.Int(packed.layer_bytes),
+        "archiveBytes": SdnValue.Int(packed.archive_bytes.len() as i64),
+        "fileCount": SdnValue.Int(rootfs_files.len() as i64),
+        "verified": SdnValue.Bool(true)
+    }
+    print(sdn_encode_canonical(SdnValue.Dict(receipt)))
+    0

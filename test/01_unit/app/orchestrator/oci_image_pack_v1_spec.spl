@@ -1,0 +1,87 @@
+# Unit tests for the pure-Simple OCI Image Spec v1.0.0 packer.
+use std.common.archive.ustar.UstarFile
+use std.common.text_bytes.text_to_utf8_bytes
+use std.common.oci.descriptor_v1.{oci_limits_default_v1, OciPlatformV1}
+use std.common.oci.image_v1.{
+    oci_image_index_decode_v1, oci_image_index_select_v1,
+    oci_image_manifest_decode_v1, oci_image_config_decode_v1,
+    oci_image_config_matches_manifest_v1, oci_blob_verify_text_v1,
+    oci_blob_verify_v1}
+use app.orchestrator.oci_image_pack_v1.{
+    OciPackSpecV1, OCI_PACK_DEFAULT_MAX_BYTES_V1,
+    OCI_REF_NAME_ANNOTATION_V1, oci_pack_archive_v1}
+
+fn _pack_spec_default(image_ref: text) -> OciPackSpecV1:
+    OciPackSpecV1(
+        image_ref: image_ref,
+        os: "linux",
+        architecture: "amd64",
+        entrypoint: ["/bin/simple-orchestrator-server"],
+        cmd: [],
+        env: ["PATH=/bin", "LANG=C.UTF-8"],
+        working_dir: "/var/run/orchestrator",
+        labels: {"io.simpleorch.oci.packer": "pure-simple-v1"},
+        max_archive_bytes: OCI_PACK_DEFAULT_MAX_BYTES_V1
+    )
+
+describe "oci_image_pack_v1":
+    it "packs a self-verified OCI archive with ref annotation and matching digests":
+        val files: [UstarFile] = [
+            UstarFile(path: "bin/simple-orchestrator-server", mode: 493, data: text_to_utf8_bytes("ELF-ORCH")),
+            UstarFile(path: "bin/simple-helloworld", mode: 493, data: text_to_utf8_bytes("ELF-HELLO"))
+        ]
+        val packed = oci_pack_archive_v1(_pack_spec_default("localhost/simple-orchestrator:test"), files).unwrap()
+        expect(packed.index_json).to_contain(OCI_REF_NAME_ANNOTATION_V1)
+        expect(packed.index_json).to_contain("localhost/simple-orchestrator:test")
+        expect(packed.manifest_digest).to_start_with("sha256:")
+        expect(packed.config_digest).to_start_with("sha256:")
+        expect(packed.layer_digest).to_start_with("sha256:")
+        expect(packed.archive_bytes.len() as i64).to_be_greater_than(packed.layer_bytes)
+
+        val limits = oci_limits_default_v1()
+        val index = oci_image_index_decode_v1(packed.index_json, limits).unwrap()
+        val selected = oci_image_index_select_v1(index, OciPlatformV1(os: "linux", architecture: "amd64", variant: "")).unwrap()
+        expect(oci_blob_verify_text_v1(selected, packed.manifest_json)).to_equal("")
+        val manifest = oci_image_manifest_decode_v1(packed.manifest_json, limits).unwrap()
+        expect(oci_blob_verify_text_v1(manifest.config, packed.config_json)).to_equal("")
+        val config = oci_image_config_decode_v1(packed.config_json, limits).unwrap()
+        expect(oci_image_config_matches_manifest_v1(manifest, config)).to_equal("")
+        expect(config.entrypoint[0]).to_equal("/bin/simple-orchestrator-server")
+        expect(config.working_dir).to_equal("/var/run/orchestrator")
+
+    it "rejects invalid absolute or traversal layer paths":
+        val abs_files = [UstarFile(path: "/bin/escape", mode: 493, data: [1u8])]
+        val abs_res = oci_pack_archive_v1(_pack_spec_default("localhost/test:v1"), abs_files)
+        expect(abs_res.is_err()).to_equal(true)
+        expect(abs_res.unwrap_err()).to_contain("oci-pack-layer-path-invalid")
+
+        val trav_files = [UstarFile(path: "bin/../escape", mode: 493, data: [1u8])]
+        val trav_res = oci_pack_archive_v1(_pack_spec_default("localhost/test:v1"), trav_files)
+        expect(trav_res.is_err()).to_equal(true)
+        expect(trav_res.unwrap_err()).to_contain("oci-pack-layer-path-invalid")
+
+    it "rejects out-of-range file modes, bad env entries, and bad working_dir":
+        val neg_mode = [UstarFile(path: "bin/a", mode: -1, data: [1u8])]
+        expect(oci_pack_archive_v1(_pack_spec_default("localhost/test:v1"), neg_mode).unwrap_err()).to_contain("oci-pack-layer-mode-invalid")
+
+        val high_mode = [UstarFile(path: "bin/a", mode: 512, data: [1u8])]
+        expect(oci_pack_archive_v1(_pack_spec_default("localhost/test:v1"), high_mode).unwrap_err()).to_contain("oci-pack-layer-mode-invalid")
+
+        var bad_env = _pack_spec_default("localhost/test:v1")
+        bad_env.env = ["NO_EQUALS"]
+        val ok_files = [UstarFile(path: "bin/a", mode: 420, data: [1u8])]
+        expect(oci_pack_archive_v1(bad_env, ok_files).unwrap_err()).to_equal("oci-pack-env-invalid")
+
+        var bad_wd = _pack_spec_default("localhost/test:v1")
+        bad_wd.working_dir = "relative/dir"
+        expect(oci_pack_archive_v1(bad_wd, ok_files).unwrap_err()).to_equal("oci-pack-working-dir-invalid")
+
+    it "detects a tampered manifest or layer blob via oci_blob_verify_v1":
+        val files = [UstarFile(path: "bin/hello", mode: 493, data: text_to_utf8_bytes("HELLO"))]
+        val packed = oci_pack_archive_v1(_pack_spec_default("localhost/test:v1"), files).unwrap()
+        val limits = oci_limits_default_v1()
+        val manifest = oci_image_manifest_decode_v1(packed.manifest_json, limits).unwrap()
+        expect(oci_blob_verify_v1(manifest.layers[0], text_to_utf8_bytes("TAMPERED"))).to_equal("oci-blob-size-mismatch")
+        val same_len = [0u8; packed.layer_bytes]
+        expect(oci_blob_verify_v1(manifest.layers[0], same_len)).to_equal("oci-blob-digest-mismatch")
+        expect(oci_blob_verify_text_v1(manifest.config, packed.config_json + " ")).to_equal("oci-blob-size-mismatch")

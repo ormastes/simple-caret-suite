@@ -1,0 +1,168 @@
+#!/bin/sh
+# uninstall-orchestrator-server.shs — idempotent uninstaller for the Podman-backed
+# Simple Orchestrator server installed by install-orchestrator-server.shs.
+#
+# Usage:
+#   sh scripts/orchestrator/uninstall-orchestrator-server.shs [OPTIONS]
+#
+# Options:
+#   --name NAME         Container name (default: manifest or simple-orchestrator-server)
+#   --image REF         OCI image ref (default: manifest or localhost/simple-orchestrator:v1)
+#   --prefix DIR        Install prefix for CLI wrapper (default: manifest or $HOME/.local)
+#   --data-dir DIR      Data/build dir (default: ${XDG_DATA_HOME:-$HOME/.local/share}/simple-orchestrator-oci)
+#   --runtime-dir DIR   Bind-mounted server.sdn dir (default: manifest or <data-dir>/runtime)
+#   --remove-image      Also remove the loaded Podman image
+#   --purge             Remove container, image, wrapper, runtime-dir, and data-dir
+#   -h, --help          Show this help
+set -eu
+
+SCRIPT_PATH="$0"
+case "$SCRIPT_PATH" in
+    /*) ;;
+    *) SCRIPT_PATH="$(pwd)/$SCRIPT_PATH" ;;
+esac
+
+NAME_SET=0
+IMAGE_SET=0
+PREFIX_SET=0
+RUNTIME_SET=0
+
+CONTAINER_NAME="simple-orchestrator-server"
+IMAGE_REF="localhost/simple-orchestrator:v1"
+PREFIX="${HOME}/.local"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/simple-orchestrator-oci"
+RUNTIME_DIR=""
+REMOVE_IMAGE=0
+PURGE=0
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+print_help() {
+    sed -n '2,16p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name)
+            [ $# -ge 2 ] || die "--name requires a value"
+            CONTAINER_NAME="$2"; NAME_SET=1; shift
+            ;;
+        --image)
+            [ $# -ge 2 ] || die "--image requires a value"
+            IMAGE_REF="$2"; IMAGE_SET=1; shift
+            ;;
+        --prefix)
+            [ $# -ge 2 ] || die "--prefix requires a directory"
+            PREFIX="$2"; PREFIX_SET=1; shift
+            ;;
+        --data-dir)
+            [ $# -ge 2 ] || die "--data-dir requires a directory"
+            DATA_DIR="$2"; shift
+            ;;
+        --runtime-dir)
+            [ $# -ge 2 ] || die "--runtime-dir requires a directory"
+            RUNTIME_DIR="$2"; RUNTIME_SET=1; shift
+            ;;
+        --remove-image) REMOVE_IMAGE=1 ;;
+        --purge) PURGE=1; REMOVE_IMAGE=1 ;;
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        *) die "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+read_manifest_val() {
+    file="$1"
+    key="$2"
+    sed -n "s/^${key}: \"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$file" | head -n 1
+}
+
+MANIFEST_PATH="${DATA_DIR}/install-manifest.sdn"
+if [ -f "$MANIFEST_PATH" ]; then
+    if [ "$NAME_SET" -eq 0 ]; then
+        v="$(read_manifest_val "$MANIFEST_PATH" name)"
+        [ -n "$v" ] && CONTAINER_NAME="$v"
+    fi
+    if [ "$IMAGE_SET" -eq 0 ]; then
+        v="$(read_manifest_val "$MANIFEST_PATH" image)"
+        [ -n "$v" ] && IMAGE_REF="$v"
+    fi
+    if [ "$PREFIX_SET" -eq 0 ]; then
+        v="$(read_manifest_val "$MANIFEST_PATH" prefix)"
+        [ -n "$v" ] && PREFIX="$v"
+    fi
+    if [ "$RUNTIME_SET" -eq 0 ]; then
+        v="$(read_manifest_val "$MANIFEST_PATH" runtimeDir)"
+        [ -n "$v" ] && RUNTIME_DIR="$v"
+    fi
+fi
+
+[ -n "$RUNTIME_DIR" ] || RUNTIME_DIR="${DATA_DIR}/runtime"
+CLIENT_BIN="${DATA_DIR}/bin/simple-orchestrator-client"
+WRAPPER_PATH="${PREFIX}/bin/simple-orchestrator-ctl"
+
+safe_rm_dir() {
+    target="$1"
+    label="$2"
+    case "$target" in
+        ""|"/"|"$HOME"|"$HOME/"|"/tmp"|"/tmp/"|"/home"|"/home/"|"/var"|"/var/")
+            echo "[skip] refusing unsafe purge of ${label}: $target" >&2
+            return 1
+            ;;
+    esac
+    if [ -d "$target" ]; then
+        rm -rf "$target"
+        echo "[remove] ${label}: $target"
+    fi
+}
+
+# Best-effort graceful RPC shutdown before removing the container.
+if [ -x "$CLIENT_BIN" ] && [ -s "${RUNTIME_DIR}/server.sdn" ]; then
+    "$CLIENT_BIN" --runtime-dir "$RUNTIME_DIR" shutdown >/dev/null 2>&1 || true
+fi
+
+if command -v podman >/dev/null 2>&1; then
+    if podman container exists "$CONTAINER_NAME"; then
+        podman rm -f -t 2 "$CONTAINER_NAME" >/dev/null
+        if podman container exists "$CONTAINER_NAME"; then
+            die "failed to remove container: $CONTAINER_NAME"
+        fi
+        echo "[remove] container: $CONTAINER_NAME"
+    else
+        echo "[absent] container: $CONTAINER_NAME"
+    fi
+
+    if [ "$REMOVE_IMAGE" -eq 1 ]; then
+        if podman image exists "$IMAGE_REF"; then
+            podman rmi -f "$IMAGE_REF" >/dev/null
+            if podman image exists "$IMAGE_REF"; then
+                die "failed to remove image: $IMAGE_REF"
+            fi
+            echo "[remove] image: $IMAGE_REF"
+        else
+            echo "[absent] image: $IMAGE_REF"
+        fi
+    fi
+else
+    echo "[warn] podman not found; skipped container/image removal"
+fi
+
+if [ -f "$WRAPPER_PATH" ] || [ -L "$WRAPPER_PATH" ]; then
+    rm -f "$WRAPPER_PATH"
+    echo "[remove] wrapper: $WRAPPER_PATH"
+fi
+
+rm -f "${RUNTIME_DIR}/server.sdn" "$MANIFEST_PATH"
+
+if [ "$PURGE" -eq 1 ]; then
+    safe_rm_dir "$RUNTIME_DIR" "runtime-dir"
+    safe_rm_dir "$DATA_DIR" "data-dir"
+fi
+
+echo "OK: Simple Orchestrator server uninstalled (container=${CONTAINER_NAME}, purge=${PURGE})"

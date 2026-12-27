@@ -1,0 +1,21 @@
+# Minimal pure-Simple HelloWorld binary packed into the Orchestrator OCI image.
+
+use std.nogc_sync_mut.sffi.cli_args.cli_get_args
+use std.nogc_sync_mut.env.variables.env_get
+
+fn main() -> i64:
+    val raw = cli_get_args()
+    var who = ""
+    var i = 1
+    if raw.len() > 2 and raw[1] == "run" and raw[2].ends_with(".spl"):
+        i = 3
+    elif raw.len() > 1 and (raw[0] == "run" or raw[1].ends_with(".spl")):
+        i = 2
+    if i < raw.len() and raw[i] != "":
+        who = raw[i]
+    if who == "":
+        who = env_get("ORCH_HELLO_WHO")
+    if who == "":
+        who = "Simple Orchestrator OCI (Podman)"
+    print("Hello, World! from " + who)
+    0
