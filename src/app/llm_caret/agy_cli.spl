@@ -6,7 +6,12 @@
 # optional `GOOGLE_APPLICATION_CREDENTIALS`) without copying or storing raw
 # credential secrets.
 
-use app.io.mod.{process_run, process_run_timeout, process_spawn_async, process_is_running, process_kill}
+use app.io.mod.{process_run_timeout, process_spawn_async, process_is_running, process_kill}
+use app.llm_caret.cs_client_hardening_v1.{
+    cs_client_validate_cli_exe_v1,
+    cs_client_validate_env_pairs_v1,
+    cs_client_redact_secret_v1
+}
 use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
 use std.common.contracts.provider_cli.subscription_profile_v1.{
     SubscriptionProfileV1,
@@ -117,15 +122,21 @@ pub fn complete_agy_process(model: text, session_id: text, subscription_id: text
     if exit_code != 0:
         var err = "agy CLI exited with code " + exit_code.to_text()
         if stderr.trim() != "":
-            err = err + ": " + stderr.trim()
+            err = err + ": " + cs_client_redact_secret_v1(stderr.trim(), "")
         return _agy_error_response(err, model, session_id, subscription_id, stdout)
     parse_agy_response(stdout, model, session_id, subscription_id)
 
 pub fn agy_cli_host_runner(exe: text, args: [text], env_pairs: [text]) -> (text, text, i64):
-    if env_pairs.len() == 0:
-        val res0 = process_run_timeout(exe, args, 60000)
+    val safe_exe = match cs_client_validate_cli_exe_v1(exe):
+        case Ok(e): e
+        case Err(err): return ("", err, 126)
+    val safe_env = match cs_client_validate_env_pairs_v1(env_pairs):
+        case Ok(ev): ev
+        case Err(err): return ("", err, 126)
+    if safe_env.len() == 0:
+        val res0 = process_run_timeout(safe_exe, args, 60000)
         return (res0.0 ?? "", res0.1 ?? "", res0.2 as i64)
-    val res1 = process_run_timeout("env", env_pairs + [exe] + args, 60000)
+    val res1 = process_run_timeout("env", safe_env + [safe_exe] + args, 60000)
     (res1.0 ?? "", res1.1 ?? "", res1.2 as i64)
 
 pub fn agy_cli_send_with_runner(
@@ -140,7 +151,10 @@ pub fn agy_cli_send_with_runner(
 
 pub fn agy_cli_send(cli_path: text, prompt: text, model: text, session_id: text, extra_args: [text]) -> AgyCliResponse:
     val invocation = build_agy_invocation(cli_path, prompt, model, session_id, extra_args)
-    val result = process_run(invocation.path, invocation.args)
+    val safe_exe = match cs_client_validate_cli_exe_v1(invocation.path):
+        case Ok(e): e
+        case Err(err): return _agy_error_response(err, model, session_id, "", "")
+    val result = process_run_timeout(safe_exe, invocation.args, 60000)
     complete_agy_process(model, session_id, "", result.0 ?? "", result.1 ?? "", result.2 as i64)
 
 pub fn agy_cli_send_with_subscription(
