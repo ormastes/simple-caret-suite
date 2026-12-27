@@ -1,5 +1,7 @@
 # Architecture: Caret Multi-Subscription Login Agent (MDSOC 4-Layer)
 
+> **Master Architecture:** See [`caret_suite_mdsoc_plus_architecture.md`](caret_suite_mdsoc_plus_architecture.md) for the full 6-layer + 5-dimension MDSOC+ topology and multi-surface (TUI / Desktop GUI / Mobile GUI) plan.
+
 **Status:** Wave 0 Frozen Design (2026-11-29)
 **Local Research:** [caret_multi_subscription_login_agent.md](../../01_research/local/caret_multi_subscription_login_agent.md)
 **Carbon Plan:** [caret_multi_subscription_login_agent_carbon.md](../../03_plan/agent_tasks/caret_multi_subscription_login_agent_carbon.md)

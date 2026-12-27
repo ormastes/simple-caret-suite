@@ -1,0 +1,120 @@
+capsule:
+  id: simple-caret-suite.llm_caret
+  name: Caret Suite (caret + cs + cs_server client)
+  architecture: mdsoc_plus
+  schema_version: 1
+  repository: https://github.com/ormastes/simple-caret-suite
+  owner_doc: doc/04_architecture/caret_suite_mdsoc_plus_architecture.md
+  surfaces_doc: doc/05_design/caret_suite_surfaces_tui_gui_mobile.md
+
+layers:
+  00_contracts:
+    description: Pure SDK and Caret-local contracts (zero I/O, zero rt_* calls, zero secrets)
+    modules:
+      - std.common.contracts.provider_cli
+      - std.common.app_interface
+      - std.common.ui.a2ui
+      - src/app/llm_caret/cs_dashboard_model.spl
+      - src/app/llm_caret/login/observations.spl
+      - src/app/llm_caret/login/provider.spl
+      - src/app/llm_caret/client/bootstrap.spl
+      - src/app/llm_caret/cs_client_hardening_v1.spl
+  10_domain:
+    description: Account, login handoff, quota, launch policy, container lifecycle, and runtime registries
+    modules:
+      - src/app/llm_caret/auth/subscription_store_v1.spl
+      - src/app/llm_caret/auth/login_agent_v1.spl
+      - src/app/llm_caret/auth/account_usage_v1.spl
+      - src/app/llm_caret/auth/security_service_v1.spl
+      - src/app/llm_caret/login/manager.spl
+      - src/app/llm_caret/login/agy.spl
+      - src/app/llm_caret/login/slang.spl
+      - src/app/llm_caret/login/handoff.spl
+      - src/app/llm_caret/login/pane.spl
+      - src/app/llm_caret/agent_plan.spl
+      - src/app/llm_caret/cs_container_lifecycle_v1.spl
+      - src/app/llm_caret/cs_container_image_gc_v1.spl
+      - src/app/llm_caret/model_catalog_v1.spl
+  20_adapters:
+    description: External CLI, browser, SSH, loopback HTTP, pane/smux, and orchestrator adapters
+    modules:
+      - src/app/llm_caret/agy_cli.spl
+      - src/app/llm_caret/codex_cli.spl
+      - src/app/llm_caret/claude_cli.spl
+      - src/app/llm_caret/claude_api.spl
+      - src/app/llm_caret/openai_compat.spl
+      - src/app/llm_caret/auth/browser_bridge_v1.spl
+      - src/app/llm_caret/auth/ssh_callback_tunnel_v1.spl
+      - src/app/llm_caret/loopback_http_v1.spl
+      - src/app/llm_caret/cs_client_v1.spl
+      - src/app/llm_caret/cs_orchestrator_v1.spl
+      - src/app/llm_caret/pane_backend.spl
+  30_app_core:
+    description: Headless Caret Suite application core, reducer, QueryIR, A2UI authority & profile workflow
+    modules:
+      - src/app/llm_caret/a2ui/cs_app_interface.spl
+      - src/app/llm_caret/a2ui/cs_commands.spl
+      - src/app/llm_caret/a2ui/cs_queries.spl
+      - src/app/llm_caret/a2ui/cs_live_host.spl
+      - src/app/llm_caret/a2ui/cs_session_store.spl
+      - src/app/llm_caret/auth/auth_a2ui_surface_v1.spl
+      - src/app/llm_caret/cs_profile_workflow_v1.spl
+      - src/app/llm_caret/cs_monitor_v1.spl
+  40_surfaces:
+    description: Swappable UI surfaces sharing 30_app_core and cs_server (zero duplicated business logic)
+    tui:
+      - src/app/llm_caret/cs_dashboard.spl
+      - src/app/llm_caret/tui_io.spl
+      - src/app/llm_caret/tui_input.spl
+      - src/app/llm_caret/workbench/tui_entry.spl
+      - src/app/llm_caret/workbench/tui_view.spl
+      - src/app/llm_caret/workbench/tui_layout.spl
+    desktop_gui:
+      - src/app/llm_caret/cs_gui.spl
+      - src/app/llm_caret/cs_gui_native_host.spl
+      - src/app/llm_caret/cs_gui_surface.spl
+      - src/app/llm_caret/cs_launch_modal.spl
+      - src/app/llm_caret/workbench/gui_page.spl
+      - src/app/llm_caret/workbench/gui_layout.spl
+    mobile_gui_future:
+      planned: true
+      transport: a2ui_over_cs_server_tls
+      launch_mode_constraint: specified_server_only
+      breakpoints:
+        phone_tabs_max_dp: 599
+        tablet_split_min_dp: 600
+  50_entrypoints:
+    description: Packaged CLI and daemon entrypoints (single canonical cs dashboard entrypoint)
+    modules:
+      - src/app/llm_caret/cs_main.spl
+      - src/app/llm_caret/cs_options.spl
+      - src/app/llm_caret/main.spl
+      - src/app/llm_caret/cs_login_cli_main.spl
+      - src/app/llm_caret/login/cli.spl
+      - src/app/cs_server/main.spl
+
+dimensions:
+  D1_identity_auth:
+    description: Multi-subscription profiles, OAuth handoff, keyring isolation, logout guards, redaction
+  D2_execution_server_mode:
+    description: Mode 1 direct_local (default), Mode 2 specified_server (CS/SCV), Mode 3 local_temp_daemon
+  D3_workspace_container_orch:
+    description: Worktrees, OCI/podman containers, image GC, remote worker orchestration, smux panes
+  D4_observability_quotas_trace:
+    description: Usage/quota windows, process/screen monitoring, SPipe traceability, evidence freshness
+  D5_multi_surface_ui:
+    description: TUI (2-column split), Desktop GUI (Engine2D/Skia + HTML/A2UI), Future Mobile GUI (iOS/Android touch)
+
+forbidden_imports:
+  - from: src/app/llm_caret/client/
+    to_any: [cs_main, cs_dashboard, cs_gui]
+    reason: Bootstrap and mode contracts must remain headless and GUI/TUI-free
+  - from: src/app/llm_caret/login/
+    to_any: [cs_main, cs_dashboard, cs_gui]
+    reason: Login manager must not embed a parallel TUI or import GUI hosts
+  - from: src/app/llm_caret/auth/
+    to_any: [cs_main, cs_dashboard, cs_gui]
+    reason: Auth domain stores and handoff state must remain surface-agnostic
+  - from: src/app/cs_server/
+    to_any: [cs_main, cs_dashboard, cs_gui, slang]
+    reason: Headless server gateway stays free of GUI, TUI, and GPU dependencies

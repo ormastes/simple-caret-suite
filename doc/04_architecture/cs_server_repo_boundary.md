@@ -1,5 +1,7 @@
 # ADR: Standalone Repository Boundary for `simple-cs-server`
 
+> **Master Architecture:** See [`caret_suite_mdsoc_plus_architecture.md`](caret_suite_mdsoc_plus_architecture.md) for the full Caret Suite MDSOC+ layer/dimension map (`src/app/cs_server/` stays strictly GUI/TUI/GPU-free).
+
 - Status: Proposed (staged in-tree as `src/app/cs_server/` + `packages/simple-cs-server/package.sdn`)
 - Date: 2026-12-26
 - Context: Sky Dive §7 & Caret Suite multi-client / multi-backend server gateway

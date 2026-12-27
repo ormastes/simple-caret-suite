@@ -492,7 +492,27 @@ pub fn login_profiles_decode_sdn_v1(raw: text) -> Result<[LoginProfileV1], text>
         out.push(cur)
     Ok(out)
 
+pub fn login_profile_to_subscription_fields_v1(p: LoginProfileV1) -> text:
+    # Canonical non-secret field bridge aligned with `auth/subscription_store_v1.spl`
+    # (`SubscriptionProfileV1`) so `login/` never diverges from the suite store.
+    val prov = login_provider_name_v1(p.provider)
+    val auth = login_auth_mode_name_v1(p.auth_mode)
+    val iso = login_isolation_name_v1(p.isolation)
+    ("sub_id=" + p.alias +
+        ";provider=" + prov +
+        ";label=" + p.id +
+        ";config_dir=" + p.config_dir +
+        ";auth_mode=" + auth +
+        ";execution_host=" + p.host +
+        ";isolation=" + iso)
+
+pub fn login_profile_matches_subscription_v1(p: LoginProfileV1, sub_id: text, provider_name: text, config_dir: text) -> bool:
+    (p.alias == sub_id and
+        login_provider_name_v1(p.provider) == provider_name.trim().lower() and
+        p.config_dir == config_dir)
+
 export LOGIN_EXIT_OK, LOGIN_EXIT_MISSING_CONFIG, LOGIN_EXIT_AUTH_REQUIRED
 export LOGIN_EXIT_SERVICE_UNAVAILABLE, LOGIN_EXIT_IDENTITY_CONFLICT, LOGIN_EXIT_UNSUPPORTED_CAPABILITY
 export LoginOperatingModeV1, LoginProfileV1, LoginRequirementsV1, LoginAcquireResultV1, LlmLoginManagerV1
 export login_profiles_encode_sdn_v1, login_profiles_decode_sdn_v1
+export login_profile_to_subscription_fields_v1, login_profile_matches_subscription_v1

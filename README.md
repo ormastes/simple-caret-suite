@@ -2,19 +2,27 @@
 
 # Simple Caret Suite
 
-Multi-agent terminal workbench and developer tooling written in [Simple](https://github.com/ormastes/simple): Caret, SCV gateway, orchestrator, DevHub and dev server.
+Multi-agent terminal/GUI workbench and developer tooling written in [Simple](https://github.com/ormastes/simple): **`caret`** (single-agent CLI/chat/messaging), **`cs` / `caret_suite`** (multi-agent TUI, Desktop GUI & future Mobile GUI), **`simple-cs-server`**, **`simple-scv`**, **`simple-orchestrator`**, **`simple-devhub`**, and **`simple-dev-server`**.
 
-Part of the [Simple](https://github.com/ormastes/simple) ecosystem ([Simple language](https://github.com/ormastes/simple), [simply](https://github.com/ormastes/simply)).
+Part of the [Simple](https://github.com/ormastes/simple) ecosystem ([Simple language](https://github.com/ormastes/simple), [simply](https://github.com/ormastes/simply)). See [`doc/README.md`](doc/README.md) and [`doc/04_architecture/caret_suite_mdsoc_plus_architecture.md`](doc/04_architecture/caret_suite_mdsoc_plus_architecture.md) for the canonical MDSOC+ architecture and component relation map.
 
 ## Components
 
 | Component | Path | Entry point |
 |---|---|---|
-| Caret - multi-agent TUI/GUI workbench, messaging, hooks, MCP, plugins | `src/app/llm_caret/` | `cs_main.spl`, `main.spl` |
+| `simple-caret` (`cs` / `caret_suite` multi-agent TUI/GUI/mobile-ready workbench + `caret` CLI, messaging, hooks, MCP, plugins) | `src/app/llm_caret/` | `cs_main.spl` (`bin/cs`, `bin/caret_suite`), `main.spl` (`bin/caret`) |
+| `simple-cs-server` — headless HTTP/TLS control & inference gateway (ACL, approval inbox, `/v1/*`) | `src/app/cs_server/` | `main.spl` |
 | SCV gateway - source control verification gateway | `src/app/scv/` | `main.spl` |
 | Orchestrator - multi-host / container / remote pane execution | `src/app/orchestrator/` | `main.spl` |
 | DevHub - developer hub, integration test framework, storage/wiki/mail adapters | `src/app/devhub/` | `main.spl` |
 | Dev Server - developer services and archive hosting | `src/app/dev_server/` | `main.spl` |
+
+## Launch Modes & UI Surfaces (`cs`)
+
+- **Mode 1 (`direct_local`, default):** Opens local LLM CLI directly with zero daemon probes or spawns.
+- **Mode 2 (`specified_server`):** Enabled via `--server`, `--use-cs-server`, `--use-scv-server`, or `CS_SERVER_*` / `SCV_SERVER_*` env; connects only to the specified daemon and fails closed (`exit 4`) if unreachable.
+- **Mode 3 (`local_temp_daemon`):** Enabled via `--local-temp-server`, `--local-scv-temp-server`, `--cs-server-auto`, or `*_LOCAL_TEMP_SERVER=1`; single-flight starts a hidden loopback temporary `simple-cs-server` running the exact same pipeline as Mode 2.
+- **Surfaces:** 2-column **TUI** (`cs_dashboard.spl`), **Desktop GUI** (`cs_gui.spl`, `cs_gui_native_host.spl`, A2UI), and **future Mobile GUI** (responsive iOS/Android over A2UI + TLS `simple-cs-server`, Mode 2 only). See [`doc/05_design/caret_suite_surfaces_tui_gui_mobile.md`](doc/05_design/caret_suite_surfaces_tui_gui_mobile.md).
 
 Each component has its own manifest under `packages/`; the suite manifest is `package.sdn`.
 Core compiler SCV code stays in [ormastes/simple](https://github.com/ormastes/simple).
@@ -25,9 +33,10 @@ Early (v0.1.0). Requires a Simple toolchain (`simple`).
 
 ## Quick start
 
-Launcher scripts live in `bin/` (`caret`, `caret_suite`, `devhub`, `smux`; `.cmd` variants for Windows):
+Launcher scripts live in `bin/` (`cs`, `caret`, `caret_suite`, `devhub`, `smux`; `.cmd` variants for Windows):
 
 ```bash
+bin/cs
 bin/caret_suite
 bin/devhub
 ```
