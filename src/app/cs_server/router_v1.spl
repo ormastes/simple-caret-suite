@@ -19,6 +19,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.json.tokenizer.{json_unescape_string}
 use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
 use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionProfileV1,
     SubscriptionAuthModeV1,
     LoginHandoffStateV1,
     subscription_profile_new,
@@ -457,8 +458,21 @@ fn _extract_last_chat_content(body: text) -> text:
                 j = j + 1
         pos = pos + idx + klen
     if last != "":
-        return last
+        return json_unescape_string(last)
     parse_chat_request_content(body)
+
+fn _extract_json_int_or_str(body: text, key: text, fallback: i64) -> i64:
+    val sentinel: i64 = -999999999
+    val unq = _extract_json_int_field(body, key, sentinel)
+    if unq != sentinel:
+        return unq
+    val raw = extract_json_string(body, key).trim()
+    if raw == "":
+        return fallback
+    val parsed = _parse_pos_i64(raw)
+    if parsed < 0:
+        return fallback
+    parsed
 
 fn _parse_if_match_rev(raw: text) -> i64:
     val clean = raw.trim().replace("\"", "")
@@ -490,15 +504,57 @@ pub fn cs_server_handle_request_v1(
     # Unauthenticated requests receive a zero-metadata shell (no counts/revision).
     if verb == "GET" and cs_web_console_is_route_v1(route):
         match cur.policy_store.authenticate_bearer(auth_header):
-            case Ok(_):
-                val profiles = cur.sub_store.list_profiles(None)
+            case Ok(principal):
+                val is_adm = principal.role == "admin"
+                val has_console_access = if route == "/" or route == "/setup":
+                    (is_adm or
+                        cs_principal_has_scope_v1(principal, "accounts.read") or
+                        cs_principal_has_scope_v1(principal, "usage.read") or
+                        cs_principal_has_scope_v1(principal, "approvals.respond") or
+                        cs_principal_has_scope_v1(principal, "servers.read") or
+                        cs_principal_has_scope_v1(principal, "config.manage"))
+                elif route == "/setup/accounts":
+                    cs_principal_has_scope_v1(principal, "accounts.read")
+                elif route == "/setup/usage":
+                    cs_principal_has_scope_v1(principal, "usage.read")
+                elif route == "/setup/approvals":
+                    cs_principal_has_scope_v1(principal, "approvals.respond")
+                elif route == "/setup/servers":
+                    cs_principal_has_scope_v1(principal, "servers.read")
+                elif route == "/setup/api" or route == "/setup/config":
+                    cs_principal_has_scope_v1(principal, "config.manage")
+                else:
+                    is_adm
+                if not has_console_access:
+                    return cs_server_result_v1(
+                        403,
+                        _cs_err_json("forbidden: insufficient scope for console route " + route, 403),
+                        cur,
+                        "application/json; charset=utf-8",
+                        _private_security_headers()
+                    )
+                val all_profiles = cur.sub_store.list_profiles(None)
+                var profiles: [SubscriptionProfileV1] = []
+                var vis_profile_ids: [text] = []
                 var p_states: Dict<text, text> = {}
-                for p in profiles:
-                    p_states[p.sub_id] = _handoff_label(cur.sub_store.profile_status(p.sub_id))
+                for p in all_profiles:
+                    if is_adm or _can_see_account(cur.policy_store, principal, p.sub_id):
+                        profiles.push(p)
+                        vis_profile_ids.push(p.sub_id)
+                        p_states[p.sub_id] = _handoff_label(cur.sub_store.profile_status(p.sub_id))
+                var vis_servers: [CsBackendServerV1] = []
+                for s in cur.policy_store.list_servers():
+                    if is_adm or _can_see_server(cur.policy_store, principal, s.server_id):
+                        vis_servers.push(s)
+                val vis_grants = if is_adm:
+                    cur.policy_store.list_grants()
+                else:
+                    cur.policy_store.list_grants_for_principal(principal.principal_id)
                 val html = match cs_web_console_render_v1(
                     route, cur.expected_host, cur.policy_store, profiles,
                     p_states, cur.profile_generations, cur.approvals,
-                    cur.usage_collector, cur.server_probes, cur.server_owners, now_ms
+                    cur.usage_collector, cur.server_probes, cur.server_owners, now_ms,
+                    principal.principal_id, is_adm, vis_servers, vis_grants, vis_profile_ids
                 ):
                     case Ok(h): h
                     case Err(e):
@@ -838,8 +894,8 @@ pub fn cs_server_handle_request_v1(
                 return CsServerHandleResultV1(status_code: 400, body: _cs_err_json(e, 400), state: cur)
 
     if verb == "POST" and route == "/cs/v1/config/apply":
-        if not cs_principal_has_scope_v1(principal, "config.manage"):
-            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        if not cs_principal_has_scope_v1(principal, "config.manage") or principal.role != "admin":
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("admin role required for config mutations", 403), state: cur)
         val exp_rev = _parse_if_match_rev(if_match)
         if exp_rev != cur.policy_store.revision:
             return CsServerHandleResultV1(
@@ -872,8 +928,8 @@ pub fn cs_server_handle_request_v1(
         )
 
     if verb == "POST" and route == "/cs/v1/config/rollback":
-        if not cs_principal_has_scope_v1(principal, "config.manage"):
-            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        if not cs_principal_has_scope_v1(principal, "config.manage") or principal.role != "admin":
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("admin role required for config mutations", 403), state: cur)
         if cur.last_good_policy_sdn.trim() == "":
             return CsServerHandleResultV1(status_code: 409, body: _cs_err_json("no previous revision available for rollback", 409), state: cur)
         var restored = match CsServerPolicyStoreV1.from_sdn(cur.policy_store.store_path, cur.last_good_policy_sdn):
@@ -1099,6 +1155,9 @@ pub fn cs_server_handle_request_v1(
                 cur.policy_store = prev_pol
                 return CsServerHandleResultV1(status_code: 500, body: _cs_err_json("policy save error: " + se, 500), state: cur)
             case Ok(_): ()
+        val owner_req = extract_json_string(body, "owner_mode").trim().lower()
+        val eff_owner = if owner_req == "managed" and principal.role == "admin": "managed" else: "external"
+        cur.server_owners[server_id] = eff_owner
         return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("registered server " + server_id), state: cur)
 
     if verb == "DELETE" and route.starts_with("/v1/servers/"):
@@ -1127,6 +1186,12 @@ pub fn cs_server_handle_request_v1(
             return cs_server_result_v1(403, _cs_err_json("accounts.manage scope required", 403), cur)
         val collector = extract_json_string(body, "collector").trim().lower()
         val profile_id = extract_json_string(body, "profile_id").trim()
+        val can_ingest = if collector == "slang":
+            _can_see_server(cur.policy_store, principal, profile_id)
+        else:
+            _can_see_account(cur.policy_store, principal, profile_id)
+        if not can_ingest:
+            return cs_server_result_v1(403, _cs_err_json("access denied to usage target: " + profile_id, 403), cur)
         val host = extract_json_string(body, "host").trim()
         val use_host = if host == "": cur.expected_host else: host
         val gen = _get_generation(cur, profile_id)
@@ -1142,14 +1207,10 @@ pub fn cs_server_handle_request_v1(
             applied = cur.usage_collector.ingest_agy_usage_json(profile_id, use_host, gen, body, now_ms)
         elif collector == "slang":
             val model_id = extract_json_string(body, "model_id")
-            val active_raw = extract_json_string(body, "active_slots")
-            val max_raw = extract_json_string(body, "max_inflight")
-            val in_raw = extract_json_string(body, "input_tokens")
-            val out_raw = extract_json_string(body, "output_tokens")
-            val active_s = if active_raw == "": 0 else: (active_raw.to_int() ?? 0)
-            val max_s = if max_raw == "": 1 else: (max_raw.to_int() ?? 1)
-            val in_t = if in_raw == "": -1 else: (in_raw.to_int() ?? -1)
-            val out_t = if out_raw == "": -1 else: (out_raw.to_int() ?? -1)
+            val active_s = _extract_json_int_or_str(body, "active_slots", 0)
+            val max_s = _extract_json_int_or_str(body, "max_inflight", 1)
+            val in_t = _extract_json_int_or_str(body, "input_tokens", -1)
+            val out_t = _extract_json_int_or_str(body, "output_tokens", -1)
             applied = cur.usage_collector.ingest_slang_slots(profile_id, use_host, model_id, active_s, max_s, in_t, out_t, now_ms)
         else:
             return cs_server_result_v1(400, _cs_err_json("unknown usage collector: " + collector, 400), cur)
@@ -1168,15 +1229,14 @@ pub fn cs_server_handle_request_v1(
         val req_scope = if action == "probe" or action == "test": "servers.probe" else: "servers.operate"
         if not cs_principal_has_scope_v1(principal, req_scope):
             return cs_server_result_v1(403, _cs_err_json(req_scope + " scope required", 403), cur)
+        if not _can_see_server(cur.policy_store, principal, server_id):
+            return cs_server_result_v1(403, _cs_err_json("access denied to server: " + server_id, 403), cur)
         val srv = match cur.policy_store.find_server(server_id):
             case Some(s): s
             case None:
                 return cs_server_result_v1(404, _cs_err_json("server not found: " + server_id, 404), cur)
-        val owner_req = extract_json_string(body, "owner_mode").trim().lower()
         val owner_mode = if cur.server_owners.contains_key(server_id):
             cur.server_owners[server_id]
-        elif owner_req == "managed":
-            "managed"
         else:
             "external"
         val prev = if cur.server_probes.contains_key(server_id):
@@ -1214,10 +1274,12 @@ pub fn cs_server_handle_request_v1(
                 state: cur
             )
         var lines: [text] = []
+        var visible_subs: [text] = []
         for p in cur.sub_store.list_profiles(None):
             if _can_see_account(cur.policy_store, principal, p.sub_id):
+                visible_subs.push(p.sub_id)
                 lines.push(cur.usage_store.format_account_usage(p.sub_id))
-        val snap = cur.usage_collector.to_json("", now_ms)
+        val snap = cur.usage_collector.to_json_for_profiles(visible_subs, principal.role == "admin", now_ms)
         return CsServerHandleResultV1(
             status_code: 200,
             body: "{" + jp("usage", js(lines.join("\n"))) + "," + snap.substring(1, snap.byte_len()),
@@ -1341,6 +1403,10 @@ pub fn cs_server_handle_request_v1(
         return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("removed account " + sub_id), state: cur)
 
     if verb == "GET" and route == "/v1/access":
+        if (not cs_principal_has_scope_v1(principal, "config.manage") and
+                not cs_principal_has_scope_v1(principal, "accounts.read") and
+                not cs_principal_has_scope_v1(principal, "servers.read")):
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage, accounts.read, or servers.read scope required", 403), state: cur)
         val list = if principal.role == "admin":
             cur.policy_store.list_grants()
         else:
@@ -1360,14 +1426,14 @@ pub fn cs_server_handle_request_v1(
         )
 
     if verb == "POST" and route == "/v1/access":
-        if not cs_principal_has_scope_v1(principal, "config.manage"):
-            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        if not cs_principal_has_scope_v1(principal, "config.manage") or principal.role != "admin":
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("admin role required to manage principals and access grants", 403), state: cur)
         val kind = extract_json_string(body, "kind")
         val prev_pol = cur.policy_store.clone_snapshot()
         if kind == "principal":
             val pid = extract_json_string(body, "principal_id")
             val role_raw = extract_json_string(body, "role")
-            val role = if role_raw == "": "member" else: role_raw
+            val role = if role_raw.trim() == "": "member" else: role_raw.trim().lower()
             val token = extract_json_string(body, "token")
             val scopes_raw = extract_json_string(body, "scopes")
             val scopes = if scopes_raw.trim() == "":
@@ -1391,6 +1457,8 @@ pub fn cs_server_handle_request_v1(
                 case Ok(_): ()
             return CsServerHandleResultV1(status_code: 200, body: _cs_ok_json("registered principal " + pid), state: cur)
         if kind == "grant":
+            if principal.role != "admin":
+                return cs_server_result_v1(403, _cs_err_json("admin role required to manage access grants", 403), cur)
             val gid = extract_json_string(body, "grant_id")
             val pid = extract_json_string(body, "principal_id")
             val sid = extract_json_string(body, "server_id")
@@ -1410,8 +1478,8 @@ pub fn cs_server_handle_request_v1(
         return CsServerHandleResultV1(status_code: 400, body: _cs_err_json("unknown access kind (expected principal|grant)", 400), state: cur)
 
     if verb == "DELETE" and route.starts_with("/v1/access/"):
-        if not cs_principal_has_scope_v1(principal, "config.manage"):
-            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("config.manage scope required", 403), state: cur)
+        if not cs_principal_has_scope_v1(principal, "config.manage") or principal.role != "admin":
+            return CsServerHandleResultV1(status_code: 403, body: _cs_err_json("admin role required to manage access grants", 403), state: cur)
         val gid = route.slice(11, route.byte_len())
         val prev_pol = cur.policy_store.clone_snapshot()
         match cur.policy_store.revoke_access(gid):

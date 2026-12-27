@@ -26,7 +26,12 @@ use app.llm_caret.slang_llm_server_v1.{
     slang_runner_default_generate_v1,
     slang_runner_handle_v1
 }
-use app.cs_server.access_policy_v1.{CsBackendKindV1, CsBackendServerV1, CsServerPolicyStoreV1}
+use app.cs_server.access_policy_v1.{
+    CsBackendKindV1,
+    CsBackendServerV1,
+    CsServerPolicyStoreV1,
+    cs_hash_bearer_token_v1
+}
 use app.cs_server.provider_caps_v1.{
     ProviderCapabilityStateV1,
     cs_provider_capabilities_all_v1,
@@ -162,16 +167,21 @@ describe "CS Server Wave 2/3 capabilities, usage, probes, Slang caps, and 7-page
         expect(dir_create_all(base)).to_equal(true)
         var pol = CsServerPolicyStoreV1.new(base + "/policy.sdn")
         expect(pol.register_principal("admin", "admin", "super-secret-admin-tok").is_ok()).to_equal(true)
+        expect(pol.register_principal_with_scopes("infer-only", "member", "infer-only-tok", ["models.read", "inference.run"]).is_ok()).to_equal(true)
         expect(pol.save().is_ok()).to_equal(true)
         var st = cs_server_state_new_v1(pol, CaretSubscriptionStoreV1.new(base + "/subs.sdn"), CaretAccountUsageStoreV1.new(base + "/usage.sdn"), "local", "", false)
+        val admin_digest = cs_hash_bearer_token_v1("super-secret-admin-tok")
 
         for route in ["/setup", "/setup/accounts", "/setup/usage", "/setup/approvals", "/setup/servers", "/setup/api", "/setup/config"]:
             val unauth = cs_server_handle_request_v1(st, "GET", route, "", "", "", "", 1798299000000, _slang_transport, _noop_cli)
             expect(unauth.status_code).to_equal(401)
+            val member_denied = cs_server_handle_request_v1(st, "GET", route, "Bearer infer-only-tok", "", "", "", 1798299000000, _slang_transport, _noop_cli)
+            expect(member_denied.status_code).to_equal(403)
             val authed = cs_server_handle_request_v1(st, "GET", route, "Bearer super-secret-admin-tok", "", "", "", 1798299000000, _slang_transport, _noop_cli)
             st = authed.state
             expect(authed.status_code).to_equal(200)
             expect(authed.body).to_contain("Caret Suite Server")
             expect(authed.body.contains("super-secret-admin-tok")).to_equal(false)
+            expect(authed.body.contains(admin_digest)).to_equal(false)
 
         val _c1 = dir_remove_all(base)

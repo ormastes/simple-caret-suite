@@ -91,6 +91,17 @@ fn _mc_looks_like_raw_secret(value: text) -> bool:
         v.contains("bearer ") or v.contains("-----begin ") or
         v.contains("api_key=") or v.contains("apikey=") or v.contains("password="))
 
+fn _mc_is_ascii_digits(s: text) -> bool:
+    if s.byte_len() == 0:
+        return false
+    var i: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    true
+
 fn _mc_url_host(url: text) -> text:
     val lower = url.trim().lower()
     var rest = lower
@@ -100,15 +111,36 @@ fn _mc_url_host(url: text) -> text:
         rest = rest.substring(8, rest.byte_len())
     else:
         return ""
+    var cut_idx = rest.byte_len()
     val slash_idx = rest.index_of("/")
-    val authority = if slash_idx >= 0: rest.substring(0, slash_idx) else: rest
+    if slash_idx >= 0 and slash_idx < cut_idx:
+        cut_idx = slash_idx
+    val q_idx = rest.index_of("?")
+    if q_idx >= 0 and q_idx < cut_idx:
+        cut_idx = q_idx
+    val hash_idx = rest.index_of("#")
+    if hash_idx >= 0 and hash_idx < cut_idx:
+        cut_idx = hash_idx
+    val authority = rest.substring(0, cut_idx)
+    if authority == "" or authority.contains("@") or authority.contains("\\"):
+        return ""
     if authority.starts_with("["):
         val end_bracket = authority.index_of("]")
-        if end_bracket >= 0:
-            return authority.substring(0, end_bracket + 1)
-        return authority
+        if end_bracket <= 0:
+            return ""
+        val tail = authority.substring(end_bracket + 1, authority.byte_len())
+        if tail != "":
+            if not tail.starts_with(":"):
+                return ""
+            val port_txt = tail.substring(1, tail.byte_len())
+            if not _mc_is_ascii_digits(port_txt):
+                return ""
+        return authority.substring(0, end_bracket + 1)
     val colon_idx = authority.index_of(":")
     if colon_idx >= 0:
+        val port_txt = authority.substring(colon_idx + 1, authority.byte_len())
+        if not _mc_is_ascii_digits(port_txt):
+            return ""
         return authority.substring(0, colon_idx)
     authority
 
@@ -154,6 +186,8 @@ pub fn validate_model_entry_v1(entry: ModelCatalogEntryV1) -> Result<bool, text>
             if not lower.starts_with("http://") and not lower.starts_with("https://"):
                 return Err("model-catalog-http-url-required")
             val host = _mc_url_host(lower)
+            if host == "":
+                return Err("model-catalog-invalid-url-authority")
             if _mc_is_cloud_hostname(host):
                 return Err("model-catalog-cloud-autoforward-forbidden:" + host)
             if not model_endpoint_is_loopback_v1(lower):
@@ -166,6 +200,8 @@ pub fn validate_model_entry_v1(entry: ModelCatalogEntryV1) -> Result<bool, text>
             if not lower.starts_with("http://") and not lower.starts_with("https://"):
                 return Err("model-catalog-http-url-required")
             val host = _mc_url_host(lower)
+            if host == "":
+                return Err("model-catalog-invalid-url-authority")
             if _mc_is_cloud_hostname(host):
                 return Err("model-catalog-cloud-autoforward-forbidden:" + host)
             if not model_endpoint_is_loopback_v1(lower):

@@ -26,6 +26,17 @@ pub fn slang_runner_engine_generate_v1(
     if cfg.hello_fixture:
         return slang_runner_fixture_or_refuse_generate_v1(cfg, model, prompt, max_tokens)
     val use_model = if model.trim() == "": cfg.default_model else: model.trim()
+    if (use_model == "" or use_model.starts_with(".") or
+            use_model.contains("..") or use_model.contains("/") or
+            use_model.contains("\\")):
+        return SlangRunnerReplyV1(
+            ok: false,
+            status_code: 400,
+            model: use_model,
+            content: "",
+            backend: "none",
+            error: "invalid_model_id: path separators or traversal forbidden"
+        )
     if not engine_backend_available():
         return SlangRunnerReplyV1(
             ok: false,
@@ -43,7 +54,7 @@ pub fn slang_runner_engine_generate_v1(
             model: use_model,
             content: "",
             backend: "none",
-            error: "model_not_runnable: model directory missing at " + model_dir
+            error: "model_not_runnable: model not installed"
         )
     val cap = if max_tokens > 0: max_tokens else: cfg.max_tokens
     val out = slang_generate(cfg.model_root, use_model, prompt, cap, "", cfg.n_ctx)

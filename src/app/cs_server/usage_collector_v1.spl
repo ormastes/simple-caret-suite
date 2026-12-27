@@ -339,12 +339,26 @@ pub struct CsUsageCollectorStoreV1:
             out.push(self.windows[k])
         out
 
-    fn to_json(self, profile_filter: text, now_ms: i64) -> text:
+    fn to_json_for_profiles(self, allowed_profiles: [text], include_all: bool, now_ms: i64) -> text:
         var obs_items: [text] = []
-        for obs in self.list_observations(profile_filter):
+        var allowed_limit_refs: [text] = []
+        for obs in self.list_observations(""):
+            var visible = include_all
+            if not visible:
+                for pid in allowed_profiles:
+                    if pid == obs.profile_id:
+                        visible = true
+            if not visible:
+                continue
             var ref_items: [text] = []
             for r in obs.limit_refs:
                 ref_items.push(js(r))
+                var seen_ref = false
+                for ex in allowed_limit_refs:
+                    if ex == r:
+                        seen_ref = true
+                if not seen_ref:
+                    allowed_limit_refs.push(r)
             val in_txt = if obs.input_tokens >= 0: obs.input_tokens.to_text() else: "null"
             val out_txt = if obs.output_tokens >= 0: obs.output_tokens.to_text() else: "null"
             val billing_json = jo5(
@@ -364,6 +378,13 @@ pub struct CsUsageCollectorStoreV1:
             ))
         var win_items: [text] = []
         for win in self.list_windows():
+            var win_visible = include_all
+            if not win_visible:
+                for lref in allowed_limit_refs:
+                    if lref == win.window_key:
+                        win_visible = true
+            if not win_visible:
+                continue
             val fresh = cs_window_freshness_v1(win, now_ms)
             val used_txt = if win.used >= 0: win.used.to_text() else: "null"
             val rem_txt = if win.remaining >= 0: win.remaining.to_text() else: "null"
@@ -383,6 +404,11 @@ pub struct CsUsageCollectorStoreV1:
                 "," + jp("countdown", js(cs_format_countdown_v1(win.reset_at_ms, now_ms))) +
                 "," + jp("source", js(win.source)) + "}")
         jo2(jp("observations", ja(obs_items)), jp("windows", ja(win_items)))
+
+    fn to_json(self, profile_filter: text, now_ms: i64) -> text:
+        if profile_filter == "":
+            return self.to_json_for_profiles([], true, now_ms)
+        self.to_json_for_profiles([profile_filter], false, now_ms)
 
 pub fn cs_window_freshness_v1(win: LimitWindowV1, now_ms: i64) -> text:
     if win.reset_at_ms > 0 and now_ms >= win.reset_at_ms:

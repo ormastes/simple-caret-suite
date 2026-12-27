@@ -275,7 +275,8 @@ describe "Caret multi-subscription login and smux E2E":
         d = d_ui2
         expect(out_ui_html).to_contain("Caret Multi-Subscription Auth")
         expect(out_ui_html).to_contain("claude-work")
-        expect(out_ui_html).to_contain("http://localhost:1455/auth/callback")
+        expect(out_ui_html.contains("http://localhost:1455/auth/callback")).to_equal(false)
+        expect(out_ui_html).to_contain("[redacted")
         expect(out_ui_html).to_contain("ssh -N -L 127.0.0.1:1455:127.0.0.1:1455 ops@ml-node")
 
         val (d_ui3, out_draft, _) = cs_sub_step(d, "/sub a2ui draft K1M2-8B4C")

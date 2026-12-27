@@ -18,6 +18,8 @@ use std.common.contracts.provider_cli.subscription_profile_v1.{
 }
 use app.cs_server.access_policy_v1.{
     CsServerPolicyStoreV1,
+    CsBackendServerV1,
+    CsAccessGrantV1,
     cs_backend_kind_name_v1
 }
 use app.cs_server.approvals_v1.{CsApprovalInboxV1}
@@ -81,11 +83,42 @@ pub fn cs_web_console_render_v1(
     usage_collector: CsUsageCollectorStoreV1,
     server_probes: Dict<text, CsServerProbeRecordV1>,
     server_owners: Dict<text, text>,
-    now_ms: i64
+    now_ms: i64,
+    caller_id: text = "",
+    is_admin: bool = false,
+    visible_servers: [CsBackendServerV1] = [],
+    visible_grants: [CsAccessGrantV1] = [],
+    visible_profile_ids: [text] = []
 ) -> Result<text, text>:
     val rev = policy_store.revision
-    val servers = policy_store.list_servers()
-    val pending_approvals = approvals.list_public_json("", true)
+    val servers = if is_admin: policy_store.list_servers() else: visible_servers
+    val pending_approvals = approvals.list_public_json(caller_id, is_admin)
+    var allowed_obs_count: i64 = 0
+    var allowed_limit_refs: [text] = []
+    for obs in usage_collector.list_observations(""):
+        var obs_visible = is_admin
+        if not obs_visible:
+            for pid in visible_profile_ids:
+                if pid == obs.profile_id:
+                    obs_visible = true
+        if obs_visible:
+            allowed_obs_count = allowed_obs_count + 1
+            for lref in obs.limit_refs:
+                var seen_ref = false
+                for ex in allowed_limit_refs:
+                    if ex == lref:
+                        seen_ref = true
+                if not seen_ref:
+                    allowed_limit_refs.push(lref)
+    var visible_window_count: i64 = 0
+    for win in usage_collector.list_windows():
+        var win_visible = is_admin
+        if not win_visible:
+            for lref in allowed_limit_refs:
+                if lref == win.window_key:
+                    win_visible = true
+        if win_visible:
+            visible_window_count = visible_window_count + 1
 
     if route == "/" or route == "/setup":
         val body = "<h2>Overview</h2>" +
@@ -93,7 +126,7 @@ pub fn cs_web_console_render_v1(
             "<li>Registered servers: " + servers.len().to_text() + "</li>" +
             "<li>Accounts: " + profiles.len().to_text() + "</li>" +
             "<li>Pending approvals: " + pending_approvals.len().to_text() + "</li>" +
-            "<li>Active usage windows: " + usage_collector.windows.keys().len().to_text() + "</li>" +
+            "<li>Active usage windows: " + visible_window_count.to_text() + "</li>" +
             "<li>Server time (UTC): " + _html_esc(cs_format_utc_iso_v1(now_ms)) + "</li>" +
             "<li>Server time (KST): " + _html_esc(cs_format_kst_v1(now_ms)) + "</li>" +
             "</ul>" +
@@ -126,6 +159,13 @@ pub fn cs_web_console_render_v1(
     if route == "/setup/usage":
         var obs_rows = "<table><thead><tr><th>Profile</th><th>Provider</th><th>Model</th><th>Plan / Payer</th><th>Input / Output</th><th>Limit Refs</th></tr></thead><tbody>"
         for obs in usage_collector.list_observations(""):
+            var obs_visible = is_admin
+            if not obs_visible:
+                for pid in visible_profile_ids:
+                    if pid == obs.profile_id:
+                        obs_visible = true
+            if not obs_visible:
+                continue
             val in_t = if obs.input_tokens >= 0: obs.input_tokens.to_text() else: "unknown"
             val out_t = if obs.output_tokens >= 0: obs.output_tokens.to_text() else: "unknown"
             obs_rows = obs_rows + "<tr><td>" + _html_esc(obs.profile_id) + "</td><td>" +
@@ -135,6 +175,13 @@ pub fn cs_web_console_render_v1(
         obs_rows = obs_rows + "</tbody></table>"
         var win_rows = "<h3>Shared Allowance Windows</h3><table><thead><tr><th>Window Key</th><th>Unit</th><th>Remaining</th><th>Next Reset (UTC / KST)</th><th>Countdown</th><th>Freshness</th></tr></thead><tbody>"
         for win in usage_collector.list_windows():
+            var win_visible = is_admin
+            if not win_visible:
+                for lref in allowed_limit_refs:
+                    if lref == win.window_key:
+                        win_visible = true
+            if not win_visible:
+                continue
             val rem_t = if win.remaining >= 0: win.remaining.to_text() else: "unknown"
             val rst_t = if win.reset_at_ms > 0:
                 cs_format_utc_iso_v1(win.reset_at_ms) + " / " + cs_format_kst_v1(win.reset_at_ms)
@@ -180,8 +227,9 @@ pub fn cs_web_console_render_v1(
         return Ok(_page_shell("Servers", "/setup/servers", expected_host, rev, "<h2>Local &amp; Remote Servers</h2>" + rows))
 
     if route == "/setup/api":
+        val grants = if is_admin: policy_store.list_grants() else: visible_grants
         var rows = "<table><thead><tr><th>Grant ID</th><th>Principal</th><th>Server</th><th>Account</th></tr></thead><tbody>"
-        for g in policy_store.list_grants():
+        for g in grants:
             rows = rows + "<tr><td>" + _html_esc(g.grant_id) + "</td><td>" +
                 _html_esc(g.principal_id) + "</td><td>" + _html_esc(g.server_id) +
                 "</td><td>" + _html_esc(g.account_id) + "</td></tr>"
@@ -190,11 +238,18 @@ pub fn cs_web_console_render_v1(
         return Ok(_page_shell("API Access", "/setup/api", expected_host, rev, "<h2>API Access &amp; Grants</h2>" + note + rows))
 
     if route == "/setup/config":
+        if not is_admin:
+            val summary = "<h2>Configuration (Revision " + rev.to_text() + ")</h2>" +
+                "<p>Host: " + _html_esc(expected_host) + "</p>" +
+                "<p>Full policy snapshot requires the admin role.</p>"
+            return Ok(_page_shell("Configuration", "/setup/config", expected_host, rev, summary))
         val raw_sdn = policy_store.encoded_snapshot().unwrap_or("")
         var redacted_lines: [text] = []
         for line in raw_sdn.split("\n"):
+            val trimmed = line.trim()
             val low = line.lower()
-            if low.contains("token") or low.contains("secret") or low.contains("sha256"):
+            if (low.contains("token") or low.contains("secret") or low.contains("sha256") or
+                    trimmed.starts_with("\"principal\"")):
                 redacted_lines.push("    # [redacted credential/digest entry]")
             else:
                 redacted_lines.push(line)

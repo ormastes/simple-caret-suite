@@ -15,6 +15,7 @@
 
 use std.io_runtime.{time_now_unix_micros}
 use std.common.crypto.sha256.{sha256_text}
+use std.common.json.tokenizer.{json_unescape_string}
 use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_list}
 use app.llm_caret.loopback_http_v1.{
     LoopbackHttpReqV1,
@@ -222,7 +223,7 @@ fn _extract_last_message_content(body: text) -> text:
                 j = j + 1
         pos = pos + idx + klen
     if last != "":
-        return last
+        return json_unescape_string(last)
     parse_chat_request_content(body)
 
 pub fn slang_runner_handle_v1(

@@ -74,8 +74,8 @@ fn _trim_trailing_slash(url: text) -> text:
     out
 
 fn _bearer_ok(auth_header: text, required: text) -> bool:
-    if required == "":
-        return true
+    if required.trim() == "":
+        return false
     val prefix = "Bearer "
     if not auth_header.starts_with(prefix):
         return false
@@ -161,6 +161,8 @@ pub fn cs_server_local_llm_start_v1(
     default_model: text,
     required_token: text
 ) -> Result<(), text>:
+    if required_token.trim() == "":
+        return Err("cs-local-llm-empty-token-refused")
     val safe_host = slang_runner_validate_bind_host_v1(host)?
     val safe_port = if port > 0: port else: 8317
     _CS_LOCAL_LLM_SLANG_URL = _trim_trailing_slash(slang_url)

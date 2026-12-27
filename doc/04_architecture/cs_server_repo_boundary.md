@@ -20,7 +20,7 @@ Keep `cs_server` inside `ormastes/simple-caret-suite` for the initial cutover as
 |---|---|
 | `std.common.contracts.provider_cli.*` | `app.llm_caret.cs_main`, `cs_dashboard`, `cs_gui*` |
 | `std.common.crypto.sha256` | `std.gc_async_mut.slang.*` (GPU/CUDA/Vulkan) |
-| `std.nogc_sync_mut.http_server.*`, `http_client_core` | `app.editor.*`, `app.office.*`, Skia/Winit |
+| `app.llm_caret.loopback_http_v1` (`std.nogc_sync_mut.io.tcp`), `http_client_core` | `std.nogc_sync_mut.http_server.*`, `app.editor.*`, `app.office.*`, Skia/Winit |
 | `app.llm_caret.auth.subscription_store_v1`, `account_usage_v1` | Raw `rt_env_get` / `rt_process_run*` |
 | `app.llm_caret.agy_cli`, `codex_cli`, `openai_compat`, `model_catalog_v1` | Storing plaintext bearer tokens or API keys |
 

@@ -174,7 +174,7 @@ describe "CS client agy subscription access via local agy CLI":
             cfg, "agy-main", "gemini-2.5", "Say hello world", store, usage0, 1010, _fake_agy_runner_fail
         )
         expect(fail_res.ok).to_equal(false)
-        expect(usage_after_fail.format_account_usage("agy-main")).to_contain("measured_requests=0")
+        expect(usage_after_fail.format_account_usage("agy-main")).to_contain("measured_requests=unknown")
 
         val (ok_res, usage_after_ok) = cs_client_hello_agy_subscription_v1(
             cfg, "agy-main", "gemini-2.5", "Say hello world", store, usage_after_fail, 1020, _fake_agy_runner_ok

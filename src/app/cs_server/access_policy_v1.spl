@@ -215,6 +215,8 @@ pub fn cs_validate_backend_server_v1(srv: CsBackendServerV1) -> Result<bool, tex
             if not model_endpoint_is_loopback_v1(ep):
                 return Err("cs-server-slang-must-be-loopback:" + ep)
         case CsBackendKindV1.OpenAiCompat:
+            if ep.contains("@") or ep.contains("\\"):
+                return Err("cs-server-invalid-url-authority:" + srv.server_id)
             if model_endpoint_is_subnet_probe_v1(ep):
                 return Err("cs-server-subnet-probe-forbidden:" + ep)
             if not model_endpoint_is_loopback_v1(ep):

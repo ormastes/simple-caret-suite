@@ -81,6 +81,8 @@ pub fn cs_server_load_state_v1(
     if initial_admin_token.trim() != "" and not policy.find_principal("admin").?:
         val _adm = policy.register_principal("admin", "admin", initial_admin_token)?
         val _sv = policy.save()?
+    if policy.principals.len() == 0:
+        return Err("cs-server-no-admin-principal: provide initial_admin_token or pre-populated policy.sdn")
     val initial_enc = policy.encoded_snapshot().unwrap_or("")
     var st = cs_server_state_new_v1(
         policy,

@@ -14,6 +14,10 @@
 # and cloud fallback on local aliases.
 
 use app.llm_caret.json_helpers.{jo6, jp, js}
+use app.llm_caret.model_catalog_v1.{
+    model_endpoint_is_loopback_v1,
+    model_endpoint_is_subnet_probe_v1
+}
 
 pub struct CsPolicyProfileV1:
     sub_id: text
@@ -295,6 +299,14 @@ pub fn cs_decode_server_policy_v1(source: text) -> Result<CsServerPolicyDocV1, t
                 return Err("cs-policy-v1-unsafe-path-in-endpoint:" + ep_id)
             if _looks_like_raw_secret(cells[3]) or _looks_like_raw_secret(cells[4]) or _looks_like_raw_secret(cells[5]):
                 return Err("cs-policy-v1-raw-secret-in-endpoint:" + ep_id)
+            val ep_origin = cells[3]
+            if ep_origin != "-":
+                if ep_origin.contains("@") or ep_origin.contains("\\"):
+                    return Err("cs-policy-v1-invalid-url-authority:" + ep_id)
+                if model_endpoint_is_subnet_probe_v1(ep_origin):
+                    return Err("cs-policy-v1-subnet-probe-forbidden:" + ep_id)
+                if engine == "slang" and not model_endpoint_is_loopback_v1(ep_origin):
+                    return Err("cs-policy-v1-slang-must-be-loopback:" + ep_id)
             endpoint_ids.push(ep_id)
             doc.endpoints.push(CsPolicyEndpointV1(
                 id: ep_id,
