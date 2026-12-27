@@ -296,9 +296,9 @@ jobs:
           probe_build_rc=0
           SDK_ROOT=$(cd "$(dirname -- "$SIMPLE_BIN")/.." && pwd -P)
           if [ -f "$SDK_ROOT/src/runtime/runtime.c" ]; then
-            SIMPLE_PROJECT_ROOT="$SDK_ROOT" SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build --source .ci-probe --source src/lib --entry .ci-probe/native_exec_test.spl --opt-level=aggressive -o /tmp/ci_native_probe_bin >"$RUNNER_TEMP/probe_build.log" 2>&1 || probe_build_rc=$?
+            SIMPLE_PROJECT_ROOT="$SDK_ROOT" SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build --source .ci-probe --source src/lib --entry .ci-probe/native_exec_test.spl --opt-level=aggressive -o /tmp/ci_native_probe_bin >"$RUNNER_TEMP/probe_build.log" 2>&1 || probe_build_rc=$?
           else
-            SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build --source .ci-probe --source src/lib --entry .ci-probe/native_exec_test.spl --opt-level=aggressive -o /tmp/ci_native_probe_bin >"$RUNNER_TEMP/probe_build.log" 2>&1 || probe_build_rc=$?
+            SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build --source .ci-probe --source src/lib --entry .ci-probe/native_exec_test.spl --opt-level=aggressive -o /tmp/ci_native_probe_bin >"$RUNNER_TEMP/probe_build.log" 2>&1 || probe_build_rc=$?
           fi
           if [ "$probe_build_rc" -ne 0 ] || grep -Eiq "$CRASH_RE" "$RUNNER_TEMP/probe_build.log"; then
             echo "::error::Native probe build failed (rc=$probe_build_rc)"
@@ -865,7 +865,10 @@ jobs:
                       encoding="utf-8",
                   )
                   probe_env = os.environ.copy()
-                  probe_env["SIMPLE_BOOTSTRAP_WHOLE_PROGRAM"] = "1"
+                  probe_env.pop("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", None)
+                  probe_env["SIMPLE_FILE_WORKERS"] = "0"
+                  probe_env["SIMPLE_HIR_SHARDING"] = "0"
+                  probe_env["SIMPLE_MIR_SHARDING"] = "0"
                   probe_env.setdefault("SIMPLE_BUILD_MEMORY_RESERVE_BYTES", "268435456")
                   sdk_root = pathlib.Path(simple_bin).resolve().parent.parent
                   if (sdk_root / "src" / "runtime" / "runtime.c").is_file():
@@ -887,6 +890,10 @@ jobs:
                           raise SystemExit(f"ERROR: native probe exec failed (rc={rc})")
                       print(f"Native probe exec PASS ({platform})")
 
+                  product_env = probe_env.copy()
+                  for _k in ("SIMPLE_BOOTSTRAP_WHOLE_PROGRAM", "SIMPLE_HIR_SHARDING", "SIMPLE_MIR_SHARDING"):
+                      product_env.pop(_k, None)
+                  product_env["SIMPLE_FILE_WORKERS"] = "1"
                   built = []
                   skipped = []
                   bin_stage = tmp_work / "bin"
@@ -899,7 +906,7 @@ jobs:
                       rc, log = run_cmd(
                           [simple_bin, "native-build", ep, "--opt-level=aggressive", "-o", str(out_bin)],
                           600,
-                          env=probe_env,
+                          env=product_env,
                       )
                       if is_crash(rc, log):
                           print(log[-2000:])

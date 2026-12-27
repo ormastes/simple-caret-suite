@@ -1,0 +1,244 @@
+#!/bin/sh
+# check-no-phased-build-scripts.shs — Fail-closed guard enforcing file -> obj builds.
+#
+# Scans scripts/, bin/ (if present), and .github/workflows/ for unguarded
+# phased, sharded, or whole-program build flags/env vars.
+#
+# Usage:
+#   sh scripts/check/check-no-phased-build-scripts.shs [--selftest] [--root DIR]
+#
+# Exit codes:
+#   0  PASS  — no violations found
+#   1  FAIL  — one or more violations found
+#   2  ERROR — invalid usage, selftest failed, or 0 files scanned
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)
+MODE="scan"
+ROOT=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --selftest)
+      MODE="selftest"
+      shift
+      ;;
+    --root)
+      ROOT=${2:?--root requires a directory}
+      shift 2
+      ;;
+    --root=*)
+      ROOT=${1#*=}
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: sh scripts/check/check-no-phased-build-scripts.shs [--selftest] [--root DIR]"
+      exit 0
+      ;;
+    *)
+      echo "ERROR — unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ -z "$ROOT" ]; then
+  ROOT=$(CDPATH= cd -- "$HERE/../.." 2>/dev/null && pwd -P)
+fi
+
+scan_file() {
+  _logical="$1"
+  _fpath="$2"
+  [ -f "$_fpath" ] || return 0
+  case "$_logical" in
+    scripts/check/check-no-phased-build-scripts.shs|*/tests/*|*test*.shs|*test*.py) return 0 ;;
+  esac
+  case "$_logical" in
+    *.sh|*.shs|*.bash|*.ps1|*.cmd|*.bat|*.py|*.yml|*.yaml|bin/*) ;;
+    *) return 0 ;;
+  esac
+
+  awk -v fpath="$_logical" '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function is_comment(raw, t) {
+      t = trim(raw)
+      if (t == "") return 1
+      if (t ~ /^#/ || t ~ /^::/ || toupper(t) ~ /^REM([[:space:]]|$)/) return 1
+      return 0
+    }
+    function has_gate(ctx) {
+      return (ctx ~ /SIMPLE_ALLOW_PHASED_DEBUG_BUILD[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?/)
+    }
+    function is_single_unit(ctx) {
+      return (ctx ~ /SIMPLE_FILE_WORKERS["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9]|$)/ &&
+              ctx ~ /SIMPLE_HIR_SHARDING["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9]|$)/ &&
+              ctx ~ /SIMPLE_MIR_SHARDING["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9]|$)/)
+    }
+    function fail_line(lno, rule, txt) {
+      printf "%s:%d: %s: %s\n", fpath, lno, rule, trim(txt)
+      bad++
+    }
+    {
+      raw[NR] = $0
+    }
+    END {
+      for (i = 1; i <= NR; i++) {
+        line = raw[i]
+        if (is_comment(line)) continue
+        # Window of up to 4 surrounding lines for multi-line env dicts (e.g. Python/YAML).
+        ctx = ""
+        lo = (i > 2 ? i - 2 : 1)
+        hi = (i + 2 < NR ? i + 2 : NR)
+        for (j = lo; j <= hi; j++) {
+          if (!is_comment(raw[j])) ctx = ctx " " raw[j]
+        }
+        if (has_gate(ctx)) continue
+
+        if (line ~ /SIMPLE_BOOTSTRAP_WHOLE_PROGRAM["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+          fail_line(i, "UNGUARDED_WHOLE_PROGRAM", line)
+        }
+        if (line ~ /SIMPLE_FILE_WORKERS["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?0["\047]?([^0-9A-Za-z_]|$)/ && !is_single_unit(ctx)) {
+          fail_line(i, "UNGUARDED_SIMPLE_FILE_WORKERS_0", line)
+        }
+        if (line ~ /SIMPLE_HIR_SHARDING["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+          fail_line(i, "UNGUARDED_SIMPLE_HIR_SHARDING_1", line)
+        }
+        if (line ~ /SIMPLE_MIR_SHARDING["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?1["\047]?([^0-9A-Za-z_]|$)/) {
+          fail_line(i, "UNGUARDED_SIMPLE_MIR_SHARDING_1", line)
+        }
+        if (line ~ /SIMPLE_MIR_SHARD_COUNT["\047]?[[:space:]]*\]?[[:space:]]*[:=][[:space:]]*["\047]?([2-9]|[1-9][0-9]+)["\047]?([^0-9A-Za-z_]|$)/) {
+          fail_line(i, "UNGUARDED_SIMPLE_MIR_SHARD_COUNT", line)
+        }
+        if (line ~ /--build-mode([=[:space:]]+)["\047]?phased["\047]?([^A-Za-z0-9_-]|$)/) {
+          fail_line(i, "UNGUARDED_BUILD_MODE_PHASED", line)
+        }
+        if (line ~ /--compile-mode([=[:space:]]+)["\047]?shard["\047]?([^A-Za-z0-9_-]|$)/) {
+          fail_line(i, "UNGUARDED_COMPILE_MODE_SHARD", line)
+        }
+        if (line ~ /(^|[^A-Za-z0-9_-])--parse-sharding(=["\047]?(1|true)["\047]?|([[:space:]]+|$))/) {
+          fail_line(i, "UNGUARDED_PARSE_SHARDING", line)
+        }
+        if (line ~ /--no-file-workers([^A-Za-z0-9_-]|$)/) {
+          fail_line(i, "UNGUARDED_NO_FILE_WORKERS", line)
+        }
+        if (line ~ /--(hir-shards|mir-parallel|parse-shards)([=[:space:]]|$)/) {
+          fail_line(i, "UNGUARDED_SHARD_FLAG", line)
+        }
+      }
+      if (bad > 0) exit 1
+      exit 0
+    }
+  ' "$_fpath"
+}
+
+run_selftest() {
+  _t=$(mktemp -d "${TMPDIR:-/tmp}/no-phased-selftest.XXXXXX") || exit 2
+  trap 'rm -rf "$_t"' EXIT
+  _pass=0
+  _fail=0
+
+  st_expect_fail() {
+    _name="$1"; _rel="$2"; _body="$3"
+    mkdir -p "$_t/$(dirname "$_rel")"
+    printf '%s\n' "$_body" > "$_t/$_rel"
+    if scan_file "$_rel" "$_t/$_rel" >/dev/null 2>&1; then
+      echo "selftest FAIL (expected violation): $_name" >&2
+      _fail=$((_fail + 1))
+    else
+      _pass=$((_pass + 1))
+    fi
+  }
+  st_expect_pass() {
+    _name="$1"; _rel="$2"; _body="$3"
+    mkdir -p "$_t/$(dirname "$_rel")"
+    printf '%s\n' "$_body" > "$_t/$_rel"
+    if scan_file "$_rel" "$_t/$_rel" >/dev/null 2>&1; then
+      _pass=$((_pass + 1))
+    else
+      echo "selftest FAIL (expected pass): $_name" >&2
+      _fail=$((_fail + 1))
+    fi
+  }
+
+  st_expect_fail "whole program" "scripts/a.shs" 'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple native-build a.spl'
+  st_expect_fail "python whole program" ".github/workflows/b.yml" 'env["SIMPLE_BOOTSTRAP_WHOLE_PROGRAM"] = "1"'
+  st_expect_fail "file workers 0 alone" "scripts/c.shs" 'SIMPLE_FILE_WORKERS=0 simple native-build a.spl'
+  st_expect_fail "hir sharding 1" "scripts/d.shs" 'SIMPLE_HIR_SHARDING=1 simple native-build a.spl'
+  st_expect_fail "mir sharding 1" "scripts/e.shs" 'SIMPLE_MIR_SHARDING=1 simple native-build a.spl'
+  st_expect_fail "mir shard count 4" "scripts/f.shs" 'SIMPLE_MIR_SHARD_COUNT=4 simple native-build a.spl'
+  st_expect_fail "build-mode phased" "scripts/g.shs" 'simple native-build --build-mode=phased a.spl'
+  st_expect_fail "compile-mode shard" "scripts/h.shs" 'simple native-build --compile-mode=shard a.spl'
+  st_expect_fail "parse-sharding" "scripts/i.shs" 'simple native-build --parse-sharding a.spl'
+  st_expect_fail "no-file-workers" "scripts/j.shs" 'simple native-build --no-file-workers a.spl'
+  st_expect_fail "hir-shards flag" "scripts/k.shs" 'simple native-build --hir-shards=4 a.spl'
+  st_expect_fail "mir-parallel flag" "scripts/l.shs" 'simple native-build --mir-parallel=2 a.spl'
+  st_expect_fail "parse-shards flag" "scripts/m.shs" 'simple native-build --parse-shards=4 a.spl'
+  st_expect_fail "bin wrapper" "bin/bad" 'SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple native-build a.spl'
+
+  st_expect_pass "file workers 1" "scripts/ok1.shs" 'SIMPLE_FILE_WORKERS=1 simple native-build a.spl'
+  st_expect_pass "single unit triple" "scripts/ok2.shs" 'SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 simple native-build a.spl'
+  st_expect_pass "python single unit triple" ".github/workflows/ok3.yml" 'env["SIMPLE_FILE_WORKERS"] = "0"
+env["SIMPLE_HIR_SHARDING"] = "0"
+env["SIMPLE_MIR_SHARDING"] = "0"'
+  st_expect_pass "gated debug build" "scripts/ok4.shs" 'SIMPLE_ALLOW_PHASED_DEBUG_BUILD=1 SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 simple native-build a.spl'
+  st_expect_pass "comment line" "scripts/ok5.shs" '# SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1'
+
+  rm -rf "$_t"
+  trap - EXIT
+  if [ "$_fail" -ne 0 ]; then
+    echo "ERROR — nothing was checked: selftest failed ($_pass passed, $_fail failed)" >&2
+    exit 2
+  fi
+  echo "PASS — check-no-phased-build-scripts selftest: $_pass fixture(s) verified, 0 failed"
+}
+
+run_selftest
+if [ "$MODE" = "selftest" ]; then
+  exit 0
+fi
+
+if [ ! -d "$ROOT" ]; then
+  echo "ERROR — nothing was checked: root missing ($ROOT)" >&2
+  exit 2
+fi
+cd "$ROOT"
+
+_tmp_hits=$(mktemp "${TMPDIR:-/tmp}/no-phased-hits.XXXXXX") || exit 2
+trap 'rm -f "$_tmp_hits"' EXIT
+
+_scanned=0
+_bad_files=0
+for _dir in scripts bin .github/workflows; do
+  [ -d "$_dir" ] || continue
+  for _f in $(find "$_dir" -type f | sort); do
+    case "$_f" in
+      scripts/check/check-no-phased-build-scripts.shs|*/tests/*|*test*.shs|*test*.py) continue ;;
+    esac
+    case "$_f" in
+      *.sh|*.shs|*.bash|*.ps1|*.cmd|*.bat|*.py|*.yml|*.yaml|bin/*) ;;
+      *) continue ;;
+    esac
+    _scanned=$((_scanned + 1))
+    if ! scan_file "$_f" "$_f" >> "$_tmp_hits"; then
+      _bad_files=$((_bad_files + 1))
+    fi
+  done
+done
+
+if [ "$_scanned" -eq 0 ]; then
+  echo "ERROR — nothing was checked: 0 files in scope under $ROOT" >&2
+  exit 2
+fi
+
+if [ -s "$_tmp_hits" ]; then
+  cat "$_tmp_hits" >&2
+  echo "FAIL — $(wc -l < "$_tmp_hits" | tr -d ' ') violation(s) across $_bad_files file(s) ($_scanned scanned)" >&2
+  exit 1
+fi
+
+echo "PASS — $_scanned file(s) scanned, 0 phased/shard/whole-program violations"
+exit 0

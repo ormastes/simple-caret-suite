@@ -65,6 +65,9 @@ jobs:
           [ -s "test/01_unit/app/cli/caret_command_route_spec.spl" ] || { echo "ERROR: missing representative test test/01_unit/app/cli/caret_command_route_spec.spl" >&2; exit 1; }
           echo "Manifest verified: $manifest (simple-caret-suite)"
 
+      - name: Enforce default file -> obj builds (no phased/whole-program scripts)
+        run: sh scripts/check/check-no-phased-build-scripts.shs
+
       - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
         id: sdk
         env:
@@ -242,7 +245,7 @@ jobs:
               0
           EOF
           probe_build_rc=0
-          SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build .ci-probe/native_exec_test.spl --opt-level=aggressive -o /tmp/ci_native_probe_bin >"$RUNNER_TEMP/probe_build.log" 2>&1 || probe_build_rc=$?
+          SIMPLE_FILE_WORKERS=0 SIMPLE_HIR_SHARDING=0 SIMPLE_MIR_SHARDING=0 SIMPLE_BUILD_MEMORY_RESERVE_BYTES="${SIMPLE_BUILD_MEMORY_RESERVE_BYTES:-268435456}" timeout 90 "$SIMPLE_BIN" native-build .ci-probe/native_exec_test.spl --opt-level=aggressive -o /tmp/ci_native_probe_bin >"$RUNNER_TEMP/probe_build.log" 2>&1 || probe_build_rc=$?
           if [ "$probe_build_rc" -ne 0 ] || grep -Eiq "$CRASH_RE" "$RUNNER_TEMP/probe_build.log"; then
             echo "::error::Native probe build failed (rc=$probe_build_rc)"
             tail -n 30 "$RUNNER_TEMP/probe_build.log"
