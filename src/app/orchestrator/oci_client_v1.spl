@@ -1,0 +1,80 @@
+# Lean standalone pure-Simple client for the Podman-backed Orchestrator server.
+
+use std.nogc_sync_mut.sffi.cli_args.cli_get_args
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use app.orchestrator.caret_session_codec_v1.{
+    orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
+use app.orchestrator.oci_rpc_v1.oci_rpc_call_v1
+
+fn _oci_cli_err(code: text) -> i64:
+    val doc: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-reply"),
+        "ok": SdnValue.Bool(false),
+        "status": SdnValue.String("error"),
+        "code": SdnValue.String(code)
+    }
+    print(sdn_encode_canonical(SdnValue.Dict(doc)))
+    1
+
+fn main() -> i64:
+    val raw = cli_get_args()
+    var args: [text] = []
+    var index = 1
+    if raw.len() > 2 and raw[1] == "run" and raw[2].ends_with(".spl"):
+        index = 3
+    elif raw.len() > 1 and (raw[0] == "run" or raw[1].ends_with(".spl")):
+        index = 2
+    while index < raw.len():
+        args.push(raw[index])
+        index = index + 1
+
+    var runtime_dir = ""
+    var action = ""
+    var action_args: [text] = []
+
+    var i = 0
+    while i < args.len():
+        val tok = args[i]
+        if tok == "--runtime-dir" and i + 1 < args.len():
+            runtime_dir = args[i + 1]
+            i = i + 2
+        elif action == "":
+            action = tok
+            i = i + 1
+        else:
+            action_args.push(tok)
+            i = i + 1
+
+    if runtime_dir == "" or not ["status", "run-hello", "shutdown"].contains(action):
+        return _oci_cli_err("usage: simple-orchestrator-client --runtime-dir <dir> <status|run-hello [who]|shutdown>")
+
+    val info_path = runtime_dir + "/server.sdn"
+    if not file_exists(info_path):
+        return _oci_cli_err("server-info-missing:" + info_path)
+    val info_raw = file_read(info_path)
+    val info_dict = match orchestrator_caret_parse_dict_v1(info_raw):
+        case Ok(d): d
+        case Err(e): return _oci_cli_err("server-info-invalid:" + e)
+    val listen_addr = orchestrator_caret_str_v1(info_dict, "listenAddr")
+    val token = orchestrator_caret_str_v1(info_dict, "token")
+    val controller_id = orchestrator_caret_str_v1(info_dict, "controllerId")
+    if listen_addr == "" or token == "" or controller_id == "":
+        return _oci_cli_err("server-info-incomplete")
+
+    val reply = match oci_rpc_call_v1(listen_addr, token, controller_id, action, "", action_args):
+        case Ok(r): r
+        case Err(e): return _oci_cli_err(e)
+    print(reply)
+
+    val reply_dict = match orchestrator_caret_parse_dict_v1(reply):
+        case Ok(d): d
+        case Err(_): return 1
+    if not reply_dict.contains_key("ok"):
+        return 1
+    match reply_dict["ok"]:
+        case SdnValue.Bool(flag):
+            if flag: 0 else: 1
+        case _: 1

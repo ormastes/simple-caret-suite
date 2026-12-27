@@ -1,0 +1,280 @@
+# Pure-Simple OCI Image Spec v1.0.0 `oci-archive` packer (pure, no IO).
+#
+# Reuses the shared stdlib USTAR writer, SHA-256 hasher, and OCI image-spec
+# decoders/verifiers so every packed archive is self-verified before it is
+# written to disk or handed to `podman load -i`.
+
+use std.common.archive.ustar.{UstarFile, ustar_write}
+use std.common.crypto.sha256.{sha256_u8_hex}
+use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.string_core.{char_from_code}
+use std.common.oci.descriptor_v1.{
+    OCI_MEDIA_TYPE_INDEX_V1, OCI_MEDIA_TYPE_MANIFEST_V1, OCI_MEDIA_TYPE_CONFIG_V1,
+    OCI_MEDIA_TYPE_LAYER_TAR_V1, oci_limits_default_v1, oci_token_valid_v1,
+    oci_env_valid_v1, oci_layer_path_valid_v1, OciPlatformV1}
+use std.common.oci.image_v1.{
+    oci_image_index_decode_v1, oci_image_index_select_v1,
+    oci_image_manifest_decode_v1, oci_image_config_decode_v1,
+    oci_image_config_matches_manifest_v1, oci_blob_verify_v1, oci_blob_verify_text_v1}
+
+pub const OCI_LAYOUT_JSON_V1 = "{\"imageLayoutVersion\":\"1.0.0\"}"
+pub const OCI_REF_NAME_ANNOTATION_V1 = "org.opencontainers.image.ref.name"
+pub const OCI_PACK_DEFAULT_MAX_BYTES_V1: i64 = 134217728
+
+# reason: max_archive_bytes is an explicit bounded byte ceiling for the packed OCI tar.
+@allow(primitive_api)
+pub struct OciPackSpecV1:
+    image_ref: text
+    os: text
+    architecture: text
+    entrypoint: [text]
+    cmd: [text]
+    env: [text]
+    working_dir: text
+    labels: Dict<text, text>
+    max_archive_bytes: i64
+
+# reason: layer_bytes is the exact byte length of the serialized rootfs tar blob.
+@allow(primitive_api)
+pub struct OciPackResultV1:
+    image_ref: text
+    index_json: text
+    manifest_json: text
+    config_json: text
+    manifest_digest: text
+    config_digest: text
+    layer_digest: text
+    layer_bytes: i64
+    archive_bytes: [u8]
+
+fn _oci_pack_hex_digit(n: i64) -> text:
+    val digits = "0123456789abcdef"
+    val clamped = if n < 0: 0 elif n > 15: 15 else: n
+    digits.substring(clamped, clamped + 1)
+
+fn _oci_pack_json_escape(value: text) -> text:
+    var out = ""
+    var i = 0
+    val n = value.byte_len()
+    while i < n:
+        val b = value.byte_at(i)
+        if b == 34:
+            out = out + "\\\""
+        elif b == 92:
+            out = out + "\\\\"
+        elif b == 8:
+            out = out + "\\b"
+        elif b == 12:
+            out = out + "\\f"
+        elif b == 10:
+            out = out + "\\n"
+        elif b == 13:
+            out = out + "\\r"
+        elif b == 9:
+            out = out + "\\t"
+        elif b < 32:
+            val hi = (b >> 4) & 15
+            val lo = b & 15
+            out = out + "\\u00" + _oci_pack_hex_digit(hi) + _oci_pack_hex_digit(lo)
+        else:
+            out = out + char_from_code(b)
+        i = i + 1
+    out
+
+fn _oci_lb() -> text:
+    "{"
+
+fn _oci_rb() -> text:
+    "}"
+
+fn _oci_q() -> text:
+    "\""
+
+fn _oci_layout_json() -> text:
+    _oci_lb() + _oci_q() + "imageLayoutVersion" + _oci_q() + ":" + _oci_q() + "1.0.0" + _oci_q() + _oci_rb()
+
+fn _oci_pack_json_str(value: text) -> text:
+    _oci_q() + _oci_pack_json_escape(value) + _oci_q()
+
+fn _oci_pack_json_str_array(items: [text]) -> text:
+    var out = "["
+    var i = 0
+    while i < items.len():
+        if i > 0:
+            out = out + ","
+        out = out + _oci_pack_json_str(items[i])
+        i = i + 1
+    out + "]"
+
+fn _oci_pack_json_str_dict(entries: Dict<text, text>) -> text:
+    var out = _oci_lb()
+    var first = true
+    for key in entries.keys():
+        if not first:
+            out = out + ","
+        first = false
+        out = out + _oci_pack_json_str(key) + ":" + _oci_pack_json_str(entries[key])
+    out + _oci_rb()
+
+fn _oci_pack_ref_valid(image_ref: text) -> bool:
+    val n = image_ref.byte_len()
+    if n < 1 or n > 255:
+        return false
+    var i = 0
+    while i < n:
+        val b = image_ref.byte_at(i)
+        if b <= 32 or b >= 127 or b == 34 or b == 92:
+            return false
+        i = i + 1
+    true
+
+fn _oci_pack_validate_spec(spec: OciPackSpecV1, rootfs_files: [UstarFile]) -> text:
+    if not _oci_pack_ref_valid(spec.image_ref):
+        return "oci-pack-image-ref-invalid"
+    if not oci_token_valid_v1(spec.os, 64):
+        return "oci-pack-os-invalid"
+    if not oci_token_valid_v1(spec.architecture, 64):
+        return "oci-pack-arch-invalid"
+    if not oci_env_valid_v1(spec.env):
+        return "oci-pack-env-invalid"
+    if spec.working_dir != "" and (not spec.working_dir.starts_with("/") or spec.working_dir.contains("..") or spec.working_dir.contains("\0")):
+        return "oci-pack-working-dir-invalid"
+    if spec.max_archive_bytes < 4096:
+        return "oci-pack-max-bytes-invalid"
+    if rootfs_files.len() == 0:
+        return "oci-pack-rootfs-empty"
+    for f in rootfs_files:
+        if not oci_layer_path_valid_v1(f.path):
+            return "oci-pack-layer-path-invalid:" + f.path
+        if f.mode < 0 or f.mode > 511:
+            return "oci-pack-layer-mode-invalid:" + f.path
+    ""
+
+fn _oci_pack_config_json(spec: OciPackSpecV1, layer_digest: text) -> text:
+    var cfg_fields = _oci_pack_json_str("Env") + ":" + _oci_pack_json_str_array(spec.env)
+    if spec.entrypoint.len() > 0:
+        cfg_fields = cfg_fields + "," + _oci_pack_json_str("Entrypoint") + ":" + _oci_pack_json_str_array(spec.entrypoint)
+    if spec.cmd.len() > 0:
+        cfg_fields = cfg_fields + "," + _oci_pack_json_str("Cmd") + ":" + _oci_pack_json_str_array(spec.cmd)
+    if spec.working_dir != "":
+        cfg_fields = cfg_fields + "," + _oci_pack_json_str("WorkingDir") + ":" + _oci_pack_json_str(spec.working_dir)
+    if spec.labels.keys().len() > 0:
+        cfg_fields = cfg_fields + "," + _oci_pack_json_str("Labels") + ":" + _oci_pack_json_str_dict(spec.labels)
+    _oci_lb() +
+        _oci_pack_json_str("architecture") + ":" + _oci_pack_json_str(spec.architecture) + "," +
+        _oci_pack_json_str("os") + ":" + _oci_pack_json_str(spec.os) + "," +
+        _oci_pack_json_str("config") + ":" + _oci_lb() + cfg_fields + _oci_rb() + "," +
+        _oci_pack_json_str("rootfs") + ":" + _oci_lb() +
+            _oci_pack_json_str("type") + ":" + _oci_pack_json_str("layers") + "," +
+            _oci_pack_json_str("diff_ids") + ":[" + _oci_pack_json_str(layer_digest) + "]" +
+        _oci_rb() +
+    _oci_rb()
+
+fn _oci_pack_manifest_json(config_digest: text, config_size: i64, layer_digest: text, layer_size: i64) -> text:
+    _oci_lb() +
+        _oci_pack_json_str("schemaVersion") + ":2," +
+        _oci_pack_json_str("mediaType") + ":" + _oci_pack_json_str(OCI_MEDIA_TYPE_MANIFEST_V1) + "," +
+        _oci_pack_json_str("config") + ":" + _oci_lb() +
+            _oci_pack_json_str("mediaType") + ":" + _oci_pack_json_str(OCI_MEDIA_TYPE_CONFIG_V1) + "," +
+            _oci_pack_json_str("digest") + ":" + _oci_pack_json_str(config_digest) + "," +
+            _oci_pack_json_str("size") + ":" + config_size.to_text() +
+        _oci_rb() + "," +
+        _oci_pack_json_str("layers") + ":[" + _oci_lb() +
+            _oci_pack_json_str("mediaType") + ":" + _oci_pack_json_str(OCI_MEDIA_TYPE_LAYER_TAR_V1) + "," +
+            _oci_pack_json_str("digest") + ":" + _oci_pack_json_str(layer_digest) + "," +
+            _oci_pack_json_str("size") + ":" + layer_size.to_text() +
+        _oci_rb() + "]" +
+    _oci_rb()
+
+fn _oci_pack_index_json(spec: OciPackSpecV1, manifest_digest: text, manifest_size: i64) -> text:
+    _oci_lb() +
+        _oci_pack_json_str("schemaVersion") + ":2," +
+        _oci_pack_json_str("mediaType") + ":" + _oci_pack_json_str(OCI_MEDIA_TYPE_INDEX_V1) + "," +
+        _oci_pack_json_str("manifests") + ":[" + _oci_lb() +
+            _oci_pack_json_str("mediaType") + ":" + _oci_pack_json_str(OCI_MEDIA_TYPE_MANIFEST_V1) + "," +
+            _oci_pack_json_str("digest") + ":" + _oci_pack_json_str(manifest_digest) + "," +
+            _oci_pack_json_str("size") + ":" + manifest_size.to_text() + "," +
+            _oci_pack_json_str("platform") + ":" + _oci_lb() +
+                _oci_pack_json_str("architecture") + ":" + _oci_pack_json_str(spec.architecture) + "," +
+                _oci_pack_json_str("os") + ":" + _oci_pack_json_str(spec.os) +
+            _oci_rb() + "," +
+            _oci_pack_json_str("annotations") + ":" + _oci_lb() +
+                _oci_pack_json_str(OCI_REF_NAME_ANNOTATION_V1) + ":" + _oci_pack_json_str(spec.image_ref) +
+            _oci_rb() +
+        _oci_rb() + "]" +
+    _oci_rb()
+
+# Packs `rootfs_files` into an OCI Image Spec v1.0.0 `oci-archive` tar and
+# self-verifies the index, manifest, config, and layer blobs using std.common.oci.
+pub fn oci_pack_archive_v1(spec: OciPackSpecV1, rootfs_files: [UstarFile]) -> Result<OciPackResultV1, text>:
+    val bad = _oci_pack_validate_spec(spec, rootfs_files)
+    if bad != "":
+        return Err(bad)
+
+    val layer_tar = ustar_write(rootfs_files, spec.max_archive_bytes)?
+    val layer_hex = sha256_u8_hex(layer_tar)
+    val layer_digest = "sha256:" + layer_hex
+    val layer_size = layer_tar.len() as i64
+
+    val config_json = _oci_pack_config_json(spec, layer_digest)
+    val config_bytes = text_to_utf8_bytes(config_json)
+    val config_hex = sha256_u8_hex(config_bytes)
+    val config_digest = "sha256:" + config_hex
+    val config_size = config_bytes.len() as i64
+
+    val manifest_json = _oci_pack_manifest_json(config_digest, config_size, layer_digest, layer_size)
+    val manifest_bytes = text_to_utf8_bytes(manifest_json)
+    val manifest_hex = sha256_u8_hex(manifest_bytes)
+    val manifest_digest = "sha256:" + manifest_hex
+    val manifest_size = manifest_bytes.len() as i64
+
+    val index_json = _oci_pack_index_json(spec, manifest_digest, manifest_size)
+    val index_bytes = text_to_utf8_bytes(index_json)
+    val layout_bytes = text_to_utf8_bytes(_oci_layout_json())
+
+    # Self-verify every generated OCI document and blob before emitting the tar.
+    val limits = oci_limits_default_v1()
+    val index = match oci_image_index_decode_v1(index_json, limits):
+        case Ok(v): v
+        case Err(e): return Err(e + ":" + index_json)
+    val manifest_desc = oci_image_index_select_v1(index, OciPlatformV1(
+        os: spec.os, architecture: spec.architecture, variant: ""))?
+    val manifest_verify = oci_blob_verify_text_v1(manifest_desc, manifest_json)
+    if manifest_verify != "":
+        return Err("oci-pack-self-verify-manifest:" + manifest_verify)
+    val manifest = oci_image_manifest_decode_v1(manifest_json, limits)?
+    val config_verify = oci_blob_verify_text_v1(manifest.config, config_json)
+    if config_verify != "":
+        return Err("oci-pack-self-verify-config:" + config_verify)
+    if manifest.layers.len() != 1:
+        return Err("oci-pack-self-verify-layer-count")
+    val layer_verify = oci_blob_verify_v1(manifest.layers[0], layer_tar)
+    if layer_verify != "":
+        return Err("oci-pack-self-verify-layer:" + layer_verify)
+    val config = oci_image_config_decode_v1(config_json, limits)?
+    val match_err = oci_image_config_matches_manifest_v1(manifest, config)
+    if match_err != "":
+        return Err("oci-pack-self-verify-diff-ids:" + match_err)
+
+    val outer_files: [UstarFile] = [
+        UstarFile(path: "oci-layout", mode: 420, data: layout_bytes),
+        UstarFile(path: "index.json", mode: 420, data: index_bytes),
+        UstarFile(path: "blobs/sha256/" + manifest_hex, mode: 420, data: manifest_bytes),
+        UstarFile(path: "blobs/sha256/" + config_hex, mode: 420, data: config_bytes),
+        UstarFile(path: "blobs/sha256/" + layer_hex, mode: 420, data: layer_tar)
+    ]
+    val archive_bytes = ustar_write(outer_files, spec.max_archive_bytes)?
+    Ok(OciPackResultV1(
+        image_ref: spec.image_ref,
+        index_json: index_json,
+        manifest_json: manifest_json,
+        config_json: config_json,
+        manifest_digest: manifest_digest,
+        config_digest: config_digest,
+        layer_digest: layer_digest,
+        layer_bytes: layer_size,
+        archive_bytes: archive_bytes
+    ))
+
+export OCI_LAYOUT_JSON_V1, OCI_REF_NAME_ANNOTATION_V1, OCI_PACK_DEFAULT_MAX_BYTES_V1
+export OciPackSpecV1, OciPackResultV1, oci_pack_archive_v1

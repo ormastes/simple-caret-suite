@@ -1,0 +1,96 @@
+# Zero-sosix wire-compatible TCP SDN RPC framing for the Podman-backed
+# Orchestrator server and client.
+#
+# Uses the exact same line-count framed SDN wire format as
+# `caret_session_frame_v1` / `worker_auto_channel_v1` while depending only on
+# `std.nogc_sync_mut.sffi.tcp` and `std.common.sdn` so standalone pure-Simple
+# native builds stay small and avoid the `sosix`/`retained_file` graph.
+
+use std.nogc_sync_mut.sffi.tcp.{
+    io_tcp_connect_timeout, io_tcp_set_read_timeout, io_tcp_set_write_timeout,
+    io_tcp_read_line, io_tcp_write_text, io_tcp_close}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+
+pub fn oci_tcp_write_frame_v1(fd: i64, payload: text) -> Result<bool, text>:
+    val normalized = if payload.ends_with("\n"): payload else: payload + "\n"
+    var line_count: i64 = 0
+    var line_bytes: i64 = 0
+    val total_in = normalized.byte_len()
+    var idx: i64 = 0
+    while idx < total_in:
+        if normalized.byte_at(idx) == 10:
+            if line_bytes + 1 > 65536:
+                return Err("orchestrator-caret-frame-line-too-long")
+            line_count = line_count + 1
+            line_bytes = 0
+        else:
+            line_bytes = line_bytes + 1
+        idx = idx + 1
+    if line_count <= 0 or line_count > 4096:
+        return Err("orchestrator-caret-frame-lines-invalid")
+    val frame = line_count.to_text() + "\n" + normalized
+    val total = frame.byte_len()
+    var offset: i64 = 0
+    while offset < total:
+        val written = io_tcp_write_text(fd, frame.substring(offset, total))
+        if written <= 0:
+            return Err("orchestrator-caret-write-failed")
+        offset = offset + written
+    Ok(true)
+
+pub fn oci_tcp_read_frame_v1(fd: i64) -> Result<text, text>:
+    val header_opt = io_tcp_read_line(fd)
+    if not header_opt.?:
+        return Err("orchestrator-caret-read-header-failed")
+    val header = (header_opt ?? "").trim()
+    val count = header.to_int() ?? 0
+    if count <= 0 or count > 4096 or header != count.to_text():
+        return Err("orchestrator-caret-frame-count-invalid")
+    var out = ""
+    var total_bytes: i64 = 0
+    var i: i64 = 0
+    while i < count:
+        val line_opt = io_tcp_read_line(fd)
+        if not line_opt.?:
+            return Err("orchestrator-caret-read-body-failed")
+        val raw_line = line_opt ?? ""
+        val line = if raw_line.ends_with("\n"): raw_line else: raw_line + "\n"
+        total_bytes = total_bytes + line.byte_len()
+        if total_bytes > 262144:
+            return Err("orchestrator-caret-frame-too-large")
+        out = out + line
+        i = i + 1
+    Ok(out)
+
+pub fn oci_rpc_call_v1(listen_addr: text, token: text, controller_id: text,
+        action: text, target: text, args: [text]) -> Result<text, text>:
+    if listen_addr == "" or token == "" or controller_id == "" or action == "":
+        return Err("worker-rpc-invalid-request")
+    val fd = io_tcp_connect_timeout(listen_addr, 10000)
+    if fd < 0:
+        return Err("worker-rpc-connect-failed")
+    val _rt = io_tcp_set_read_timeout(fd, 10000)
+    val _wt = io_tcp_set_write_timeout(fd, 10000)
+    var arg_vals: [SdnValue] = []
+    for a in args:
+        arg_vals.push(SdnValue.String(a))
+    val req_fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-request"),
+        "token": SdnValue.String(token),
+        "controllerId": SdnValue.String(controller_id),
+        "action": SdnValue.String(action),
+        "target": SdnValue.String(target),
+        "args": SdnValue.Array(arg_vals)
+    }
+    val payload = sdn_encode_canonical(SdnValue.Dict(req_fields)) + "\n"
+    val wrote = oci_tcp_write_frame_v1(fd, payload)
+    if wrote.is_err():
+        val _c = io_tcp_close(fd)
+        return Err(wrote.unwrap_err())
+    val reply = oci_tcp_read_frame_v1(fd)
+    val _c = io_tcp_close(fd)
+    reply
+
+export oci_tcp_write_frame_v1, oci_tcp_read_frame_v1, oci_rpc_call_v1
