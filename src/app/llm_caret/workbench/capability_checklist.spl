@@ -9,6 +9,7 @@ use app.llm_caret.observer.observer_log.{observer_events, observer_all_loaded_sk
 use std.editor.extensions.host.{ExtensionHost}
 use std.editor.extensions.builtin.caret_workbench_ext.{caret_workbench_ext_load}
 use std.nogc_sync_mut.io.dir_ops.{dir_list}
+use app.io.mod.{env_get}
 
 enum CapabilityStatus:
     Met
@@ -31,6 +32,8 @@ struct CapabilityProbes:
     skill_count: i64
     loaded_skills: [text]
     requested_skills: [text]
+    presentation_targets: [text] = []
+    presentation_handoff_exercised: bool = false
 
 fn _row(id: text, title: text, status: CapabilityStatus, reason: text) -> CapabilityRow:
     CapabilityRow(id: id, title: title, status: status, reason: reason)
@@ -70,6 +73,12 @@ fn capability_rows(p: CapabilityProbes) -> [CapabilityRow]:
         rows.push(_row("skills", "Skills checklist", CapabilityStatus.Partial, p.skill_count.to_text() + " skill(s) installed; no provider has reported a loaded skill"))
     else:
         rows.push(_row("skills", "Skills checklist", CapabilityStatus.Blocked, "no skill registry found"))
+    if p.presentation_targets.len() >= 2 and p.presentation_handoff_exercised:
+        rows.push(_row("presentation_switch", "Presentation switch", CapabilityStatus.Met, "TUI <-> GUI handoff verified across: " + p.presentation_targets.join(", ")))
+    elif p.presentation_targets.len() > 0:
+        rows.push(_row("presentation_switch", "Presentation switch", CapabilityStatus.Partial, "targets probed (" + p.presentation_targets.join(", ") + "); live TUI<->GUI handoff not exercised"))
+    else:
+        rows.push(_row("presentation_switch", "Presentation switch", CapabilityStatus.Blocked, "no presentation targets probed"))
     rows.push(_row("remote_fleet", "Remote / fleet", CapabilityStatus.Blocked, "no remote transport or handshake implemented"))
     rows
 
@@ -98,6 +107,14 @@ fn capability_probes_live() -> CapabilityProbes:
         if v.id == "trace.explorer":
             trace = true
     val host = ExtensionHost.new()
+    var targets: [text] = []
+    val term_env = env_get("TERM") ?? ""
+    if term_env != "" and term_env != "dumb":
+        targets.push("tui")
+    val disp_env = env_get("DISPLAY") ?? ""
+    val way_env = env_get("WAYLAND_DISPLAY") ?? ""
+    if disp_env != "" or way_env != "":
+        targets.push("gui")
     CapabilityProbes(
         live_panes: live_pane_bindings().len(),
         observer_events: observer_events().len(),
@@ -107,7 +124,9 @@ fn capability_probes_live() -> CapabilityProbes:
         trace_view_declared: trace,
         skill_count: dir_list(".claude/skills").len(),
         loaded_skills: observer_all_loaded_skills(),
-        requested_skills: observer_all_requested_skills())
+        requested_skills: observer_all_requested_skills(),
+        presentation_targets: targets,
+        presentation_handoff_exercised: false)
 
 export CapabilityStatus, CapabilityRow, CapabilityProbes
 export capability_rows, capability_row_for, capability_lines, capability_probes_live

@@ -1,0 +1,204 @@
+# Caret Workbench Live Presentation Handoff (Section 5, 10 & 11, UI-08 Pilot)
+#
+# Thin Caret workbench integration over `std.nogc_sync_mut.ui.session`
+# (`UISession.switch_presentation`, `PresentationTargetCapability`,
+# `PresentationSwitchResult`). Keeps background running `SessionView` agents,
+# `(id, generation)` session bindings, and committed `ComposerDraft` state alive
+# across `tui <-> gui` / `electron` / `metal_gui` switches while cancelling
+# provisional IME preedit and rolling back cleanly on target/frame failure.
+#
+# Deliberately imports zero GPU / Engine2D / WebView modules (Section 10: a
+# TUI-capable workbench module must not pull in GPU or WebView libraries).
+
+use common.ui.widget.{UIState, UITree}
+use common.ui.widget_store.{WidgetStore}
+use common.ui.viewport.{Viewport}
+use common.ui.changelog.{ChangeLog}
+use common.ui.lifecycle.{LifecycleRegistry}
+use common.ui.surface.{SurfaceManager}
+use common.ui.profile.{ProfileResolver}
+use common.ui.window_surface_registry.{UiWindowSurfaceRegistry}
+use common.ui.patch_stream.{PatchStream}
+use common.ui.clipboard_service.{ClipboardService}
+use common.ui.builder.{column, text_widget, text_input, button, build_tree_with_title}
+use std.nogc_sync_mut.ui.session.{
+    UISession, PresentationTargetCapability, PresentationSwitchResult
+}
+use app.llm_caret.workbench.session_contract.{
+    SessionId, SessionView, ComposerDraft
+}
+
+fn _build_caret_presentation_tree(selected: SessionId, draft_body: text) -> UITree:
+    val roster = text_widget("caret_roster", "Active agent: " + selected.value)
+    val pane = text_widget("caret_terminal_pane", "Live terminal stream")
+    val composer = text_input("caret_composer", draft_body)
+    val switch_btn = button("caret_presentation_switch", "Switch presentation", "presentation.switch")
+    val root = column("caret_workbench_root", [roster, pane, composer, switch_btn])
+    build_tree_with_title(root, "Caret Workbench", "liquid_dark")
+
+@allow(primitive_api)  # reason: host capability flags match PresentationTargetCapability
+pub fn caret_presentation_targets(
+    has_terminal: bool,
+    has_display: bool,
+    has_electron: bool,
+    has_metal: bool,
+    software_fallback: bool = false
+) -> [PresentationTargetCapability]:
+    """Enumerate Caret presentation targets (`tui`, `gui`, `electron`, `metal_gui`)
+    with honest availability and unavailability reasons."""
+    [
+        PresentationTargetCapability(
+            backend: "tui",
+            available: has_terminal,
+            reason: if has_terminal: "" else: "NoTerminal",
+            width: 120,
+            height: 36,
+            software_fallback: false
+        ),
+        PresentationTargetCapability(
+            backend: "gui",
+            available: has_display,
+            reason: if has_display: "" else: "NoDisplay",
+            width: 1280,
+            height: 800,
+            software_fallback: software_fallback
+        ),
+        PresentationTargetCapability(
+            backend: "electron",
+            available: has_display and has_electron,
+            reason: if not has_display: "NoDisplay" elif not has_electron: "ElectronUnavailable" else: "",
+            width: 1280,
+            height: 800,
+            software_fallback: false
+        ),
+        PresentationTargetCapability(
+            backend: "metal_gui",
+            available: has_display and has_metal,
+            reason: if not has_display: "NoDisplay" elif not has_metal: "MetalUnavailable" else: "",
+            width: 1280,
+            height: 800,
+            software_fallback: false
+        )
+    ]
+
+pub fn caret_find_presentation_target(
+    targets: [PresentationTargetCapability],
+    requested_backend: text
+) -> PresentationTargetCapability:
+    val norm = requested_backend.trim().to_lower().replace("-", "_")
+    for t in targets:
+        if t.backend == norm:
+            return t
+    PresentationTargetCapability(
+        backend: norm,
+        available: false,
+        reason: "UnknownPresentationTarget",
+        width: 0,
+        height: 0,
+        software_fallback: false
+    )
+
+pub struct CaretPresentationWorkbench:
+    ui_session: UISession
+    sessions: [SessionView]
+    selected: SessionId
+    draft: ComposerDraft
+    ime_preedit: text
+    undo_history: [text]
+
+pub fn caret_presentation_workbench_new(
+    initial_backend: text,
+    sessions: [SessionView],
+    selected: SessionId,
+    draft: ComposerDraft,
+    ime_preedit: text = "",
+    undo_history: [text] = [],
+    focused_widget_id: text = "caret_composer"
+) -> CaretPresentationWorkbench:
+    val norm_backend = if initial_backend.trim() != "": initial_backend.trim().to_lower().replace("-", "_") else: "tui"
+    val tree = _build_caret_presentation_tree(selected, draft.body)
+    val init_w: i32 = if norm_backend == "tui" or norm_backend == "terminal": 120 else: 1280
+    val init_h: i32 = if norm_backend == "tui" or norm_backend == "terminal": 36 else: 800
+    val vp = Viewport(width: init_w, height: init_h, active_backend: norm_backend)
+    var sm = SurfaceManager.new()
+    val _ = sm.open("main", tree)
+    var resolver = ProfileResolver.new()
+    resolver.update(vp)
+    var sess = UISession(
+        state: UIState.new(tree),
+        store: WidgetStore.new(),
+        viewport: vp,
+        changelog: ChangeLog.new(256),
+        lifecycle: LifecycleRegistry.new(),
+        surfaces: sm,
+        profile_resolver: resolver,
+        profile_sets: [],
+        capability_policy: None,
+        access_events: [],
+        access_sequence: 0,
+        access_persistence: None,
+        window_surfaces: UiWindowSurfaceRegistry.new(),
+        patch_stream: PatchStream.new(),
+        clipboard: ClipboardService.new(),
+        draw_ir_session_nonce: "caret-ui-session-" + selected.value,
+        draw_ir_submission_revision: 0,
+        submitted_draw_ir_composition_id: "",
+        submitted_draw_ir_scene_key: "",
+        submitted_draw_ir_input_keys: [],
+        presentation_generation: 1,
+        ime_preedit_active: ime_preedit != "",
+        ime_preedit_text: ime_preedit,
+        terminal_modes_active: norm_backend == "tui" or norm_backend == "terminal",
+        access_snapshot_dirty: false,
+        coalesced_persistence_count: 0
+    )
+    sess.state = UIState(
+        tree: sess.state.tree,
+        mode: sess.state.mode,
+        focused_id: focused_widget_id,
+        command_buffer: sess.state.command_buffer
+    )
+    CaretPresentationWorkbench(
+        ui_session: sess,
+        sessions: sessions,
+        selected: selected,
+        draft: draft,
+        ime_preedit: ime_preedit,
+        undo_history: undo_history
+    )
+
+@allow(primitive_api)  # reason: first_frame_ok matches UISession.switch_presentation contract
+pub fn caret_switch_presentation(
+    wb: CaretPresentationWorkbench,
+    target: PresentationTargetCapability,
+    first_frame_ok: bool
+) -> (CaretPresentationWorkbench, PresentationSwitchResult):
+    """Execute a transactional `UISession.switch_presentation` handoff for Caret:
+    - Cancels provisional IME preedit (never committing preedit text into `draft.body`).
+    - Keeps all live background `SessionView` agents, `(id, generation)` identity,
+      committed `ComposerDraft`, and `undo_history` intact.
+    - Commits only when `target.available` and `first_frame_ok`; rolls back otherwise."""
+    var sess = wb.ui_session
+    if wb.ime_preedit != "":
+        sess.ime_preedit_active = true
+        sess.ime_preedit_text = wb.ime_preedit
+    val res = sess.switch_presentation(target, first_frame_ok)
+    val next_preedit = if res.ime_cancelled: "" else: wb.ime_preedit
+    val next_wb = CaretPresentationWorkbench(
+        ui_session: sess,
+        sessions: wb.sessions,
+        selected: wb.selected,
+        draft: wb.draft,
+        ime_preedit: next_preedit,
+        undo_history: wb.undo_history
+    )
+    (next_wb, res)
+
+@allow(primitive_api)  # reason: generation counter matches UISession.accept_generation_callback
+pub fn caret_accept_host_callback(wb: CaretPresentationWorkbench, callback_generation: i64) -> bool:
+    """Accept host input/render callbacks strictly for the committed presentation generation."""
+    wb.ui_session.accept_generation_callback(callback_generation)
+
+export caret_presentation_targets, caret_find_presentation_target
+export CaretPresentationWorkbench, caret_presentation_workbench_new
+export caret_switch_presentation, caret_accept_host_callback
