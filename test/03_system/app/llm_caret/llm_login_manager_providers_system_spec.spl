@@ -1,0 +1,82 @@
+# @cover src/app/llm_caret/login/provider.spl 80%
+# @cover src/app/llm_caret/login/agy.spl 80%
+"""
+## Purpose and audience
+System test suite covering provider capability matrix (`P0.2`, `P0.4`, `P1`),
+live-format `agy login --status` & `agy usage --json` parsing, `LLM-05`
+(missing/unlimited/malformed quota never becomes 0 remaining; unsupported CLI
+blocks slash-command prompt-injection fallback), env-override filtering,
+concurrent AGY multi-account isolation, and host-`$HOME` logout safety guard.
+Audience: Caret Suite engineers and release reviewers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.llm_caret.login.observations.{ObservationStatusV1}
+use app.llm_caret.login.provider.{
+    LoginProviderKindV1,
+    LoginAuthModeV1,
+    LoginIsolationPolicyV1,
+    login_provider_capabilities_v1,
+    login_filter_override_env_v1,
+    login_check_cli_version_v1,
+    login_slash_command_safe_v1
+}
+use app.llm_caret.login.agy.{
+    agy_parse_login_status_v1,
+    agy_parse_usage_json_v1,
+    agy_check_isolation_v1,
+    agy_check_logout_scope_v1
+}
+
+describe "LLM Login Manager providers & LLM-05":
+    it "parses live agy login --status and agy usage --json faithfully":
+        val st_ok = agy_parse_login_status_v1(0, "Signed in as user@example.com (Google OAuth).\n", "", 1000)
+        expect(st_ok.authenticated).to_equal(true)
+        expect(st_ok.identity).to_equal("user@example.com")
+        expect(st_ok.identity_status).to_equal(ObservationStatusV1.Observed)
+
+        val st_anon = agy_parse_login_status_v1(0, "Signed in.\n", "", 1000)
+        expect(st_anon.authenticated).to_equal(true)
+        expect(st_anon.identity_status).to_equal(ObservationStatusV1.Unknown)
+
+        val st_fail = agy_parse_login_status_v1(1, "Not signed in.", "", 1000)
+        expect(st_fail.authenticated).to_equal(false)
+
+        val sample_usage = "{\"num_turns\":0,\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"id\":\"gemini-weekly\",\"name\":\"Weekly\",\"window\":\"weekly\",\"remaining_fraction\":0.8332,\"reset_time\":\"2027-01-02T21:51:31Z\"},{\"id\":\"gemini-5h\",\"name\":\"5h\",\"window\":\"5h\",\"remaining_fraction\":0.6036,\"reset_time\":\"2026-12-27T08:50:27Z\"}]},{\"name\":\"Unlimited\",\"buckets\":[{\"id\":\"u1\",\"name\":\"U\",\"window\":\"weekly\",\"unlimited\":true}]}]}}}"
+        val u = agy_parse_usage_json_v1(sample_usage, 2000)
+        expect(u.status).to_equal(ObservationStatusV1.Observed)
+        expect(u.groups[0].buckets[0].remaining_pct).to_equal(83)
+        expect(u.groups[0].buckets[1].remaining_pct).to_equal(60)
+        expect(u.groups[1].buckets[0].unlimited).to_equal(true)
+        expect(u.groups[1].buckets[0].has_remaining).to_equal(false)
+
+        step("Malformed or missing quota JSON never coerces to 0 remaining")
+        val bad1 = agy_parse_usage_json_v1("{broken", 2000)
+        val bad2 = agy_parse_usage_json_v1("", 2000)
+        expect(bad1.status).to_equal(ObservationStatusV1.Unknown)
+        expect(bad2.status).to_equal(ObservationStatusV1.Unknown)
+
+    it "enforces version gate, blocks slash-command injection, filters API key overrides, and guards isolation/logout":
+        expect(login_check_cli_version_v1(LoginProviderKindV1.Codex, "codex-cli 0.169.0").is_ok()).to_equal(true)
+        expect(login_check_cli_version_v1(LoginProviderKindV1.Codex, "codex-cli 0.1.0").is_err()).to_equal(true)
+        expect(login_slash_command_safe_v1(LoginProviderKindV1.Claude, "/login", true).is_err()).to_equal(true)
+        expect(login_slash_command_safe_v1(LoginProviderKindV1.Kimi, "/status", false).is_err()).to_equal(true)
+        expect(login_slash_command_safe_v1(LoginProviderKindV1.Kimi, "/status", true).is_ok()).to_equal(true)
+
+        val (filt, conflicts) = login_filter_override_env_v1(LoginProviderKindV1.Claude, LoginAuthModeV1.Native, ["HOME=/u", "ANTHROPIC_API_KEY=sk-paid"])
+        expect(conflicts).to_equal(["ANTHROPIC_API_KEY"])
+        expect(filt).to_equal(["HOME=/u"])
+
+        expect(login_provider_capabilities_v1(LoginProviderKindV1.Slang).consumer_oauth).to_equal(false)
+        expect(login_provider_capabilities_v1(LoginProviderKindV1.Gemini).consumer_oauth).to_equal(false)
+
+        step("Concurrent AGY accounts require strong worker/container isolation")
+        val active_single = [("agy/p1", "local", LoginIsolationPolicyV1.NativeSingle)]
+        expect(agy_check_isolation_v1("agy/p2", "local", LoginIsolationPolicyV1.NativeSingle, active_single).is_err()).to_equal(true)
+        val active_worker = [("agy/p1", "local", LoginIsolationPolicyV1.Worker)]
+        expect(agy_check_isolation_v1("agy/p2", "local", LoginIsolationPolicyV1.Worker, active_worker).is_ok()).to_equal(true)
+
+        step("Logout refuses shared/unknown scope and host $HOME without force flag")
+        expect(agy_check_logout_scope_v1("agy/p1", "/home/yoon", LoginIsolationPolicyV1.NativeSingle, "/home/yoon", false).is_err()).to_equal(true)
+        expect(agy_check_logout_scope_v1("agy/p1", "/tmp/iso", LoginIsolationPolicyV1.SharedUnknown, "/home/yoon", false).is_err()).to_equal(true)
+        expect(agy_check_logout_scope_v1("agy/p1", "/tmp/iso", LoginIsolationPolicyV1.Worker, "/home/yoon", false).is_ok()).to_equal(true)

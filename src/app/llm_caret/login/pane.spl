@@ -1,0 +1,236 @@
+#![allow(primitive_api)] # Pane manager exposes revisions, expiry timestamps, ticket flags, and IDs
+# LLM Login Manager — Checked Launch Tickets, Safe Pane Switching & Reattach
+#
+# Implements `doc/05_design/llm_login_manager.md` §4, §6, and LLM-04:
+#   - Short-lived launch ticket bound to principal, host, profile revision, and
+#     verified execution context; consumed strictly once.
+#   - Safe pane switching: verify -> launch replacement -> ready -> switch focus.
+#     If any step fails, original pane and writer remain untouched.
+#   - Zero automatic transfer of conversation history, workspace permissions, or
+#     provider session IDs across identities.
+#   - Reattach restores existing process without spawning a duplicate.
+#   - Release is idempotent and NEVER triggers implicit logout.
+
+use app.llm_caret.login.provider.{LoginProviderKindV1, login_provider_name_v1}
+
+pub enum ReleaseOutcomeV1:
+    Released
+    AlreadyReleased
+
+pub struct LaunchTicketV1:
+    ticket_id: text
+    principal_id: text
+    host: text
+    profile_id: text
+    profile_revision: i64
+    provider: LoginProviderKindV1
+    execution_context_digest: text
+    model: text
+    workspace: text
+    verification_state: text
+    quota_freshness: text
+    expires_at_ms: i64
+    consumed: bool = false
+
+pub struct ManagedPaneV1:
+    pane_id: text
+    principal_id: text
+    host: text
+    profile_id: text
+    provider: LoginProviderKindV1
+    verification_state: text
+    quota_freshness: text
+    model: text
+    writer_client_id: text
+    workspace: text
+    conversation_id: text = ""
+    active: bool = true
+    focused: bool = false
+
+pub struct LoginPaneManagerV1:
+    tickets: [LaunchTicketV1]
+    panes: [ManagedPaneV1]
+    next_ticket_id: i64 = 1
+    next_pane_id: i64 = 1
+
+    static fn new() -> LoginPaneManagerV1:
+        LoginPaneManagerV1(tickets: [], panes: [], next_ticket_id: 1, next_pane_id: 1)
+
+    fn _find_ticket_index(self, ticket_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.tickets.len():
+            if self.tickets[i].ticket_id == ticket_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_pane_index(self, pane_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.panes.len():
+            if self.panes[i].pane_id == pane_id:
+                return i
+            i = i + 1
+        -1
+
+    fn find_pane(self, pane_id: text) -> ManagedPaneV1?:
+        val idx = self._find_pane_index(pane_id)
+        if idx < 0:
+            return None
+        Some(self.panes[idx])
+
+    pub fn format_pane_header_v1(self, pane_id: text) -> text:
+        val idx = self._find_pane_index(pane_id)
+        if idx < 0:
+            return ""
+        val p = self.panes[idx]
+        (login_provider_name_v1(p.provider) + " | " + p.profile_id + " | " +
+            p.host + " | " + p.verification_state + " | quota=" + p.quota_freshness)
+
+    pub me issue_ticket(
+        principal_id: text,
+        host: text,
+        profile_id: text,
+        profile_revision: i64,
+        provider: LoginProviderKindV1,
+        execution_context_digest: text,
+        model: text,
+        workspace: text,
+        verification_state: text,
+        quota_freshness: text,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<LaunchTicketV1, text>:
+        if principal_id.trim() == "" or host.trim() == "" or profile_id.trim() == "":
+            return Err("ticket-missing-binding")
+        val use_ttl = if ttl_ms > 0: ttl_ms else: 60000
+        val tid = "lt-" + self.next_ticket_id.to_text()
+        self.next_ticket_id = self.next_ticket_id + 1
+        val ticket = LaunchTicketV1(
+            ticket_id: tid,
+            principal_id: principal_id,
+            host: host,
+            profile_id: profile_id,
+            profile_revision: profile_revision,
+            provider: provider,
+            execution_context_digest: execution_context_digest,
+            model: model,
+            workspace: workspace,
+            verification_state: verification_state,
+            quota_freshness: quota_freshness,
+            expires_at_ms: now_ms + use_ttl,
+            consumed: false
+        )
+        self.tickets.push(ticket)
+        Ok(ticket)
+
+    pub me attach_ticket(
+        ticket_id: text,
+        writer_client_id: text,
+        current_profile_revision: i64,
+        now_ms: i64
+    ) -> Result<ManagedPaneV1, text>:
+        val idx = self._find_ticket_index(ticket_id)
+        if idx < 0:
+            return Err("ticket-not-found")
+        var t = self.tickets[idx]
+        if t.consumed:
+            return Err("ticket-already-consumed")
+        if now_ms >= t.expires_at_ms:
+            return Err("ticket-expired")
+        if t.profile_revision != current_profile_revision:
+            return Err("ticket-profile-revision-stale")
+        t.consumed = true
+        self.tickets[idx] = t
+        val pid = "pane-" + self.next_pane_id.to_text()
+        self.next_pane_id = self.next_pane_id + 1
+        val pane = ManagedPaneV1(
+            pane_id: pid,
+            principal_id: t.principal_id,
+            host: t.host,
+            profile_id: t.profile_id,
+            provider: t.provider,
+            verification_state: t.verification_state,
+            quota_freshness: t.quota_freshness,
+            model: t.model,
+            writer_client_id: writer_client_id,
+            workspace: t.workspace,
+            conversation_id: "",
+            active: true,
+            focused: true
+        )
+        self.panes.push(pane)
+        Ok(pane)
+
+    pub me reattach_pane(pane_id: text, client_id: text) -> Result<ManagedPaneV1, text>:
+        val idx = self._find_pane_index(pane_id)
+        if idx < 0:
+            return Err("pane-not-found:" + pane_id)
+        var p = self.panes[idx]
+        if not p.active:
+            return Err("pane-inactive:" + pane_id)
+        p.writer_client_id = client_id
+        p.focused = true
+        self.panes[idx] = p
+        Ok(p)
+
+    pub me release_pane(pane_id: text) -> ReleaseOutcomeV1:
+        val idx = self._find_pane_index(pane_id)
+        if idx < 0:
+            return ReleaseOutcomeV1.AlreadyReleased
+        var p = self.panes[idx]
+        if not p.active:
+            return ReleaseOutcomeV1.AlreadyReleased
+        p.active = false
+        p.focused = false
+        self.panes[idx] = p
+        ReleaseOutcomeV1.Released
+
+    pub me switch_pane(
+        pane_id: text,
+        new_profile_id: text,
+        new_provider: LoginProviderKindV1,
+        new_host: text,
+        new_model: text,
+        new_verification_state: text,
+        new_quota_freshness: text,
+        verify_ok: bool,
+        launch_ok: bool,
+        ready_ok: bool
+    ) -> Result<ManagedPaneV1, text>:
+        val idx = self._find_pane_index(pane_id)
+        if idx < 0:
+            return Err("pane-not-found:" + pane_id)
+        val orig = self.panes[idx]
+        if not orig.active:
+            return Err("pane-inactive:" + pane_id)
+        if not verify_ok:
+            return Err("switch-aborted-verify-failed:" + pane_id)
+        if not launch_ok:
+            return Err("switch-aborted-launch-failed:" + pane_id)
+        if not ready_ok:
+            return Err("switch-aborted-not-ready:" + pane_id)
+        # Keep original pane un-focused, never transfer conversation_id or permissions.
+        var kept_orig = orig
+        kept_orig.focused = false
+        self.panes[idx] = kept_orig
+        val new_pid = "pane-" + self.next_pane_id.to_text()
+        self.next_pane_id = self.next_pane_id + 1
+        val replacement = ManagedPaneV1(
+            pane_id: new_pid,
+            principal_id: orig.principal_id,
+            host: new_host,
+            profile_id: new_profile_id,
+            provider: new_provider,
+            verification_state: new_verification_state,
+            quota_freshness: new_quota_freshness,
+            model: new_model,
+            writer_client_id: orig.writer_client_id,
+            workspace: orig.workspace,
+            conversation_id: "",
+            active: true,
+            focused: true
+        )
+        self.panes.push(replacement)
+        Ok(replacement)
+
+export ReleaseOutcomeV1, LaunchTicketV1, ManagedPaneV1, LoginPaneManagerV1

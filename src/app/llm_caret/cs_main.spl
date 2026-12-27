@@ -131,6 +131,7 @@ use std.nogc_sync_mut.io.sysinfo_ops.{hostname_checked}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.cli.cli_util.{get_cli_args}
 use app.llm_caret.cs_options.{cs_option_takes_value, cs_unknown_option}
+use app.llm_caret.login.cli.{cs_login_cli_run_v1}
 use std.io_runtime.{env_get, time_now_unix_micros, time_now_monotonic_ms}
 use std.common.crypto.sha256.{sha256_text}
 
@@ -188,6 +189,14 @@ fn cs_cli_help_text() -> text:
     "  --capture-png PATH  save initial rendered frame as PNG\n" +
     "  --backend <name>    software | gpu (for GUI frame)\n" +
     "  --a2ui              render A2UI summary\n" +
+    "  --direct            Mode 1 (default): direct local LLM CLI, no daemon\n" +
+    "  --server ADDR       Mode 2: specified CS/SCV daemon server endpoint\n" +
+    "  --use-cs-server     Mode 2: enable specified CS daemon server\n" +
+    "  --use-scv-server    Mode 2: enable specified SCV daemon server\n" +
+    "  --local-temp-server Mode 3: auto-start hidden local temp CS/SCV daemon\n" +
+    "  --local-scv-temp-server Mode 3: alias for --local-temp-server\n" +
+    "  --launch-mode MODE  direct | specified | local-temp\n" +
+    "  --cs-server-auto    Mode 3 alias: ensure local cs_server in background\n" +
     "  -h, --help          show this help\n\n" +
     "Dashboard commands:\n" +
     cs_help_text()
@@ -956,6 +965,11 @@ fn _cs_step(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
     val now_ms = time_now_monotonic_ms()
     if trimmed == "/capabilities":
         return (d, capability_lines(capability_rows(capability_probes_live())).join("\n"), false)
+    if trimmed == "/cs-server" or trimmed.starts_with("/cs-server "):
+        val cs_words = cs_shell_words(trimmed)
+        val op = if cs_words.len() >= 2: cs_words[1] else: "status"
+        val rc = cs_login_cli_run_v1(["server", op])
+        return (d, "cs-server " + op + " exit=" + rc.to_text(), false)
     if trimmed == "/sub" or trimmed.starts_with("/sub ") or trimmed == "/account" or trimmed.starts_with("/account "):
         return _cs_handle_sub_command(d, trimmed, now_ms)
     if trimmed == "/model" or trimmed.starts_with("/model "):
@@ -2175,6 +2189,22 @@ fn main() -> i64:
                 print msg
                 return 1
     val session = cs_session_from_args(args)
+    val want_direct = _cs_has_flag(args, "--direct")
+    val want_temp = _cs_has_flag(args, "--local-temp-server") or _cs_has_flag(args, "--local-scv-temp-server") or _cs_has_flag(args, "--cs-server-auto")
+    val want_spec = _cs_has_flag(args, "--use-cs-server") or _cs_has_flag(args, "--use-scv-server") or _cs_has_flag(args, "--server")
+    if want_direct and (want_temp or want_spec):
+        print "Error: --direct cannot be combined with server mode flags"
+        return 2
+    if want_spec:
+        val chk_rc = cs_login_cli_run_v1(["server", "status"])
+        if chk_rc != 0:
+            print "Error: specified CS/SCV server is unavailable (exit=" + chk_rc.to_text() + ")"
+            return 4
+    elif want_temp:
+        val auto_rc = cs_login_cli_run_v1(["server", "ensure"])
+        if auto_rc != 0:
+            print "Error: local temp CS/SCV server start failed (exit=" + auto_rc.to_text() + ")"
+            return auto_rc
     val control_port = _cs_named_port_from_args(args, "--control-port")
     if control_port < 0:
         print "Error: --control-port requires a valid TCP port (1..65535)"

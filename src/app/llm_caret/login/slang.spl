@@ -1,0 +1,277 @@
+#![allow(primitive_api)] # Slang runtime registry exposes generations, refcounts, HTTP codes, and flags
+# LLM Login Manager — Slang Runtime Registry, 6-Step Verification & Model Leases
+#
+# Implements `doc/05_design/llm_login_manager.md` §5, P0.3, LLM-06, LLM-07,
+# and LLM-08:
+#   - All 4 modes: InProcess, Managed, Existing, Remote.
+#   - 6-step verification: access -> liveness -> catalog -> residency ->
+#     explicit-only inference proof -> pane readiness.
+#   - Healthy endpoint with empty catalog NEVER reports inference_verified.
+#   - Process generation change (model reload/restart) invalidates prior proof.
+#   - Shared runtime admission (ref-counted leases; never duplicate GPU load).
+#   - Release NEVER stops Existing/Remote services; remote loss NEVER redirects
+#     locally.
+#   - Per-stream cancellation releases one stream while other sessions continue.
+
+use app.llm_caret.login.observations.{ObservationStatusV1}
+
+pub enum SlangRuntimeModeV1:
+    InProcess
+    Managed
+    Existing
+    Remote
+
+pub struct SlangRuntimeRecordV1:
+    runtime_id: text
+    host: text
+    mode: SlangRuntimeModeV1
+    endpoint: text
+    model: text
+    isolation: text
+    process_generation: i64 = 1
+    ref_count: i64 = 0
+    started_by_cs: bool = false
+    access_verified: bool = false
+    liveness_ok: bool = false
+    catalog_models: [text] = []
+    resident_model: text = ""
+    inference_verified_gen: i64 = 0
+    state: text = "unknown"
+    detail: text = ""
+    active_streams: [text] = []
+
+pub struct SlangProbeOutcomeV1:
+    access_status: i64
+    health_ok: bool
+    health_timeout: bool
+    catalog_models: [text]
+    resident_model: text
+    observed_generation: i64
+    gen_status: i64
+    gen_model: text
+    gen_finish_reason: text
+    gen_content: text
+
+pub fn slang_mode_name_v1(mode: SlangRuntimeModeV1) -> text:
+    match mode:
+        case SlangRuntimeModeV1.InProcess: "in_process"
+        case SlangRuntimeModeV1.Managed: "managed"
+        case SlangRuntimeModeV1.Existing: "existing"
+        case SlangRuntimeModeV1.Remote: "remote"
+
+pub fn slang_mode_from_name_v1(name: text) -> Result<SlangRuntimeModeV1, text>:
+    match name.trim().lower():
+        case "in_process": Ok(SlangRuntimeModeV1.InProcess)
+        case "in-process": Ok(SlangRuntimeModeV1.InProcess)
+        case "managed": Ok(SlangRuntimeModeV1.Managed)
+        case "existing": Ok(SlangRuntimeModeV1.Existing)
+        case "remote": Ok(SlangRuntimeModeV1.Remote)
+        case _: Err("invalid-slang-runtime-mode:" + name)
+
+pub fn slang_verify_runtime_v1(
+    rec: SlangRuntimeRecordV1,
+    explicit_generate: bool,
+    probe: SlangProbeOutcomeV1
+) -> SlangRuntimeRecordV1:
+    var out = rec
+    # Invalidate prior inference proof if the runtime restarted or reloaded.
+    if probe.observed_generation > 0 and probe.observed_generation != out.process_generation:
+        out.process_generation = probe.observed_generation
+        out.inference_verified_gen = 0
+
+    # Step 1: Access (401/403 must NOT be masked by public /health)
+    if probe.access_status == 401 or probe.access_status == 403:
+        out.access_verified = false
+        out.state = "credential_required_or_denied"
+        out.detail = "http_" + probe.access_status.to_text()
+        out.inference_verified_gen = 0
+        return out
+    out.access_verified = (probe.access_status == 200 or out.mode == SlangRuntimeModeV1.InProcess)
+
+    # Step 2: Liveness (timeout recorded separately from auth)
+    if probe.health_timeout:
+        out.liveness_ok = false
+        out.state = "timeout"
+        out.detail = "health_timeout"
+        out.inference_verified_gen = 0
+        return out
+    if not probe.health_ok:
+        out.liveness_ok = false
+        out.state = "unavailable"
+        out.detail = "runtime_unhealthy"
+        out.inference_verified_gen = 0
+        return out
+    out.liveness_ok = true
+
+    # Step 3: Catalog
+    out.catalog_models = probe.catalog_models
+    if out.catalog_models.len() == 0:
+        out.state = "no_model_available"
+        out.detail = "empty_catalog"
+        out.inference_verified_gen = 0
+        return out
+    if not out.catalog_models.contains(out.model):
+        out.state = "model_not_listed"
+        out.detail = "requested_model_missing:" + out.model
+        out.inference_verified_gen = 0
+        return out
+
+    # Step 4: Residency
+    out.resident_model = probe.resident_model
+    if out.resident_model != "" and out.resident_model != out.model:
+        out.state = "model_mismatch"
+        out.detail = "resident=" + out.resident_model + ",requested=" + out.model
+        out.inference_verified_gen = 0
+        return out
+
+    # Step 5: Inference proof (only on explicit --generate)
+    if not explicit_generate:
+        if out.inference_verified_gen == out.process_generation and out.process_generation > 0:
+            out.state = "inference_verified"
+            out.detail = "generation_" + out.process_generation.to_text()
+        else:
+            out.state = "listed_unverified"
+            out.detail = "catalog_match_inference_unverified"
+        return out
+
+    if probe.gen_status == 503:
+        out.state = "unavailable_or_busy"
+        out.detail = "http_503"
+        out.inference_verified_gen = 0
+        return out
+    if probe.gen_status != 200:
+        out.state = "inference_failed"
+        out.detail = "gen_status_" + probe.gen_status.to_text()
+        out.inference_verified_gen = 0
+        return out
+    if probe.gen_model != out.model:
+        out.state = "model_mismatch"
+        out.detail = "gen_model=" + probe.gen_model
+        out.inference_verified_gen = 0
+        return out
+    if probe.gen_content.trim() == "" or (probe.gen_finish_reason != "stop" and probe.gen_finish_reason != "length"):
+        out.state = "inference_failed"
+        out.detail = "invalid_completion"
+        out.inference_verified_gen = 0
+        return out
+
+    # Step 6: Pane readiness
+    out.inference_verified_gen = out.process_generation
+    out.state = "inference_verified"
+    out.detail = "generation_" + out.process_generation.to_text()
+    out
+
+pub struct SlangRuntimeRegistryV1:
+    runtimes: [SlangRuntimeRecordV1]
+
+    static fn new() -> SlangRuntimeRegistryV1:
+        SlangRuntimeRegistryV1(runtimes: [])
+
+    fn _find_compatible_index(self, host: text, model: text, mode: SlangRuntimeModeV1, isolation: text) -> i64:
+        var i: i64 = 0
+        while i < self.runtimes.len():
+            val r = self.runtimes[i]
+            if r.host == host and r.model == model and r.mode == mode and r.isolation == isolation:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_id_index(self, runtime_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.runtimes.len():
+            if self.runtimes[i].runtime_id == runtime_id:
+                return i
+            i = i + 1
+        -1
+
+    pub me acquire_runtime(
+        runtime_id: text,
+        host: text,
+        mode: SlangRuntimeModeV1,
+        endpoint: text,
+        model: text,
+        isolation: text,
+        remote_host_reachable: bool
+    ) -> Result<(SlangRuntimeRecordV1, bool), text>:
+        if mode == SlangRuntimeModeV1.Remote and not remote_host_reachable:
+            # Never redirect a remote Slang request locally (LLM-07).
+            return Err("remote-host-unavailable-no-local-fallback:" + host)
+        val existing_idx = self._find_compatible_index(host, model, mode, isolation)
+        if existing_idx >= 0:
+            var r = self.runtimes[existing_idx]
+            r.ref_count = r.ref_count + 1
+            self.runtimes[existing_idx] = r
+            return Ok((r, true))
+        val started = (mode == SlangRuntimeModeV1.Managed or mode == SlangRuntimeModeV1.InProcess)
+        val rec = SlangRuntimeRecordV1(
+            runtime_id: runtime_id,
+            host: host,
+            mode: mode,
+            endpoint: endpoint,
+            model: model,
+            isolation: isolation,
+            process_generation: 1,
+            ref_count: 1,
+            started_by_cs: started,
+            access_verified: false,
+            liveness_ok: false,
+            catalog_models: [],
+            resident_model: "",
+            inference_verified_gen: 0,
+            state: "registered",
+            detail: "",
+            active_streams: []
+        )
+        self.runtimes.push(rec)
+        Ok((rec, false))
+
+    pub me release_runtime(runtime_id: text) -> Result<(i64, bool), text>:
+        val idx = self._find_id_index(runtime_id)
+        if idx < 0:
+            return Err("runtime-not-found:" + runtime_id)
+        var r = self.runtimes[idx]
+        if r.ref_count > 0:
+            r.ref_count = r.ref_count - 1
+        val should_stop = (r.ref_count == 0 and r.started_by_cs and
+            (r.mode == SlangRuntimeModeV1.Managed or r.mode == SlangRuntimeModeV1.InProcess))
+        self.runtimes[idx] = r
+        Ok((r.ref_count, should_stop))
+
+    pub me reload_runtime(runtime_id: text, new_model: text) -> Result<SlangRuntimeRecordV1, text>:
+        val idx = self._find_id_index(runtime_id)
+        if idx < 0:
+            return Err("runtime-not-found:" + runtime_id)
+        var r = self.runtimes[idx]
+        r.process_generation = r.process_generation + 1
+        r.resident_model = new_model
+        r.inference_verified_gen = 0
+        r.state = "listed_unverified"
+        r.detail = "reloaded_generation_" + r.process_generation.to_text()
+        self.runtimes[idx] = r
+        Ok(r)
+
+    pub me start_stream(runtime_id: text, stream_id: text) -> Result<bool, text>:
+        val idx = self._find_id_index(runtime_id)
+        if idx < 0:
+            return Err("runtime-not-found:" + runtime_id)
+        var r = self.runtimes[idx]
+        if not r.active_streams.contains(stream_id):
+            r.active_streams.push(stream_id)
+        self.runtimes[idx] = r
+        Ok(true)
+
+    pub me cancel_stream(runtime_id: text, stream_id: text) -> Result<i64, text>:
+        val idx = self._find_id_index(runtime_id)
+        if idx < 0:
+            return Err("runtime-not-found:" + runtime_id)
+        var r = self.runtimes[idx]
+        var kept: [text] = []
+        for s in r.active_streams:
+            if s != stream_id:
+                kept.push(s)
+        r.active_streams = kept
+        self.runtimes[idx] = r
+        Ok(kept.len())
+
+export SlangRuntimeModeV1, SlangRuntimeRecordV1, SlangProbeOutcomeV1, SlangRuntimeRegistryV1
+export slang_mode_name_v1, slang_mode_from_name_v1, slang_verify_runtime_v1

@@ -1,0 +1,66 @@
+# @cover src/app/llm_caret/login/slang.spl 80%
+"""
+## Purpose and audience
+System test suite covering Slang 4 modes (`in_process`, `managed`, `existing`,
+`remote`), 6-step verification (`LLM-06`), remote host loss no-fallback &
+external lifecycle preservation (`LLM-07`), shared runtime admission
+(`ref_count == 2`), and per-stream cancellation while a second session continues
+(`LLM-08`).
+Audience: Caret Suite engineers and release reviewers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.llm_caret.login.slang.{
+    SlangRuntimeModeV1,
+    SlangRuntimeRecordV1,
+    SlangProbeOutcomeV1,
+    SlangRuntimeRegistryV1,
+    slang_verify_runtime_v1
+}
+
+describe "LLM Login Manager Slang runtime (P0.3, LLM-06, LLM-07, LLM-08)":
+    it "runs 6-step verification and invalidates proof on reload (LLM-06)":
+        val base = SlangRuntimeRecordV1(runtime_id: "r1", host: "local", mode: SlangRuntimeModeV1.Managed, endpoint: "http://127.0.0.1:8721", model: "qwen-1.5b", isolation: "local")
+
+        step("401/403 cannot be masked by healthy /health")
+        val p401 = SlangProbeOutcomeV1(access_status: 401, health_ok: true, health_timeout: false, catalog_models: ["qwen-1.5b"], resident_model: "qwen-1.5b", observed_generation: 1, gen_status: 0, gen_model: "", gen_finish_reason: "", gen_content: "")
+        expect(slang_verify_runtime_v1(base, false, p401).state).to_equal("credential_required_or_denied")
+
+        step("Healthy server with empty catalog cannot report inference_verified")
+        val p_empty = SlangProbeOutcomeV1(access_status: 200, health_ok: true, health_timeout: false, catalog_models: [], resident_model: "", observed_generation: 1, gen_status: 200, gen_model: "qwen-1.5b", gen_finish_reason: "stop", gen_content: "hi")
+        expect(slang_verify_runtime_v1(base, true, p_empty).state).to_equal("no_model_available")
+
+        step("Catalog match without --generate reports listed_unverified")
+        val p_list = SlangProbeOutcomeV1(access_status: 200, health_ok: true, health_timeout: false, catalog_models: ["qwen-1.5b"], resident_model: "qwen-1.5b", observed_generation: 1, gen_status: 0, gen_model: "", gen_finish_reason: "", gen_content: "")
+        expect(slang_verify_runtime_v1(base, false, p_list).state).to_equal("listed_unverified")
+
+        step("Explicit --generate verifies model and generation; reload invalidates prior proof")
+        val p_ok = SlangProbeOutcomeV1(access_status: 200, health_ok: true, health_timeout: false, catalog_models: ["qwen-1.5b"], resident_model: "qwen-1.5b", observed_generation: 1, gen_status: 200, gen_model: "qwen-1.5b", gen_finish_reason: "stop", gen_content: "hello")
+        val verified = slang_verify_runtime_v1(base, true, p_ok)
+        expect(verified.state).to_equal("inference_verified")
+        val p_reload = SlangProbeOutcomeV1(access_status: 200, health_ok: true, health_timeout: false, catalog_models: ["qwen-1.5b"], resident_model: "qwen-1.5b", observed_generation: 2, gen_status: 0, gen_model: "", gen_finish_reason: "", gen_content: "")
+        expect(slang_verify_runtime_v1(verified, false, p_reload).state).to_equal("listed_unverified")
+
+        step("Resident model mismatch fails honestly")
+        val p_mismatch = SlangProbeOutcomeV1(access_status: 200, health_ok: true, health_timeout: false, catalog_models: ["qwen-1.5b"], resident_model: "other-model", observed_generation: 2, gen_status: 0, gen_model: "", gen_finish_reason: "", gen_content: "")
+        expect(slang_verify_runtime_v1(verified, false, p_mismatch).state).to_equal("model_mismatch")
+
+    it "shares runtime across panes, never redirects remote loss, leaves external alive, and cancels one stream (LLM-07, LLM-08)":
+        var reg = SlangRuntimeRegistryV1.new()
+        expect(reg.acquire_runtime("r-rem", "spark", SlangRuntimeModeV1.Remote, "https://spark:8443", "coder", "remote", false).is_err()).to_equal(true)
+
+        val (ext1, reused1) = reg.acquire_runtime("r-ext", "local", SlangRuntimeModeV1.Existing, "http://127.0.0.1:8721", "coder", "local", true).unwrap()
+        val (ext2, reused2) = reg.acquire_runtime("r-ext2", "local", SlangRuntimeModeV1.Existing, "http://127.0.0.1:8721", "coder", "local", true).unwrap()
+        expect(reused1).to_equal(false)
+        expect(reused2).to_equal(true)
+        expect(ext2.ref_count).to_equal(2)
+        expect(reg.start_stream(ext1.runtime_id, "s-1").is_ok()).to_equal(true)
+        expect(reg.start_stream(ext1.runtime_id, "s-2").is_ok()).to_equal(true)
+        expect(reg.cancel_stream(ext1.runtime_id, "s-1").unwrap()).to_equal(1)
+
+        val (rc1, stop1) = reg.release_runtime(ext1.runtime_id).unwrap()
+        val (rc2, stop2) = reg.release_runtime(ext1.runtime_id).unwrap()
+        expect(rc1).to_equal(1)
+        expect(stop1).to_equal(false)
+        expect(rc2).to_equal(0)
+        expect(stop2).to_equal(false)

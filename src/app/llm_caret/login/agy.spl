@@ -1,0 +1,313 @@
+#![allow(primitive_api)] # AGY parser exposes exit codes, timestamps, and boolean flags
+# LLM Login Manager — Native AGY Auth, Status, Quota & Isolation Adapter
+#
+# Pure-leaf module matching live `/home/yoon/.local/bin/agy` outputs verified
+# on 2026-12-27 (`agy login --status`, `agy usage --json`, `agy logout`).
+# Implements §4, LLM-02, LLM-04, and LLM-05:
+#   - Missing, unlimited, or malformed quota fields NEVER coerce to 0 remaining.
+#   - Concurrent AGY accounts require strong isolation (worker/container/
+#     dedicated_user); HOME-only separation is refused due to host keyring risk.
+#   - Logout refuses shared/unknown scope or host $HOME without explicit opt-in.
+
+use app.llm_caret.login.observations.{
+    ObservationStatusV1,
+    QuotaBucketV1,
+    QuotaGroupV1,
+    UsageObservationV1,
+    usage_observation_unknown_v1,
+    login_redact_diagnostics_v1
+}
+use app.llm_caret.login.provider.{
+    LoginIsolationPolicyV1,
+    login_isolation_is_strong_v1
+}
+
+pub struct AgyStatusResultV1:
+    authenticated: bool
+    auth_state: text
+    identity: text
+    identity_status: ObservationStatusV1
+    auth_method: text
+    detail: text
+
+fn _find_after(src: text, needle: text) -> i64:
+    val idx = src.find(needle)
+    if idx < 0:
+        return -1
+    idx + needle.byte_len()
+
+fn _read_json_string_at(src: text, key: text, from_pos: i64) -> (text, i64):
+    val needle = "\"" + key + "\":\""
+    val sub = src.slice(from_pos, src.byte_len())
+    val rel = sub.find(needle)
+    if rel < 0:
+        return ("", -1)
+    val start = from_pos + rel + needle.byte_len()
+    var end = start
+    while end < src.byte_len():
+        val b = src.byte_at(end) as i64
+        if b == 92: # '\'
+            end = end + 2
+            continue
+        if b == 34: # '"'
+            return (src.slice(start, end), end + 1)
+        end = end + 1
+    ("", -1)
+
+fn _parse_fraction_to_pct_bps(raw: text) -> (bool, i64, i64):
+    val s = raw.trim()
+    if s == "" or s == "null":
+        return (false, -1, -1)
+    if s == "1" or s == "1.0":
+        return (true, 100, 10000)
+    if s == "0" or s == "0.0":
+        return (true, 0, 0)
+    if not s.starts_with("0."):
+        return (false, -1, -1)
+    val frac = s.slice(2, s.byte_len())
+    if frac.byte_len() == 0:
+        return (false, -1, -1)
+    var digits: [i64] = [0, 0, 0, 0]
+    var i: i64 = 0
+    while i < frac.byte_len():
+        val b = frac.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return (false, -1, -1)
+        if i < 4:
+            digits[i] = b - 48
+        i = i + 1
+    val bps = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3]
+    val pct = bps / 100
+    (true, pct, bps)
+
+fn _read_json_raw_value_end(src: text, start: i64) -> i64:
+    var i = start
+    while i < src.byte_len():
+        val b = src.byte_at(i) as i64
+        if b == 44 or b == 125 or b == 93 or b <= 32: # , } ] ws
+            break
+        i = i + 1
+    i
+
+fn _extract_matching_brace(src: text, open_pos: i64) -> i64:
+    var depth: i64 = 0
+    var in_str = false
+    var i = open_pos
+    while i < src.byte_len():
+        val b = src.byte_at(i) as i64
+        if in_str:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 123:
+                depth = depth + 1
+            elif b == 125:
+                depth = depth - 1
+                if depth == 0:
+                    return i
+        i = i + 1
+    -1
+
+fn _extract_matching_bracket(src: text, open_pos: i64) -> i64:
+    var depth: i64 = 0
+    var in_str = false
+    var i = open_pos
+    while i < src.byte_len():
+        val b = src.byte_at(i) as i64
+        if in_str:
+            if b == 92:
+                i = i + 2
+                continue
+            if b == 34:
+                in_str = false
+        else:
+            if b == 34:
+                in_str = true
+            elif b == 91:
+                depth = depth + 1
+            elif b == 93:
+                depth = depth - 1
+                if depth == 0:
+                    return i
+        i = i + 1
+    -1
+
+pub fn agy_parse_login_status_v1(exit_code: i64, stdout: text, stderr: text, now_ms: i64) -> AgyStatusResultV1:
+    val combined = (stdout + "\n" + stderr).trim()
+    val safe_detail = login_redact_diagnostics_v1(combined, [])
+    if exit_code != 0:
+        return AgyStatusResultV1(
+            authenticated: false,
+            auth_state: "unauthenticated",
+            identity: "",
+            identity_status: ObservationStatusV1.Unknown,
+            auth_method: "",
+            detail: if safe_detail != "": safe_detail else: "exit=" + exit_code.to_text()
+        )
+    val marker = "Signed in as "
+    val idx = combined.find(marker)
+    if idx < 0:
+        return AgyStatusResultV1(
+            authenticated: true,
+            auth_state: "verified_identity_unknown",
+            identity: "",
+            identity_status: ObservationStatusV1.Unknown,
+            auth_method: "",
+            detail: safe_detail
+        )
+    val after = combined.slice(idx + marker.byte_len(), combined.byte_len())
+    val line_end = after.find("\n")
+    val line = (if line_end >= 0: after.slice(0, line_end) else: after).trim()
+    val paren = line.find(" (")
+    val identity = (if paren >= 0: line.slice(0, paren) else: line).trim()
+    var method = ""
+    if paren >= 0:
+        val close_p = line.find(")")
+        if close_p > paren + 2:
+            method = line.slice(paren + 2, close_p).trim()
+    val id_status = if identity != "": ObservationStatusV1.Observed else: ObservationStatusV1.Unknown
+    AgyStatusResultV1(
+        authenticated: true,
+        auth_state: "verified",
+        identity: identity,
+        identity_status: id_status,
+        auth_method: method,
+        detail: safe_detail
+    )
+
+fn _parse_bucket_obj(obj: text) -> QuotaBucketV1:
+    val id_pair = _read_json_string_at(obj, "id", 0)
+    val name_pair = _read_json_string_at(obj, "name", 0)
+    val win_pair = _read_json_string_at(obj, "window", 0)
+    val reset_pair = _read_json_string_at(obj, "reset_time", 0)
+    var unlimited = false
+    val unlim_pos = _find_after(obj, "\"unlimited\":")
+    if unlim_pos >= 0:
+        val uend = _read_json_raw_value_end(obj, unlim_pos)
+        if obj.slice(unlim_pos, uend).trim() == "true":
+            unlimited = true
+    var has_rem = false
+    var rem_pct: i64 = -1
+    var rem_bps: i64 = -1
+    if not unlimited:
+        val rf_pos = _find_after(obj, "\"remaining_fraction\":")
+        if rf_pos >= 0:
+            val rend = _read_json_raw_value_end(obj, rf_pos)
+            val parsed = _parse_fraction_to_pct_bps(obj.slice(rf_pos, rend))
+            has_rem = parsed.0
+            rem_pct = parsed.1
+            rem_bps = parsed.2
+    QuotaBucketV1(
+        id: id_pair.0,
+        name: name_pair.0,
+        window: win_pair.0,
+        remaining_pct: rem_pct,
+        remaining_bps: rem_bps,
+        has_remaining: has_rem,
+        unlimited: unlimited,
+        reset_time_utc: reset_pair.0
+    )
+
+fn _parse_group_obj(obj: text) -> QuotaGroupV1:
+    val name_pair = _read_json_string_at(obj, "name", 0)
+    var buckets: [QuotaBucketV1] = []
+    val b_key = _find_after(obj, "\"buckets\":[")
+    if b_key >= 0:
+        val b_open = b_key - 1
+        val b_close = _extract_matching_bracket(obj, b_open)
+        if b_close > b_open:
+            var pos = b_open + 1
+            while pos < b_close:
+                val rel_obj = obj.slice(pos, b_close).find("{")
+                if rel_obj < 0:
+                    break
+                val obj_start = pos + rel_obj
+                val obj_end = _extract_matching_brace(obj, obj_start)
+                if obj_end < 0 or obj_end > b_close:
+                    break
+                buckets.push(_parse_bucket_obj(obj.slice(obj_start, obj_end + 1)))
+                pos = obj_end + 1
+    QuotaGroupV1(name: name_pair.0, buckets: buckets)
+
+pub fn agy_parse_usage_json_v1(raw_json: text, now_ms: i64) -> UsageObservationV1:
+    val trimmed = raw_json.trim()
+    if trimmed == "":
+        return usage_observation_unknown_v1("empty_usage_json", now_ms, "agy_usage_json")
+    if not trimmed.starts_with("{") or not trimmed.ends_with("}"):
+        return usage_observation_unknown_v1("malformed_usage_json", now_ms, "agy_usage_json")
+    val g_key = _find_after(trimmed, "\"groups\":[")
+    if g_key < 0:
+        return usage_observation_unknown_v1("missing_groups_field", now_ms, "agy_usage_json")
+    val g_open = g_key - 1
+    val g_close = _extract_matching_bracket(trimmed, g_open)
+    if g_close <= g_open:
+        return usage_observation_unknown_v1("malformed_groups_array", now_ms, "agy_usage_json")
+    var groups: [QuotaGroupV1] = []
+    var pos = g_open + 1
+    while pos < g_close:
+        val rel_obj = trimmed.slice(pos, g_close).find("{")
+        if rel_obj < 0:
+            break
+        val obj_start = pos + rel_obj
+        val obj_end = _extract_matching_brace(trimmed, obj_start)
+        if obj_end < 0 or obj_end > g_close:
+            return usage_observation_unknown_v1("malformed_group_object", now_ms, "agy_usage_json")
+        groups.push(_parse_group_obj(trimmed.slice(obj_start, obj_end + 1)))
+        pos = obj_end + 1
+    if groups.len() == 0:
+        return usage_observation_unknown_v1("empty_groups", now_ms, "agy_usage_json")
+    UsageObservationV1(
+        status: ObservationStatusV1.Observed,
+        groups: groups,
+        observed_at_utc_ms: now_ms,
+        source: "agy_usage_json",
+        unavailable_reason: ""
+    )
+
+pub fn agy_check_isolation_v1(
+    profile_id: text,
+    host: text,
+    isolation: LoginIsolationPolicyV1,
+    active_agy_entries: [(text, text, LoginIsolationPolicyV1)]
+) -> Result<(), text>:
+    if isolation == LoginIsolationPolicyV1.SharedUnknown:
+        return Err("identity-isolation-conflict:shared-unknown-namespace:" + profile_id)
+    for entry in active_agy_entries:
+        val other_id = entry.0
+        val other_host = entry.1
+        val other_iso = entry.2
+        if other_id == profile_id or other_host != host:
+            continue
+        if not login_isolation_is_strong_v1(isolation) or not login_isolation_is_strong_v1(other_iso):
+            return Err("identity-isolation-conflict:home-only-insufficient-for-keyring:" + profile_id + ":" + other_id)
+    Ok(())
+
+fn _norm_dir(p: text) -> text:
+    var out = p.trim().replace("\\", "/")
+    while out.ends_with("/") and out.byte_len() > 1:
+        out = out.slice(0, out.byte_len() - 1)
+    out
+
+pub fn agy_check_logout_scope_v1(
+    profile_id: text,
+    config_dir: text,
+    isolation: LoginIsolationPolicyV1,
+    host_home: text,
+    force_host_home: bool
+) -> Result<(), text>:
+    if isolation == LoginIsolationPolicyV1.SharedUnknown:
+        return Err("logout-refused-shared-unknown-scope:" + profile_id)
+    val norm_cfg = _norm_dir(config_dir)
+    val norm_home = _norm_dir(host_home)
+    if norm_home != "" and norm_cfg == norm_home and not force_host_home:
+        return Err("logout-refused-host-home:" + profile_id)
+    Ok(())
+
+export AgyStatusResultV1
+export agy_parse_login_status_v1, agy_parse_usage_json_v1
+export agy_check_isolation_v1, agy_check_logout_scope_v1

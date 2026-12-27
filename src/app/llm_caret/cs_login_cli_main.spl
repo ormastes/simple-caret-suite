@@ -1,0 +1,6 @@
+use std.nogc_sync_mut.sffi.cli_args.{get_cli_args}
+use app.llm_caret.login.cli.{cs_login_cli_run_v1}
+
+fn main() -> i64:
+    val args = get_cli_args()
+    cs_login_cli_run_v1(args)

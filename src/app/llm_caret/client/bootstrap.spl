@@ -1,0 +1,344 @@
+#![allow(primitive_api)] # Bootstrap state machine exposes ports, PIDs, lease counts, and timeouts
+# CS Client Local Service Bootstrap State Machine & Recovery Policy
+#
+# Implements `doc/05_design/llm_login_manager.md` §3 and P0.1:
+#   - Host resolution precedence: explicit host -> profile host -> local default.
+#   - Unavailable explicit remote target fails closed (exit 4); NEVER reroutes
+#     workspace or credentials locally.
+#   - Per-user single-flight startup lock: concurrent cold starts produce ONE
+#     daemon and share the readiness handshake.
+#   - Stale endpoint verification before cleanup; NEVER kills an incompatible
+#     service that has live sessions.
+#   - Five-minute (300000 ms) idle timeout after last lease; never kills while
+#     detached panes, active login attempts, or inference leases exist.
+
+use app.llm_caret.cs_client_hardening_v1.{cs_client_is_loopback_host_v1, cs_client_redact_secret_v1}
+
+pub val CS_BOOTSTRAP_IDLE_TIMEOUT_MS: i64 = 300000
+pub val CS_BOOTSTRAP_PROTOCOL_VERSION: i64 = 1
+
+pub struct LocalBootstrapConfigV1:
+    explicit_host: text = ""
+    profile_host: text = ""
+    local_host: text = "127.0.0.1"
+    local_port: i64 = 8317
+    protocol_version: i64 = 1
+    idle_timeout_ms: i64 = 300000
+
+pub struct LocalEndpointProbeV1:
+    reachable: bool
+    peer_owned: bool
+    protocol_version: i64
+    live_sessions: i64
+    pid: i64
+    stale_owner_verified: bool
+    error_detail: text = ""
+
+pub struct LocalBootstrapOutcomeV1:
+    exit_code: i64
+    target_host: text
+    action: text
+    spawned_new: bool
+    shared_existing: bool
+    cleanup_stale_pid: i64
+    detail: text
+
+pub fn cs_bootstrap_resolve_host_v1(explicit_host: text, profile_host: text) -> text:
+    val e = explicit_host.trim()
+    if e != "":
+        return e
+    val p = profile_host.trim()
+    if p != "":
+        return p
+    "local"
+
+pub fn cs_bootstrap_is_local_target_v1(target_host: text) -> bool:
+    val h = target_host.trim().lower()
+    h == "" or h == "local" or cs_client_is_loopback_host_v1(h)
+
+pub fn cs_bootstrap_plan_v1(
+    cfg: LocalBootstrapConfigV1,
+    probe: LocalEndpointProbeV1,
+    startup_lock_acquired: bool,
+    secret_to_redact: text = ""
+) -> LocalBootstrapOutcomeV1:
+    val target = cs_bootstrap_resolve_host_v1(cfg.explicit_host, cfg.profile_host)
+    if not cs_bootstrap_is_local_target_v1(target):
+        if not probe.reachable:
+            return LocalBootstrapOutcomeV1(
+                exit_code: 4,
+                target_host: target,
+                action: "refused_remote_unavailable_no_local_fallback",
+                spawned_new: false,
+                shared_existing: false,
+                cleanup_stale_pid: 0,
+                detail: cs_client_redact_secret_v1(probe.error_detail, secret_to_redact)
+            )
+        if probe.protocol_version != cfg.protocol_version:
+            return LocalBootstrapOutcomeV1(
+                exit_code: 4,
+                target_host: target,
+                action: "refused_remote_protocol_mismatch",
+                spawned_new: false,
+                shared_existing: false,
+                cleanup_stale_pid: 0,
+                detail: "protocol_version=" + probe.protocol_version.to_text()
+            )
+        return LocalBootstrapOutcomeV1(
+            exit_code: 0,
+            target_host: target,
+            action: "connected_remote",
+            spawned_new: false,
+            shared_existing: true,
+            cleanup_stale_pid: 0,
+            detail: "ok"
+        )
+
+    # Local target: verify peer ownership and protocol compatibility first.
+    if probe.reachable:
+        if not probe.peer_owned:
+            return LocalBootstrapOutcomeV1(
+                exit_code: 5,
+                target_host: target,
+                action: "refused_peer_ownership_mismatch",
+                spawned_new: false,
+                shared_existing: false,
+                cleanup_stale_pid: 0,
+                detail: "endpoint_not_owned_by_current_user"
+            )
+        if probe.protocol_version != cfg.protocol_version:
+            if probe.live_sessions > 0:
+                return LocalBootstrapOutcomeV1(
+                    exit_code: 4,
+                    target_host: target,
+                    action: "refused_incompatible_service_with_live_sessions",
+                    spawned_new: false,
+                    shared_existing: false,
+                    cleanup_stale_pid: 0,
+                    detail: "live_sessions=" + probe.live_sessions.to_text()
+                )
+            if not probe.stale_owner_verified:
+                return LocalBootstrapOutcomeV1(
+                    exit_code: 4,
+                    target_host: target,
+                    action: "refused_stale_owner_unverified",
+                    spawned_new: false,
+                    shared_existing: false,
+                    cleanup_stale_pid: 0,
+                    detail: "stale_owner_not_verified"
+                )
+            return LocalBootstrapOutcomeV1(
+                exit_code: 0,
+                target_host: target,
+                action: "replace_verified_stale_and_spawn",
+                spawned_new: startup_lock_acquired,
+                shared_existing: not startup_lock_acquired,
+                cleanup_stale_pid: probe.pid,
+                detail: "ok"
+            )
+        return LocalBootstrapOutcomeV1(
+            exit_code: 0,
+            target_host: target,
+            action: "reuse_local_service",
+            spawned_new: false,
+            shared_existing: true,
+            cleanup_stale_pid: 0,
+            detail: "ok"
+        )
+
+    # Not reachable: single-flight lock decides which caller spawns the daemon.
+    if startup_lock_acquired:
+        val cleanup = if probe.stale_owner_verified and probe.pid > 1: probe.pid else: 0
+        return LocalBootstrapOutcomeV1(
+            exit_code: 0,
+            target_host: target,
+            action: "spawn_local_service",
+            spawned_new: true,
+            shared_existing: false,
+            cleanup_stale_pid: cleanup,
+            detail: "ok"
+        )
+    LocalBootstrapOutcomeV1(
+        exit_code: 0,
+        target_host: target,
+        action: "wait_for_lock_holder_and_reuse",
+        spawned_new: false,
+        shared_existing: true,
+        cleanup_stale_pid: 0,
+        detail: "ok"
+    )
+
+pub fn cs_bootstrap_should_idle_exit_v1(
+    active_detached_panes: i64,
+    active_login_attempts: i64,
+    active_inference_leases: i64,
+    ms_since_last_lease: i64,
+    idle_timeout_ms: i64 = 300000
+) -> bool:
+    if active_detached_panes > 0 or active_login_attempts > 0 or active_inference_leases > 0:
+        return false
+    val threshold = if idle_timeout_ms > 0: idle_timeout_ms else: CS_BOOTSTRAP_IDLE_TIMEOUT_MS
+    ms_since_last_lease >= threshold
+
+# ---------------------------------------------------------------------------
+# Three Execution & Server Modes (`doc/05_design/llm_login_manager.md` §11)
+#   Mode 1 (DEFAULT): `direct_local`       - open local LLM CLI with no daemon
+#   Mode 2:           `specified_server`   - connect to specified CS/SCV daemon
+#   Mode 3:           `local_temp_daemon`  - single-flight hidden local temp daemon
+#                                            running the exact same pipeline as Mode 2
+# ---------------------------------------------------------------------------
+
+pub enum CsServerLaunchModeV1:
+    DirectLocalCli
+    SpecifiedDaemonServer
+    LocalHiddenTempDaemon
+
+pub struct CsServerModeInputsV1:
+    explicit_launch_mode: text = ""
+    direct_flag: bool = false
+    server_addr: text = ""
+    use_cs_server: bool = false
+    use_scv_server: bool = false
+    local_temp_server: bool = false
+    local_scv_temp_server: bool = false
+    cs_server_auto: bool = false
+    env_server_url: text = ""
+    env_scv_server_url: text = ""
+    env_server_enabled: bool = false
+    env_scv_server_enabled: bool = false
+    env_local_temp_server: bool = false
+    env_local_scv_temp_server: bool = false
+    default_local_port: i64 = 8317
+
+pub struct CsServerModePlanV1:
+    exit_code: i64
+    mode: CsServerLaunchModeV1
+    mode_name: text
+    uses_daemon: bool
+    uses_server_pipeline: bool
+    spawn_hidden_local_daemon: bool
+    allow_local_fallback: bool
+    endpoint: text
+    reason: text
+
+pub fn cs_server_mode_name_v1(m: CsServerLaunchModeV1) -> text:
+    match m:
+        case CsServerLaunchModeV1.DirectLocalCli: "direct_local"
+        case CsServerLaunchModeV1.SpecifiedDaemonServer: "specified_server"
+        case CsServerLaunchModeV1.LocalHiddenTempDaemon: "local_temp_daemon"
+
+pub fn cs_server_mode_resolve_v1(inp: CsServerModeInputsV1) -> CsServerModePlanV1:
+    val raw_mode = inp.explicit_launch_mode.trim().lower()
+    val valid_mode = raw_mode == "" or raw_mode == "direct" or raw_mode == "direct_local" or
+        raw_mode == "specified" or raw_mode == "specified_server" or
+        raw_mode == "local-temp" or raw_mode == "local_temp_daemon"
+    if not valid_mode:
+        return CsServerModePlanV1(
+            exit_code: 2,
+            mode: CsServerLaunchModeV1.DirectLocalCli,
+            mode_name: "direct_local",
+            uses_daemon: false,
+            uses_server_pipeline: false,
+            spawn_hidden_local_daemon: false,
+            allow_local_fallback: false,
+            endpoint: "",
+            reason: "invalid_launch_mode"
+        )
+
+    val port = if inp.default_local_port >= 1 and inp.default_local_port <= 65535:
+        inp.default_local_port
+    else:
+        8317
+    val local_ep = "http://127.0.0.1:" + port.to_text()
+
+    val want_direct = inp.direct_flag or raw_mode == "direct" or raw_mode == "direct_local"
+    val explicit_server_addr = inp.server_addr.trim()
+    val env_cs_url = inp.env_server_url.trim()
+    val env_scv_url = inp.env_scv_server_url.trim()
+    val has_server_url = explicit_server_addr != "" or env_cs_url != "" or env_scv_url != ""
+    val want_specified = raw_mode == "specified" or raw_mode == "specified_server" or
+        has_server_url or inp.use_cs_server or inp.use_scv_server or
+        inp.env_server_enabled or inp.env_scv_server_enabled
+    val want_local_temp = raw_mode == "local-temp" or raw_mode == "local_temp_daemon" or
+        inp.local_temp_server or inp.local_scv_temp_server or inp.cs_server_auto or
+        inp.env_local_temp_server or inp.env_local_scv_temp_server
+
+    if want_direct and (want_specified or want_local_temp):
+        return CsServerModePlanV1(
+            exit_code: 2,
+            mode: CsServerLaunchModeV1.DirectLocalCli,
+            mode_name: "direct_local",
+            uses_daemon: false,
+            uses_server_pipeline: false,
+            spawn_hidden_local_daemon: false,
+            allow_local_fallback: false,
+            endpoint: "",
+            reason: "conflicting_direct_and_server_flags"
+        )
+
+    if want_local_temp and (has_server_url or raw_mode == "specified" or raw_mode == "specified_server"):
+        return CsServerModePlanV1(
+            exit_code: 5,
+            mode: CsServerLaunchModeV1.SpecifiedDaemonServer,
+            mode_name: "specified_server",
+            uses_daemon: true,
+            uses_server_pipeline: true,
+            spawn_hidden_local_daemon: false,
+            allow_local_fallback: false,
+            endpoint: if explicit_server_addr != "": explicit_server_addr elif env_cs_url != "": env_cs_url else: env_scv_url,
+            reason: "conflicting_specified_and_local_temp_server"
+        )
+
+    if want_specified and not want_local_temp:
+        var ep = local_ep
+        if explicit_server_addr != "":
+            ep = explicit_server_addr
+        elif env_cs_url != "":
+            ep = env_cs_url
+        elif env_scv_url != "":
+            ep = env_scv_url
+        if not ep.starts_with("http://") and not ep.starts_with("https://"):
+            ep = "http://" + ep
+        return CsServerModePlanV1(
+            exit_code: 0,
+            mode: CsServerLaunchModeV1.SpecifiedDaemonServer,
+            mode_name: "specified_server",
+            uses_daemon: true,
+            uses_server_pipeline: true,
+            spawn_hidden_local_daemon: false,
+            allow_local_fallback: false,
+            endpoint: ep,
+            reason: if inp.use_scv_server or inp.env_scv_server_enabled or env_scv_url != "": "scv_specified_server" else: "cs_specified_server"
+        )
+
+    if want_local_temp:
+        return CsServerModePlanV1(
+            exit_code: 0,
+            mode: CsServerLaunchModeV1.LocalHiddenTempDaemon,
+            mode_name: "local_temp_daemon",
+            uses_daemon: true,
+            uses_server_pipeline: true,
+            spawn_hidden_local_daemon: true,
+            allow_local_fallback: false,
+            endpoint: local_ep,
+            reason: if inp.local_scv_temp_server or inp.env_local_scv_temp_server: "scv_local_temp_daemon" else: "cs_local_temp_daemon"
+        )
+
+    CsServerModePlanV1(
+        exit_code: 0,
+        mode: CsServerLaunchModeV1.DirectLocalCli,
+        mode_name: "direct_local",
+        uses_daemon: false,
+        uses_server_pipeline: false,
+        spawn_hidden_local_daemon: false,
+        allow_local_fallback: true,
+        endpoint: "",
+        reason: "default_direct_local_cli"
+    )
+
+export CS_BOOTSTRAP_IDLE_TIMEOUT_MS, CS_BOOTSTRAP_PROTOCOL_VERSION
+export LocalBootstrapConfigV1, LocalEndpointProbeV1, LocalBootstrapOutcomeV1
+export cs_bootstrap_resolve_host_v1, cs_bootstrap_is_local_target_v1
+export cs_bootstrap_plan_v1, cs_bootstrap_should_idle_exit_v1
+export CsServerLaunchModeV1, CsServerModeInputsV1, CsServerModePlanV1
+export cs_server_mode_name_v1, cs_server_mode_resolve_v1

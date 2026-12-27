@@ -1,0 +1,194 @@
+#![allow(primitive_api)] # Handoff manager exposes timestamps, PIDs, expiry windows, and flags
+# LLM Login Manager — Private PTY Handoff, Single-Writer Lease & Simple Browser View
+#
+# Implements `doc/05_design/llm_login_manager.md` §4, §6, and LLM-03:
+#   - At most one active login attempt per credential namespace.
+#   - Private PTY bound strictly to one owner client and attempt ID.
+#   - Authorization codes are single-use (never automatically replayed).
+#   - Disconnect, cancel, or timeout kills ONLY the owned login child PID and
+#     marks native status recheck required.
+#   - Public diagnostics NEVER contain private_auth_url or auth codes.
+#   - Simple Browser presents handoff/progress/cancellation UI while keeping
+#     Google OAuth credentials, MFA, and consent in a user-controlled external
+#     browser.
+
+use app.llm_caret.cs_client_hardening_v1.{cs_client_json_escape_v1, cs_client_ct_eq_v1}
+use app.llm_caret.login.provider.{LoginProviderKindV1, login_provider_name_v1}
+use app.llm_caret.login.observations.{login_redact_diagnostics_v1}
+
+pub struct LoginHandoffAttemptV1:
+    attempt_id: text
+    namespace_key: text
+    owner_client_id: text
+    provider: LoginProviderKindV1
+    headless: bool
+    state: text
+    private_auth_url: text
+    created_at_ms: i64
+    expires_at_ms: i64
+    active: bool
+    code_consumed: bool
+    child_pid: i64
+    recheck_native_status_required: bool = false
+
+pub struct HandoffCancelResultV1:
+    attempt_id: text
+    kill_pid: i64
+    recheck_native_status_required: bool
+
+pub struct LoginHandoffManagerV1:
+    attempts: [LoginHandoffAttemptV1]
+    next_id: i64 = 1
+
+    static fn new() -> LoginHandoffManagerV1:
+        LoginHandoffManagerV1(attempts: [], next_id: 1)
+
+    fn _find_index(self, attempt_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.attempts.len():
+            if self.attempts[i].attempt_id == attempt_id:
+                return i
+            i = i + 1
+        -1
+
+    fn find_attempt(self, attempt_id: text) -> LoginHandoffAttemptV1?:
+        val idx = self._find_index(attempt_id)
+        if idx < 0:
+            return None
+        Some(self.attempts[idx])
+
+    pub me begin_attempt(
+        namespace_key: text,
+        owner_client_id: text,
+        provider: LoginProviderKindV1,
+        headless: bool,
+        private_auth_url: text,
+        child_pid: i64,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> Result<LoginHandoffAttemptV1, text>:
+        if namespace_key.trim() == "" or owner_client_id.trim() == "":
+            return Err("handoff-invalid-owner-or-namespace")
+        # Exclusive login lease per credential namespace (§6).
+        for a in self.attempts:
+            if a.namespace_key == namespace_key and a.active and now_ms < a.expires_at_ms:
+                return Err("handoff-namespace-lease-busy:" + namespace_key)
+        val use_ttl = if ttl_ms > 0: ttl_ms else: 300000
+        val aid = "lh-" + self.next_id.to_text()
+        self.next_id = self.next_id + 1
+        val attempt = LoginHandoffAttemptV1(
+            attempt_id: aid,
+            namespace_key: namespace_key,
+            owner_client_id: owner_client_id,
+            provider: provider,
+            headless: headless,
+            state: "awaiting_user_browser",
+            private_auth_url: private_auth_url,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + use_ttl,
+            active: true,
+            code_consumed: false,
+            child_pid: child_pid,
+            recheck_native_status_required: false
+        )
+        self.attempts.push(attempt)
+        Ok(attempt)
+
+    pub fn read_private_url(self, attempt_id: text, client_id: text, now_ms: i64) -> Result<text, text>:
+        val idx = self._find_index(attempt_id)
+        if idx < 0:
+            return Err("handoff-attempt-not-found")
+        val a = self.attempts[idx]
+        if not cs_client_ct_eq_v1(a.owner_client_id, client_id):
+            return Err("handoff-writer-unauthorized")
+        if not a.active or now_ms >= a.expires_at_ms:
+            return Err("handoff-attempt-inactive-or-expired")
+        Ok(a.private_auth_url)
+
+    pub me write_code(
+        attempt_id: text,
+        client_id: text,
+        code: text,
+        now_ms: i64
+    ) -> Result<text, text>:
+        val idx = self._find_index(attempt_id)
+        if idx < 0:
+            return Err("handoff-attempt-not-found")
+        var a = self.attempts[idx]
+        if not cs_client_ct_eq_v1(a.owner_client_id, client_id):
+            return Err("handoff-writer-unauthorized")
+        if not a.active:
+            return Err("handoff-attempt-inactive")
+        if now_ms >= a.expires_at_ms:
+            a.active = false
+            a.state = "expired"
+            a.recheck_native_status_required = true
+            self.attempts[idx] = a
+            return Err("handoff-attempt-expired")
+        if a.code_consumed:
+            return Err("handoff-code-already-consumed")
+        if code.trim() == "":
+            return Err("handoff-empty-code")
+        # Mark consumed immediately so a code is never automatically replayed.
+        a.code_consumed = true
+        a.state = "verifying_status"
+        a.private_auth_url = ""
+        self.attempts[idx] = a
+        Ok("code_accepted")
+
+    pub me finish_attempt(attempt_id: text, client_id: text, verified: bool) -> Result<LoginHandoffAttemptV1, text>:
+        val idx = self._find_index(attempt_id)
+        if idx < 0:
+            return Err("handoff-attempt-not-found")
+        var a = self.attempts[idx]
+        if not cs_client_ct_eq_v1(a.owner_client_id, client_id):
+            return Err("handoff-writer-unauthorized")
+        a.active = false
+        a.private_auth_url = ""
+        a.state = if verified: "authenticated" else: "failed"
+        a.recheck_native_status_required = false
+        self.attempts[idx] = a
+        Ok(a)
+
+    pub me cancel_or_disconnect(attempt_id: text, client_id: text, reason: text) -> Result<HandoffCancelResultV1, text>:
+        val idx = self._find_index(attempt_id)
+        if idx < 0:
+            return Err("handoff-attempt-not-found")
+        var a = self.attempts[idx]
+        if not cs_client_ct_eq_v1(a.owner_client_id, client_id):
+            return Err("handoff-writer-unauthorized")
+        val kill_pid = if a.active and a.child_pid > 1: a.child_pid else: 0
+        a.active = false
+        a.private_auth_url = ""
+        a.state = if reason == "": "cancelled" else: login_redact_diagnostics_v1(reason, [])
+        a.recheck_native_status_required = true
+        self.attempts[idx] = a
+        Ok(HandoffCancelResultV1(
+            attempt_id: a.attempt_id,
+            kill_pid: kill_pid,
+            recheck_native_status_required: true
+        ))
+
+    pub fn format_public_diagnostic_json(self, attempt_id: text) -> Result<text, text>:
+        val idx = self._find_index(attempt_id)
+        if idx < 0:
+            return Err("handoff-attempt-not-found")
+        val a = self.attempts[idx]
+        # Never include private_auth_url or authorization codes in JSON diagnostics.
+        Ok("{\"attempt_id\":\"" + cs_client_json_escape_v1(a.attempt_id) +
+            "\",\"provider\":\"" + login_provider_name_v1(a.provider) +
+            "\",\"state\":\"" + cs_client_json_escape_v1(a.state) +
+            "\",\"active\":" + (if a.active: "true" else: "false") +
+            ",\"code_consumed\":" + (if a.code_consumed: "true" else: "false") +
+            ",\"recheck_native_status_required\":" + (if a.recheck_native_status_required: "true" else: "false") + "}")
+
+pub fn simple_browser_handoff_view_v1(attempt: LoginHandoffAttemptV1) -> text:
+    val prov = login_provider_name_v1(attempt.provider)
+    ("SimpleWebBrowser Handoff [" + attempt.attempt_id + "] provider=" + prov +
+        " state=" + attempt.state + "\n" +
+        "  note: Google credentials, MFA, and consent must be completed in a user-controlled external browser.\n" +
+        "  action: authorize in external browser, then paste returned code into the private login PTY (never shell history or logs).\n" +
+        "  cancel: close or cancel attempt " + attempt.attempt_id + " (owned login process only will be stopped).")
+
+export LoginHandoffAttemptV1, HandoffCancelResultV1, LoginHandoffManagerV1
+export simple_browser_handoff_view_v1

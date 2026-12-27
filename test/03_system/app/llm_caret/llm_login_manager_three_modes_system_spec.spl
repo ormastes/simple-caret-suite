@@ -1,0 +1,87 @@
+# System Test: Three Execution & Server Modes (`LLM-10`, `LLM-11`, `LLM-12`)
+#
+# Traceability:
+#   - `doc/05_design/llm_login_manager.md` §11
+#   - `doc/01_research/local/cs_three_mode_server_launch.md`
+#   - `doc/03_plan/sys_test/llm_login_manager.md`
+
+use app.llm_caret.client.bootstrap.{
+    CsServerLaunchModeV1,
+    CsServerModeInputsV1,
+    cs_server_mode_name_v1,
+    cs_server_mode_resolve_v1
+}
+
+describe "LLM Login Manager — Three Execution & Server Modes":
+    it "LLM-10: defaults to Mode 1 direct_local with zero daemon probes or spawns":
+        val plan = cs_server_mode_resolve_v1(CsServerModeInputsV1())
+        expect(plan.exit_code).to_equal(0)
+        expect(plan.mode_name).to_equal("direct_local")
+        expect(plan.uses_daemon).to_equal(false)
+        expect(plan.uses_server_pipeline).to_equal(false)
+        expect(plan.spawn_hidden_local_daemon).to_equal(false)
+        expect(plan.allow_local_fallback).to_equal(true)
+        expect(plan.endpoint).to_equal("")
+
+    it "LLM-10: explicit --direct or --launch-mode=direct resolves direct_local":
+        val p1 = cs_server_mode_resolve_v1(CsServerModeInputsV1(direct_flag: true))
+        val p2 = cs_server_mode_resolve_v1(CsServerModeInputsV1(explicit_launch_mode: "direct"))
+        expect(p1.exit_code).to_equal(0)
+        expect(p1.mode_name).to_equal("direct_local")
+        expect(p2.exit_code).to_equal(0)
+        expect(p2.mode_name).to_equal("direct_local")
+
+    it "LLM-11: --server, --use-cs-server, and --use-scv-server resolve Mode 2 specified_server fail-closed":
+        val p_srv = cs_server_mode_resolve_v1(CsServerModeInputsV1(server_addr: "127.0.0.1:8317"))
+        expect(p_srv.exit_code).to_equal(0)
+        expect(p_srv.mode_name).to_equal("specified_server")
+        expect(p_srv.uses_daemon).to_equal(true)
+        expect(p_srv.uses_server_pipeline).to_equal(true)
+        expect(p_srv.spawn_hidden_local_daemon).to_equal(false)
+        expect(p_srv.allow_local_fallback).to_equal(false)
+        expect(p_srv.endpoint).to_equal("http://127.0.0.1:8317")
+
+        val p_scv = cs_server_mode_resolve_v1(CsServerModeInputsV1(use_scv_server: true, default_local_port: 18317))
+        expect(p_scv.exit_code).to_equal(0)
+        expect(p_scv.mode_name).to_equal("specified_server")
+        expect(p_scv.endpoint).to_equal("http://127.0.0.1:18317")
+        expect(p_scv.reason).to_equal("scv_specified_server")
+
+        val p_env = cs_server_mode_resolve_v1(CsServerModeInputsV1(env_scv_server_url: "https://scv.internal:8443"))
+        expect(p_env.exit_code).to_equal(0)
+        expect(p_env.mode_name).to_equal("specified_server")
+        expect(p_env.endpoint).to_equal("https://scv.internal:8443")
+
+    it "LLM-11: rejects invalid launch mode and conflicting direct/server/temp flags":
+        val bad = cs_server_mode_resolve_v1(CsServerModeInputsV1(explicit_launch_mode: "bogus"))
+        expect(bad.exit_code).to_equal(2)
+        expect(bad.reason).to_equal("invalid_launch_mode")
+
+        val c_dir = cs_server_mode_resolve_v1(CsServerModeInputsV1(direct_flag: true, use_scv_server: true))
+        expect(c_dir.exit_code).to_equal(2)
+        expect(c_dir.reason).to_equal("conflicting_direct_and_server_flags")
+
+        val c_tmp = cs_server_mode_resolve_v1(CsServerModeInputsV1(server_addr: "127.0.0.1:8317", local_scv_temp_server: true))
+        expect(c_tmp.exit_code).to_equal(5)
+        expect(c_tmp.reason).to_equal("conflicting_specified_and_local_temp_server")
+
+    it "LLM-12: local temp server flags and env vars resolve Mode 3 with Mode 2 pipeline parity":
+        val p_scv = cs_server_mode_resolve_v1(CsServerModeInputsV1(local_scv_temp_server: true, default_local_port: 18318))
+        expect(p_scv.exit_code).to_equal(0)
+        expect(p_scv.mode_name).to_equal("local_temp_daemon")
+        expect(p_scv.uses_daemon).to_equal(true)
+        expect(p_scv.uses_server_pipeline).to_equal(true)
+        expect(p_scv.spawn_hidden_local_daemon).to_equal(true)
+        expect(p_scv.allow_local_fallback).to_equal(false)
+        expect(p_scv.endpoint).to_equal("http://127.0.0.1:18318")
+        expect(p_scv.reason).to_equal("scv_local_temp_daemon")
+
+        val p_auto = cs_server_mode_resolve_v1(CsServerModeInputsV1(cs_server_auto: true))
+        expect(p_auto.exit_code).to_equal(0)
+        expect(p_auto.mode_name).to_equal("local_temp_daemon")
+        expect(p_auto.spawn_hidden_local_daemon).to_equal(true)
+        expect(cs_server_mode_name_v1(p_auto.mode)).to_equal("local_temp_daemon")
+
+        val p_env = cs_server_mode_resolve_v1(CsServerModeInputsV1(env_local_scv_temp_server: true))
+        expect(p_env.exit_code).to_equal(0)
+        expect(p_env.mode_name).to_equal("local_temp_daemon")

@@ -1,0 +1,215 @@
+#![allow(primitive_api)] # Observations expose UTC timestamps, bps fractions, generations, and flags
+# LLM Login Manager — Evidence, Provenance, Quota Buckets & Strict Redaction
+#
+# Pure-leaf module implementing `doc/05_design/llm_login_manager.md` §1, §2, §6,
+# LLM-03, and LLM-05:
+#   - Represents auth, identity, entitlement, usage, runtime readiness, and pane
+#     state independently with explicit provenance (Observed, UserDeclared,
+#     Unknown, Stale, Inapplicable).
+#   - Missing, unlimited, or malformed quota fields NEVER coerce to 0 remaining.
+#   - Redacts live OAuth URLs, codes, state, code_challenge, and Bearer tokens
+#     so they NEVER appear in JSON diagnostics or logs.
+
+use app.llm_caret.cs_client_hardening_v1.{cs_client_json_escape_v1, cs_client_redact_secret_v1}
+
+pub enum ObservationStatusV1:
+    Observed
+    UserDeclared
+    Unknown
+    Stale
+    Inapplicable
+
+pub struct QuotaBucketV1:
+    id: text
+    name: text
+    window: text
+    remaining_pct: i64 = -1
+    remaining_bps: i64 = -1
+    has_remaining: bool = false
+    unlimited: bool = false
+    reset_time_utc: text = ""
+
+pub struct QuotaGroupV1:
+    name: text
+    buckets: [QuotaBucketV1]
+
+pub struct UsageObservationV1:
+    status: ObservationStatusV1
+    groups: [QuotaGroupV1]
+    observed_at_utc_ms: i64
+    source: text
+    unavailable_reason: text
+
+pub struct LoginObservationV1:
+    auth_state: text
+    auth_status: ObservationStatusV1
+    identity: text
+    identity_status: ObservationStatusV1
+    entitlement: text
+    entitlement_status: ObservationStatusV1
+    usage: UsageObservationV1
+    runtime_readiness: text
+    runtime_status: ObservationStatusV1
+    pane_state: text
+    observed_at_utc_ms: i64
+    source: text
+    process_generation: i64 = 0
+
+pub fn observation_status_name_v1(s: ObservationStatusV1) -> text:
+    match s:
+        case ObservationStatusV1.Observed: "observed"
+        case ObservationStatusV1.UserDeclared: "user_declared"
+        case ObservationStatusV1.Unknown: "unknown"
+        case ObservationStatusV1.Stale: "stale"
+        case ObservationStatusV1.Inapplicable: "inapplicable"
+
+pub fn usage_observation_unknown_v1(reason: text, now_ms: i64, source: text) -> UsageObservationV1:
+    UsageObservationV1(
+        status: ObservationStatusV1.Unknown,
+        groups: [],
+        observed_at_utc_ms: now_ms,
+        source: source,
+        unavailable_reason: reason
+    )
+
+pub fn usage_observation_inapplicable_v1(reason: text, now_ms: i64) -> UsageObservationV1:
+    UsageObservationV1(
+        status: ObservationStatusV1.Inapplicable,
+        groups: [],
+        observed_at_utc_ms: now_ms,
+        source: "policy",
+        unavailable_reason: reason
+    )
+
+pub fn login_observation_unknown_v1(now_ms: i64, source: text) -> LoginObservationV1:
+    LoginObservationV1(
+        auth_state: "unknown",
+        auth_status: ObservationStatusV1.Unknown,
+        identity: "",
+        identity_status: ObservationStatusV1.Unknown,
+        entitlement: "",
+        entitlement_status: ObservationStatusV1.Unknown,
+        usage: usage_observation_unknown_v1("not_observed", now_ms, source),
+        runtime_readiness: "unknown",
+        runtime_status: ObservationStatusV1.Unknown,
+        pane_state: "none",
+        observed_at_utc_ms: now_ms,
+        source: source,
+        process_generation: 0
+    )
+
+fn _is_url_stop_byte(b: i64) -> bool:
+    (b <= 32 or b == 127 or b == 34 or b == 39 or b == 60 or b == 62 or
+        b == 41 or b == 93 or b == 44 or b == 59)
+
+fn _is_kv_stop_byte(b: i64) -> bool:
+    (b <= 32 or b == 127 or b == 34 or b == 39 or b == 38 or b == 44 or
+        b == 59 or b == 125 or b == 93 or b == 41)
+
+fn _redact_url_prefix(input: text, prefix: text, replacement: text) -> text:
+    val n = input.byte_len()
+    val plen = prefix.byte_len()
+    if n < plen:
+        return input
+    var out = ""
+    var copy_start: i64 = 0
+    var i: i64 = 0
+    val p0 = prefix.byte_at(0) as i64
+    while i + plen <= n:
+        val b = input.byte_at(i) as i64
+        if (b == p0 or b == p0 - 32 or b == p0 + 32) and input.slice(i, i + plen).lower() == prefix:
+            if i > copy_start:
+                out = out + input.slice(copy_start, i)
+            out = out + replacement
+            i = i + plen
+            while i < n and not _is_url_stop_byte(input.byte_at(i) as i64):
+                i = i + 1
+            copy_start = i
+            continue
+        i = i + 1
+    if copy_start == 0:
+        return input
+    if copy_start < n:
+        out = out + input.slice(copy_start, n)
+    out
+
+fn _redact_param_prefix(input: text, prefix: text) -> text:
+    val n = input.byte_len()
+    val plen = prefix.byte_len()
+    if n < plen:
+        return input
+    var out = ""
+    var copy_start: i64 = 0
+    var i: i64 = 0
+    while i + plen <= n:
+        val w = input.slice(i, i + plen).lower()
+        if w == prefix:
+            if i > copy_start:
+                out = out + input.slice(copy_start, i)
+            out = out + input.slice(i, i + plen) + "[REDACTED]"
+            i = i + plen
+            while i < n and not _is_kv_stop_byte(input.byte_at(i) as i64):
+                i = i + 1
+            copy_start = i
+            continue
+        i = i + 1
+    if copy_start == 0:
+        return input
+    if copy_start < n:
+        out = out + input.slice(copy_start, n)
+    out
+
+pub fn login_redact_diagnostics_v1(raw: text, secrets: [text]) -> text:
+    var out = raw
+    for s in secrets:
+        val clean = s.trim()
+        if clean.byte_len() >= 4:
+            out = out.replace(clean, "[REDACTED]")
+    out = _redact_url_prefix(out, "https://accounts.google.com/", "[OAUTH_URL_REDACTED]")
+    out = _redact_url_prefix(out, "https://oauth2.googleapis.com/", "[OAUTH_URL_REDACTED]")
+    out = _redact_url_prefix(out, "https://antigravity.google/oauth-callback", "[OAUTH_CALLBACK_REDACTED]")
+    out = _redact_url_prefix(out, "https://auth.openai.com/", "[OAUTH_URL_REDACTED]")
+    out = _redact_url_prefix(out, "https://claude.ai/oauth", "[OAUTH_URL_REDACTED]")
+    out = _redact_param_prefix(out, "code_challenge=")
+    out = _redact_param_prefix(out, "code_verifier=")
+    out = _redact_param_prefix(out, "access_token=")
+    out = _redact_param_prefix(out, "refresh_token=")
+    out = _redact_param_prefix(out, "id_token=")
+    out = _redact_param_prefix(out, "state=")
+    out = _redact_param_prefix(out, "code=")
+    cs_client_redact_secret_v1(out, "")
+
+pub fn quota_bucket_json_v1(b: QuotaBucketV1) -> text:
+    var rem_json = "null"
+    if b.unlimited:
+        rem_json = "\"unlimited\""
+    elif b.has_remaining:
+        rem_json = b.remaining_pct.to_text()
+    var reset_json = "null"
+    if b.reset_time_utc != "":
+        reset_json = "\"" + cs_client_json_escape_v1(b.reset_time_utc) + "\""
+    ("{\"id\":\"" + cs_client_json_escape_v1(b.id) +
+        "\",\"name\":\"" + cs_client_json_escape_v1(b.name) +
+        "\",\"window\":\"" + cs_client_json_escape_v1(b.window) +
+        "\",\"remaining_pct\":" + rem_json +
+        ",\"unlimited\":" + (if b.unlimited: "true" else: "false") +
+        ",\"reset_time_utc\":" + reset_json + "}")
+
+pub fn usage_observation_json_v1(u: UsageObservationV1) -> text:
+    var groups_json: [text] = []
+    for g in u.groups:
+        var buckets_json: [text] = []
+        for b in g.buckets:
+            buckets_json.push(quota_bucket_json_v1(b))
+        groups_json.push("{\"name\":\"" + cs_client_json_escape_v1(g.name) +
+            "\",\"buckets\":[" + buckets_json.join(",") + "]}")
+    ("{\"status\":\"" + observation_status_name_v1(u.status) +
+        "\",\"observed_at_utc_ms\":" + u.observed_at_utc_ms.to_text() +
+        ",\"source\":\"" + cs_client_json_escape_v1(u.source) +
+        "\",\"unavailable_reason\":\"" + cs_client_json_escape_v1(u.unavailable_reason) +
+        "\",\"groups\":[" + groups_json.join(",") + "]}")
+
+export ObservationStatusV1, QuotaBucketV1, QuotaGroupV1, UsageObservationV1, LoginObservationV1
+export observation_status_name_v1, usage_observation_unknown_v1, usage_observation_inapplicable_v1
+export login_observation_unknown_v1, login_redact_diagnostics_v1
+export quota_bucket_json_v1, usage_observation_json_v1
