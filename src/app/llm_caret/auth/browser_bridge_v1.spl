@@ -242,13 +242,20 @@ pub fn browser_launch_plan_with_binary_v1(
                 error: "",
             )
         case LoginBrowserBackendV1.SimpleWebBrowser:
-            val hw_note = "Note: SimpleWebBrowser does not support Google OAuth or WebAuthn/FIDO2 hardware security keys; use IsolatedCommonBrowser or SystemDefault when required."
-            if not has_display:
-                return _relay_result(url, "No graphical display detected for SimpleWebBrowser. " + hw_note)
+            val hw_note = "Note: SimpleWebBrowser presents handoff, progress, and cancellation UI only. Google OAuth credentials, MFA, and WebAuthn/FIDO2 consent must be completed in a user-controlled external browser."
             val fallback_bin_note = if browser_binary != "":
                 "Fallback common browser available at: " + browser_binary + "\n"
             else:
                 ""
+            if not has_display:
+                return BrowserLaunchResultV1(
+                    launched: false,
+                    backend_used: LoginBrowserBackendV1.SimpleWebBrowser,
+                    argv: ["simple", "browser", "--url", url],
+                    display_message: "SimpleWebBrowser headless handoff UI:\n  " + link + "\n" + hw_note,
+                    fallback_instructions: hw_note + "\n" + fallback_bin_note + "External browser URL:\n  " + url,
+                    error: "",
+                )
             return BrowserLaunchResultV1(
                 launched: false,
                 backend_used: LoginBrowserBackendV1.SimpleWebBrowser,

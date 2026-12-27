@@ -1,0 +1,299 @@
+#![allow(primitive_api)] # Provider capability flags and version checks use booleans and strings
+# LLM Login Manager — Typed Provider Capabilities, Env Override Filter & Version Gate
+#
+# Implements `doc/05_design/llm_login_manager.md` §2, LLM-02, and LLM-05 across
+# all 6 providers: agy, codex, claude, kimi, gemini, and slang.
+
+pub enum LoginProviderKindV1:
+    Agy
+    Codex
+    Claude
+    Kimi
+    Gemini
+    Slang
+
+pub enum LoginAuthModeV1:
+    Native
+    ApiKey
+    HostPolicy
+    EnterpriseAdc
+
+pub enum LoginIsolationPolicyV1:
+    NativeSingle
+    Worker
+    Container
+    DedicatedUser
+    SharedUnknown
+
+pub struct ProviderCapabilityV1:
+    provider: LoginProviderKindV1
+    program: text
+    min_version: text
+    supports_status_cmd: bool
+    supports_usage_json: bool
+    supports_no_browser_login: bool
+    supports_device_code: bool
+    supports_logout: bool
+    uses_host_keyring_risk: bool
+    slash_commands_supported: bool
+    forbidden_override_env_vars: [text]
+    consumer_oauth: bool
+
+pub fn login_provider_name_v1(kind: LoginProviderKindV1) -> text:
+    match kind:
+        case LoginProviderKindV1.Agy: "agy"
+        case LoginProviderKindV1.Codex: "codex"
+        case LoginProviderKindV1.Claude: "claude"
+        case LoginProviderKindV1.Kimi: "kimi"
+        case LoginProviderKindV1.Gemini: "gemini"
+        case LoginProviderKindV1.Slang: "slang"
+
+pub fn login_provider_from_name_v1(name: text) -> Result<LoginProviderKindV1, text>:
+    match name.trim().lower():
+        case "agy": Ok(LoginProviderKindV1.Agy)
+        case "antigravity": Ok(LoginProviderKindV1.Agy)
+        case "codex": Ok(LoginProviderKindV1.Codex)
+        case "claude": Ok(LoginProviderKindV1.Claude)
+        case "kimi": Ok(LoginProviderKindV1.Kimi)
+        case "gemini": Ok(LoginProviderKindV1.Gemini)
+        case "slang": Ok(LoginProviderKindV1.Slang)
+        case _: Err("unsupported-provider:" + name)
+
+pub fn login_auth_mode_name_v1(mode: LoginAuthModeV1) -> text:
+    match mode:
+        case LoginAuthModeV1.Native: "native"
+        case LoginAuthModeV1.ApiKey: "api_key"
+        case LoginAuthModeV1.HostPolicy: "host_policy"
+        case LoginAuthModeV1.EnterpriseAdc: "enterprise_adc"
+
+pub fn login_auth_mode_from_name_v1(name: text) -> Result<LoginAuthModeV1, text>:
+    match name.trim().lower():
+        case "native": Ok(LoginAuthModeV1.Native)
+        case "browser": Ok(LoginAuthModeV1.Native)
+        case "subscription": Ok(LoginAuthModeV1.Native)
+        case "api_key": Ok(LoginAuthModeV1.ApiKey)
+        case "api-key": Ok(LoginAuthModeV1.ApiKey)
+        case "host_policy": Ok(LoginAuthModeV1.HostPolicy)
+        case "host-policy": Ok(LoginAuthModeV1.HostPolicy)
+        case "enterprise_adc": Ok(LoginAuthModeV1.EnterpriseAdc)
+        case "adc": Ok(LoginAuthModeV1.EnterpriseAdc)
+        case _: Err("invalid-auth-mode:" + name)
+
+pub fn login_isolation_name_v1(pol: LoginIsolationPolicyV1) -> text:
+    match pol:
+        case LoginIsolationPolicyV1.NativeSingle: "native_single"
+        case LoginIsolationPolicyV1.Worker: "worker"
+        case LoginIsolationPolicyV1.Container: "container"
+        case LoginIsolationPolicyV1.DedicatedUser: "dedicated_user"
+        case LoginIsolationPolicyV1.SharedUnknown: "shared_unknown"
+
+pub fn login_isolation_from_name_v1(name: text) -> Result<LoginIsolationPolicyV1, text>:
+    match name.trim().lower():
+        case "native": Ok(LoginIsolationPolicyV1.NativeSingle)
+        case "native_single": Ok(LoginIsolationPolicyV1.NativeSingle)
+        case "worker": Ok(LoginIsolationPolicyV1.Worker)
+        case "container": Ok(LoginIsolationPolicyV1.Container)
+        case "dedicated_user": Ok(LoginIsolationPolicyV1.DedicatedUser)
+        case "shared_unknown": Ok(LoginIsolationPolicyV1.SharedUnknown)
+        case _: Err("invalid-isolation-policy:" + name)
+
+pub fn login_isolation_is_strong_v1(pol: LoginIsolationPolicyV1) -> bool:
+    (pol == LoginIsolationPolicyV1.Worker or
+        pol == LoginIsolationPolicyV1.Container or
+        pol == LoginIsolationPolicyV1.DedicatedUser)
+
+pub fn login_provider_capabilities_v1(kind: LoginProviderKindV1) -> ProviderCapabilityV1:
+    match kind:
+        case LoginProviderKindV1.Agy:
+            ProviderCapabilityV1(
+                provider: kind,
+                program: "agy",
+                min_version: "1.0.0",
+                supports_status_cmd: true,
+                supports_usage_json: true,
+                supports_no_browser_login: true,
+                supports_device_code: false,
+                supports_logout: true,
+                uses_host_keyring_risk: true,
+                slash_commands_supported: false,
+                forbidden_override_env_vars: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
+                consumer_oauth: true
+            )
+        case LoginProviderKindV1.Codex:
+            ProviderCapabilityV1(
+                provider: kind,
+                program: "codex",
+                min_version: "0.100.0",
+                supports_status_cmd: true,
+                supports_usage_json: false,
+                supports_no_browser_login: false,
+                supports_device_code: true,
+                supports_logout: true,
+                uses_host_keyring_risk: false,
+                slash_commands_supported: false,
+                forbidden_override_env_vars: ["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+                consumer_oauth: true
+            )
+        case LoginProviderKindV1.Claude:
+            ProviderCapabilityV1(
+                provider: kind,
+                program: "claude",
+                min_version: "2.0.0",
+                supports_status_cmd: true,
+                supports_usage_json: false,
+                supports_no_browser_login: false,
+                supports_device_code: false,
+                supports_logout: true,
+                uses_host_keyring_risk: true,
+                slash_commands_supported: false,
+                forbidden_override_env_vars: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+                consumer_oauth: true
+            )
+        case LoginProviderKindV1.Kimi:
+            ProviderCapabilityV1(
+                provider: kind,
+                program: "kimi",
+                min_version: "0.1.0",
+                supports_status_cmd: true,
+                supports_usage_json: false,
+                supports_no_browser_login: false,
+                supports_device_code: true,
+                supports_logout: false,
+                uses_host_keyring_risk: false,
+                slash_commands_supported: true,
+                forbidden_override_env_vars: ["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+                consumer_oauth: true
+            )
+        case LoginProviderKindV1.Gemini:
+            ProviderCapabilityV1(
+                provider: kind,
+                program: "gemini",
+                min_version: "0.1.0",
+                supports_status_cmd: false,
+                supports_usage_json: false,
+                supports_no_browser_login: false,
+                supports_device_code: false,
+                supports_logout: false,
+                uses_host_keyring_risk: true,
+                slash_commands_supported: false,
+                forbidden_override_env_vars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                consumer_oauth: false
+            )
+        case LoginProviderKindV1.Slang:
+            ProviderCapabilityV1(
+                provider: kind,
+                program: "slang",
+                min_version: "0.1.0",
+                supports_status_cmd: true,
+                supports_usage_json: false,
+                supports_no_browser_login: false,
+                supports_device_code: false,
+                supports_logout: false,
+                uses_host_keyring_risk: false,
+                slash_commands_supported: false,
+                forbidden_override_env_vars: [],
+                consumer_oauth: false
+            )
+
+pub fn login_filter_override_env_v1(
+    kind: LoginProviderKindV1,
+    mode: LoginAuthModeV1,
+    inherited_env: [text]
+) -> ([text], [text]):
+    val caps = login_provider_capabilities_v1(kind)
+    var filtered: [text] = []
+    var conflicts: [text] = []
+    val check_overrides = (mode == LoginAuthModeV1.Native)
+    for entry in inherited_env:
+        val eq = entry.find("=")
+        if eq <= 0:
+            continue
+        val key = entry.slice(0, eq).trim()
+        val val_part = entry.slice(eq + 1, entry.byte_len())
+        if check_overrides and caps.forbidden_override_env_vars.contains(key) and val_part != "":
+            conflicts.push(key)
+        else:
+            filtered.push(entry)
+    (filtered, conflicts)
+
+fn _parse_semver_triplet(raw: text) -> Result<(i64, i64, i64), text>:
+    var digits_start: i64 = -1
+    var i: i64 = 0
+    while i < raw.byte_len():
+        val b = raw.byte_at(i) as i64
+        if b >= 48 and b <= 57:
+            digits_start = i
+            break
+        i = i + 1
+    if digits_start < 0:
+        return Err("version-unparseable")
+    var parts: [i64] = []
+    var cur: i64 = 0
+    var saw = false
+    var j = digits_start
+    while j < raw.byte_len():
+        val b = raw.byte_at(j) as i64
+        if b >= 48 and b <= 57:
+            cur = cur * 10 + (b - 48)
+            saw = true
+        elif b == 46:
+            if not saw:
+                break
+            parts.push(cur)
+            cur = 0
+            saw = false
+            if parts.len() == 2:
+                j = j + 1
+                while j < raw.byte_len():
+                    val pb = raw.byte_at(j) as i64
+                    if pb >= 48 and pb <= 57:
+                        cur = cur * 10 + (pb - 48)
+                        saw = true
+                        j = j + 1
+                    else:
+                        break
+                break
+        else:
+            break
+        j = j + 1
+    if saw:
+        parts.push(cur)
+    if parts.len() == 0:
+        return Err("version-unparseable")
+    val maj = parts[0]
+    val min_v = if parts.len() > 1: parts[1] else: 0
+    val pat = if parts.len() > 2: parts[2] else: 0
+    Ok((maj, min_v, pat))
+
+fn _ver_lt(a: (i64, i64, i64), b: (i64, i64, i64)) -> bool:
+    if a.0 != b.0: return a.0 < b.0
+    if a.1 != b.1: return a.1 < b.1
+    a.2 < b.2
+
+pub fn login_check_cli_version_v1(kind: LoginProviderKindV1, observed_version: text) -> Result<bool, text>:
+    val caps = login_provider_capabilities_v1(kind)
+    val obs = match _parse_semver_triplet(observed_version):
+        case Ok(v): v
+        case Err(_): return Err("unsupported-cli-version:unparseable:" + caps.program)
+    val min_v = match _parse_semver_triplet(caps.min_version):
+        case Ok(v): v
+        case Err(_): (0, 0, 0)
+    if _ver_lt(obs, min_v):
+        return Err("unsupported-cli-version:too-old:" + caps.program + ":" + observed_version.trim())
+    Ok(true)
+
+pub fn login_slash_command_safe_v1(kind: LoginProviderKindV1, command_text: text, version_ok: bool) -> Result<text, text>:
+    val clean = command_text.trim()
+    if not clean.starts_with("/"):
+        return Ok(clean)
+    val caps = login_provider_capabilities_v1(kind)
+    if not version_ok or not caps.slash_commands_supported:
+        return Err("slash-command-unsupported-do-not-send-as-prompt:" + caps.program)
+    Ok(clean)
+
+export LoginProviderKindV1, LoginAuthModeV1, LoginIsolationPolicyV1, ProviderCapabilityV1
+export login_provider_name_v1, login_provider_from_name_v1
+export login_auth_mode_name_v1, login_auth_mode_from_name_v1
+export login_isolation_name_v1, login_isolation_from_name_v1, login_isolation_is_strong_v1
+export login_provider_capabilities_v1, login_filter_override_env_v1
+export login_check_cli_version_v1, login_slash_command_safe_v1

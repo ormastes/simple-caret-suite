@@ -1,0 +1,939 @@
+#![allow(primitive_api)] # Live CLI adapter exposes exit codes, ports, timestamps, and flags
+# LLM Login Manager — Live OS CLI Adapter (`cs-login`)
+#
+# Uses ONLY lightweight `std.nogc_sync_mut.*` imports (mirroring
+# `cs_container_image_gc_v1.spl`) so `cs-login` compiles natively fast and
+# under 1 GiB RSS while driving real `simple-cs-server`, `agy`, and `tmux`
+# panes on Linux hosts. Zero raw `rt_env_get`/`rt_process_run`, zero secret
+# leakage, zero host-$HOME logout without explicit `--force-host-home`.
+
+use std.nogc_sync_mut.env.variables.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_read_text, file_atomic_write, file_remove}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{process_run_timeout, dir_exists}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use app.llm_caret.client.bootstrap.{
+    CsServerLaunchModeV1,
+    CsServerModeInputsV1,
+    CsServerModePlanV1,
+    cs_server_mode_resolve_v1
+}
+use app.llm_caret.login.tui.{cs_login_tui_run_v1}
+use app.llm_caret.cs_client_hardening_v1.{
+    cs_client_is_loopback_host_v1,
+    cs_client_parse_http_status_v1,
+    cs_client_validate_cli_exe_v1,
+    cs_client_validate_env_pairs_v1,
+    cs_client_json_escape_v1
+}
+use app.llm_caret.login.observations.{
+    ObservationStatusV1,
+    LoginObservationV1,
+    login_observation_unknown_v1,
+    login_redact_diagnostics_v1,
+    usage_observation_json_v1,
+    observation_status_name_v1
+}
+use app.llm_caret.login.provider.{
+    LoginProviderKindV1,
+    LoginAuthModeV1,
+    LoginIsolationPolicyV1,
+    login_provider_name_v1,
+    login_provider_from_name_v1,
+    login_auth_mode_from_name_v1,
+    login_isolation_from_name_v1,
+    login_isolation_name_v1,
+    login_provider_capabilities_v1
+}
+use app.llm_caret.login.agy.{
+    agy_parse_login_status_v1,
+    agy_parse_usage_json_v1,
+    agy_check_logout_scope_v1
+}
+use app.llm_caret.login.handoff.{
+    LoginHandoffAttemptV1,
+    simple_browser_handoff_view_v1
+}
+use app.llm_caret.login.manager.{
+    LOGIN_EXIT_OK,
+    LOGIN_EXIT_MISSING_CONFIG,
+    LOGIN_EXIT_AUTH_REQUIRED,
+    LOGIN_EXIT_SERVICE_UNAVAILABLE,
+    LOGIN_EXIT_IDENTITY_CONFLICT,
+    LOGIN_EXIT_UNSUPPORTED_CAPABILITY,
+    LoginOperatingModeV1,
+    LoginProfileV1,
+    LlmLoginManagerV1,
+    login_profiles_encode_sdn_v1,
+    login_profiles_decode_sdn_v1
+}
+
+fn _env_or(key: text, fallback: text) -> text:
+    val v = env_get(key)
+    if v == "": fallback else: v
+
+fn _now_ms() -> i64:
+    val u = time_now_unix_micros()
+    if u > 0: u / 1000 else: 1000
+
+fn _flag_value(args: [text], flag: text, fallback: text) -> text:
+    var i: i64 = 0
+    val eq_prefix = flag + "="
+    while i < args.len():
+        val a = args[i]
+        if a == flag and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with(eq_prefix):
+            return a.slice(eq_prefix.byte_len(), a.byte_len())
+        i = i + 1
+    fallback
+
+fn _has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
+fn _store_path() -> text:
+    val explicit = env_get("CARET_LOGIN_STORE_PATH")
+    if explicit != "":
+        return explicit
+    val home = env_get("HOME")
+    if home != "":
+        return home + "/.caret/login_profiles.sdn"
+    ".caret/login_profiles.sdn"
+
+fn _parent_dir(path: text) -> text:
+    val slash = path.last_index_of("/") ?? -1
+    if slash <= 0:
+        return ""
+    path.slice(0, slash)
+
+fn _load_manager() -> Result<LlmLoginManagerV1, text>:
+    var mgr = LlmLoginManagerV1.new()
+    val sp = _store_path()
+    if not file_exists(sp):
+        return Ok(mgr)
+    val raw = file_read_text(sp)
+    val profiles = login_profiles_decode_sdn_v1(raw)?
+    for p in profiles:
+        val _a = mgr.add_profile(p)
+    Ok(mgr)
+
+fn _save_manager(mgr: LlmLoginManagerV1) -> Result<(), text>:
+    val sp = _store_path()
+    val parent = _parent_dir(sp)
+    if parent != "" and not dir_exists(parent):
+        val _mk = dir_create_all(parent)
+    val enc = login_profiles_encode_sdn_v1(mgr.profiles)
+    if not file_atomic_write(sp, enc):
+        return Err("login-store-save-failed:" + sp)
+    val _ch = process_run_timeout("chmod", ["600", sp], 5000)
+    Ok(())
+
+fn _default_state_dir() -> text:
+    val xdg = env_get("XDG_STATE_HOME")
+    if xdg != "":
+        return xdg + "/cs-local-server"
+    _env_or("HOME", "/tmp") + "/.local/state/cs-local-server"
+
+fn _parse_port(raw: text, fallback: i64) -> i64:
+    val p = raw.trim().to_int() ?? -1
+    if p >= 1 and p <= 65535: p else: fallback
+
+fn _probe_local_health(host: text, port: i64) -> i64:
+    if not cs_client_is_loopback_host_v1(host):
+        return -1
+    val tcp_host = if host == "localhost": "127.0.0.1" else: host
+    val script = "exec 3<>/dev/tcp/" + tcp_host + "/" + port.to_text() +
+        " 2>/dev/null || exit 1; printf 'GET /v1/health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3; head -n 1 <&3; exec 3<&- 3>&-"
+    val res = process_run_timeout("bash", ["-c", script], 3000)
+    if (res.2 as i64) != 0:
+        return 0
+    match cs_client_parse_http_status_v1(res.0):
+        case Ok(code): code
+        case Err(_): 0
+
+fn _resolve_cs_server_bin() -> Result<text, text>:
+    val home = _env_or("HOME", "")
+    val candidates = [
+        env_get("CS_SERVER_BIN"),
+        (if home != "": home + "/.local/bin/simple-cs-server" else: ""),
+        (if home != "": home + "/.local/share/cs-server/current" else: ""),
+        "bin/simple-cs-server"
+    ]
+    for c in candidates:
+        if c != "" and file_exists(c):
+            return cs_client_validate_cli_exe_v1(c)
+    Err("cs-server-binary-not-found")
+
+fn _ensure_token_file(state_dir: text) -> Result<text, text>:
+    val _mk = dir_create_all(state_dir)
+    val _c0 = process_run_timeout("chmod", ["700", state_dir], 5000)
+    val tok_file = state_dir + "/token.env"
+    if not file_exists(tok_file):
+        val gen = "tok-" + time_now_unix_micros().to_text() + "-cs"
+        val body = "CS_ADMIN_TOKEN=" + gen + "\n"
+        if not file_atomic_write(tok_file, body):
+            return Err("cs-server-token-write-failed")
+        val _c1 = process_run_timeout("chmod", ["600", tok_file], 5000)
+    Ok(tok_file)
+
+fn _is_truthy_env(key: text) -> bool:
+    val v = env_get(key).trim().lower()
+    v == "1" or v == "true" or v == "yes" or v == "on"
+
+fn _resolve_launch_mode(args: [text]) -> CsServerModePlanV1:
+    val inp = CsServerModeInputsV1(
+        explicit_launch_mode: _flag_value(args, "--launch-mode", ""),
+        direct_flag: _has_flag(args, "--direct"),
+        server_addr: _flag_value(args, "--server", ""),
+        use_cs_server: _has_flag(args, "--use-cs-server"),
+        use_scv_server: _has_flag(args, "--use-scv-server"),
+        local_temp_server: _has_flag(args, "--local-temp-server"),
+        local_scv_temp_server: _has_flag(args, "--local-scv-temp-server"),
+        cs_server_auto: _has_flag(args, "--cs-server-auto"),
+        env_server_url: env_get("CS_SERVER_URL"),
+        env_scv_server_url: env_get("SCV_SERVER_URL"),
+        env_server_enabled: _is_truthy_env("CS_SERVER_ENABLED"),
+        env_scv_server_enabled: _is_truthy_env("SCV_SERVER_ENABLED"),
+        env_local_temp_server: _is_truthy_env("CS_LOCAL_TEMP_SERVER"),
+        env_local_scv_temp_server: _is_truthy_env("SCV_LOCAL_TEMP_SERVER"),
+        default_local_port: _parse_port(_flag_value(args, "--port", "8317"), 8317)
+    )
+    cs_server_mode_resolve_v1(inp)
+
+fn _probe_endpoint_health(endpoint: text) -> i64:
+    var ep = endpoint.trim()
+    if ep.starts_with("http://"):
+        ep = ep.slice(7, ep.byte_len())
+    elif ep.starts_with("https://"):
+        ep = ep.slice(8, ep.byte_len())
+    val slash = ep.index_of("/") ?? -1
+    if slash >= 0:
+        ep = ep.slice(0, slash)
+    val colon = ep.last_index_of(":") ?? -1
+    val host = if colon >= 0: ep.slice(0, colon) else: ep
+    val port = if colon >= 0: _parse_port(ep.slice(colon + 1, ep.byte_len()), 8317) else: 8317
+    if not cs_client_is_loopback_host_v1(host):
+        return 0
+    _probe_local_health(host, port)
+
+fn _ensure_local_server_inner(host: text, port: i64, state_dir: text) -> (i64, bool, text, i64):
+    val pre = _probe_local_health(host, port)
+    val pid_file = state_dir + "/server.pid"
+    if pre == 200:
+        var existing_pid: i64 = 0
+        if file_exists(pid_file):
+            existing_pid = file_read_text(pid_file).trim().to_int() ?? 0
+        return (LOGIN_EXIT_OK, false, "already_running", existing_pid)
+    val bin = match _resolve_cs_server_bin():
+        case Ok(b): b
+        case Err(e):
+            return (LOGIN_EXIT_SERVICE_UNAVAILABLE, false, e, 0)
+    val tok_file = match _ensure_token_file(state_dir):
+        case Ok(t): t
+        case Err(e):
+            return (LOGIN_EXIT_SERVICE_UNAVAILABLE, false, e, 0)
+    val lock_file = state_dir + "/startup.lock"
+    val log_file = state_dir + "/server.log"
+    val start_sh = "set -eu; umask 077; mkdir -p \"$1\"; exec 9>\"$2\"; if command -v flock >/dev/null 2>&1; then flock -w 10 9; fi; if [ -r \"$3\" ]; then p=$(cat \"$3\" 2>/dev/null || true); if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then echo \"shared:$p\"; exit 0; fi; fi; set -a; . \"$4\"; set +a; setsid \"$5\" --plaintext-development --host=\"$6\" --port=\"$7\" --state-dir=\"$1\" --admin-token-env=CS_ADMIN_TOKEN </dev/null >> \"$8\" 2>&1 9>&- & np=$!; echo \"$np\" > \"$3\"; echo \"started:$np\""
+    val sr = process_run_timeout("sh", ["-c", start_sh, "_", state_dir, lock_file, pid_file, tok_file, bin, host, port.to_text(), log_file], 15000)
+    if (sr.2 as i64) != 0:
+        return (LOGIN_EXIT_SERVICE_UNAVAILABLE, false, "spawn_failed", 0)
+    val spawn_note = sr.0.trim()
+    val started_by_us = spawn_note.starts_with("started:")
+    var daemon_pid: i64 = 0
+    if file_exists(pid_file):
+        daemon_pid = file_read_text(pid_file).trim().to_int() ?? 0
+    var waited: i64 = 0
+    while waited < 10000:
+        if _probe_local_health(host, port) == 200:
+            return (LOGIN_EXIT_OK, started_by_us, spawn_note, daemon_pid)
+        val _sl = process_run_timeout("sleep", ["0.2"], 2000)
+        waited = waited + 200
+    (LOGIN_EXIT_SERVICE_UNAVAILABLE, false, "readiness_timeout", daemon_pid)
+
+fn _resolve_self_bin() -> text:
+    val home = _env_or("HOME", "")
+    val explicit = env_get("CS_LOGIN_BIN")
+    if explicit != "" and file_exists(explicit):
+        return explicit
+    if home != "" and file_exists(home + "/.local/bin/cs-login"):
+        return home + "/.local/bin/cs-login"
+    "cs-login"
+
+fn _spawn_tmux_pane(tmux_target: text, cmd: text) -> Result<text, text>:
+    val tmux_fmt = "#" + "{" + "pane_id" + "}"
+    val sp = process_run_timeout("tmux", ["split-window", "-d", "-P", "-F", tmux_fmt, "-t", tmux_target, cmd], 10000)
+    if (sp.2 as i64) != 0:
+        return Err("tmux_split_failed")
+    Ok(sp.0.trim())
+
+fn _build_tui_tmux_cmd(alias: text, mode_plan: CsServerModePlanV1, server_ep: text, port: i64, state_dir: text, workdir: text) -> text:
+    var parts: [text] = []
+    val store = env_get("CARET_LOGIN_STORE_PATH")
+    if store != "":
+        parts.push("CARET_LOGIN_STORE_PATH='" + store.replace("'", "'\\''") + "'")
+    val self_bin = _resolve_self_bin()
+    var cmd = ""
+    if parts.len() > 0:
+        cmd = "env " + parts.join(" ") + " "
+    cmd = cmd + "'" + self_bin.replace("'", "'\\''") + "' tui"
+    if alias != "":
+        cmd = cmd + " --account '" + alias.replace("'", "'\\''") + "'"
+    cmd = cmd + " --launch-mode '" + mode_plan.mode_name + "'"
+    if server_ep != "":
+        cmd = cmd + " --server '" + server_ep.replace("'", "'\\''") + "'"
+    if mode_plan.mode == CsServerLaunchModeV1.LocalHiddenTempDaemon:
+        cmd = cmd + " --local-temp-server --port " + port.to_text() + " --state-dir '" + state_dir.replace("'", "'\\''") + "'"
+    if workdir != "":
+        cmd = cmd + " --workdir '" + workdir.replace("'", "'\\''") + "'"
+    cmd
+
+fn _cmd_mode(args: [text]) -> i64:
+    val plan = _resolve_launch_mode(args)
+    print "{\"launch_mode\":\"" + plan.mode_name +
+        "\",\"uses_daemon\":" + (if plan.uses_daemon: "true" else: "false") +
+        ",\"uses_server_pipeline\":" + (if plan.uses_server_pipeline: "true" else: "false") +
+        ",\"spawn_hidden_local_daemon\":" + (if plan.spawn_hidden_local_daemon: "true" else: "false") +
+        ",\"allow_local_fallback\":" + (if plan.allow_local_fallback: "true" else: "false") +
+        ",\"endpoint\":\"" + cs_client_json_escape_v1(plan.endpoint) +
+        "\",\"reason\":\"" + cs_client_json_escape_v1(plan.reason) +
+        "\",\"exit_code\":" + plan.exit_code.to_text() + "}"
+    plan.exit_code
+
+fn _cmd_server(args: [text]) -> i64:
+    val op = if args.len() >= 2: args[1] else: "status"
+    val host = _flag_value(args, "--host", "127.0.0.1")
+    val port = _parse_port(_flag_value(args, "--port", "8317"), 8317)
+    val state_dir = _flag_value(args, "--state-dir", _default_state_dir())
+    if not cs_client_is_loopback_host_v1(host):
+        print "{\"state\":\"refused_non_loopback\",\"host\":\"" + cs_client_json_escape_v1(host) + "\"}"
+        return LOGIN_EXIT_IDENTITY_CONFLICT
+
+    if op == "status":
+        val code = _probe_local_health(host, port)
+        val running = code == 200
+        print "{\"running\":" + (if running: "true" else: "false") +
+            ",\"host\":\"" + host + "\",\"port\":" + port.to_text() +
+            ",\"health_status\":" + code.to_text() + "}"
+        return if running: LOGIN_EXIT_OK else: LOGIN_EXIT_SERVICE_UNAVAILABLE
+
+    if op == "stop":
+        val pid_file = state_dir + "/server.pid"
+        if not file_exists(pid_file):
+            print "{\"stopped\":false,\"reason\":\"no_pid_file\"}"
+            return LOGIN_EXIT_OK
+        val pid_txt = file_read_text(pid_file).trim()
+        val pid = pid_txt.to_int() ?? 0
+        if pid <= 1:
+            val _rm = file_remove(pid_file)
+            print "{\"stopped\":false,\"reason\":\"invalid_pid\"}"
+            return LOGIN_EXIT_OK
+        # Safety check: verify cmdline belongs to cs-server before signaling.
+        val stop_sh = "if [ -r /proc/" + pid.to_text() + "/cmdline ] && tr '\\0' ' ' < /proc/" + pid.to_text() + "/cmdline | grep -Eq 'cs-server|simple-cs-server'; then kill " + pid.to_text() + " 2>/dev/null || true; sleep 0.5; rm -f '" + pid_file + "'; echo stopped; else rm -f '" + pid_file + "'; echo stale; fi"
+        val res = process_run_timeout("sh", ["-c", stop_sh], 5000)
+        print "{\"stopped\":true,\"result\":\"" + res.0.trim() + "\",\"pid\":" + pid.to_text() + "}"
+        return LOGIN_EXIT_OK
+
+    if op == "ensure":
+        val (rc, started_by_us, spawn_note, _pid) = _ensure_local_server_inner(host, port, state_dir)
+        if rc != LOGIN_EXIT_OK:
+            print "{\"running\":false,\"error\":\"" + cs_client_json_escape_v1(spawn_note) + "\"}"
+            return rc
+        if spawn_note == "already_running":
+            print "{\"running\":true,\"already_running\":true,\"started_by_us\":false,\"host\":\"" + host + "\",\"port\":" + port.to_text() + "}"
+        else:
+            print "{\"running\":true,\"already_running\":" + (if started_by_us: "false" else: "true") +
+                ",\"started_by_us\":" + (if started_by_us: "true" else: "false") +
+                ",\"host\":\"" + host + "\",\"port\":" + port.to_text() +
+                ",\"spawn\":\"" + cs_client_json_escape_v1(spawn_note) + "\"}"
+        return LOGIN_EXIT_OK
+
+    print "usage: cs-login server <ensure|status|stop> [--host H] [--port P] [--state-dir DIR]"
+    LOGIN_EXIT_MISSING_CONFIG
+
+fn _resolve_agy_bin() -> Result<text, text>:
+    val home = _env_or("HOME", "")
+    val explicit = env_get("AGY_CLI_BIN")
+    if explicit != "" and file_exists(explicit):
+        return cs_client_validate_cli_exe_v1(explicit)
+    if home != "" and file_exists(home + "/.local/bin/agy"):
+        return cs_client_validate_cli_exe_v1(home + "/.local/bin/agy")
+    cs_client_validate_cli_exe_v1("agy")
+
+fn _agy_env_pairs(p: LoginProfileV1) -> Result<[text], text>:
+    var pairs: [text] = []
+    if p.config_dir != "":
+        pairs.push("HOME=" + p.config_dir)
+        pairs.push("XDG_CONFIG_HOME=" + p.config_dir + "/.config")
+    pairs.push("CARET_SUBSCRIPTION_ID=" + p.alias)
+    cs_client_validate_env_pairs_v1(pairs)
+
+fn _run_agy_status(p: LoginProfileV1) -> (i64, text, text):
+    val bin = match _resolve_agy_bin():
+        case Ok(b): b
+        case Err(e): return (127, "", e)
+    val env_pairs = match _agy_env_pairs(p):
+        case Ok(ev): ev
+        case Err(e): return (126, "", e)
+    val r = process_run_timeout("env", env_pairs + [bin, "login", "--status"], 15000)
+    (r.2 as i64, r.0, r.1)
+
+fn _run_agy_usage(p: LoginProfileV1) -> (i64, text, text):
+    val bin = match _resolve_agy_bin():
+        case Ok(b): b
+        case Err(e): return (127, "", e)
+    val env_pairs = match _agy_env_pairs(p):
+        case Ok(ev): ev
+        case Err(e): return (126, "", e)
+    val r = process_run_timeout("env", env_pairs + [bin, "usage", "--json"], 20000)
+    (r.2 as i64, r.0, r.1)
+
+fn _cmd_login(args: [text]) -> i64:
+    val op = if args.len() >= 2: args[1] else: "list"
+    var mgr = match _load_manager():
+        case Ok(m): m
+        case Err(e):
+            print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+            return LOGIN_EXIT_MISSING_CONFIG
+
+    if op == "list":
+        val as_json = _has_flag(args, "--json")
+        if as_json:
+            var items: [text] = []
+            for p in mgr.profiles:
+                items.push("{\"id\":\"" + cs_client_json_escape_v1(p.id) +
+                    "\",\"provider\":\"" + login_provider_name_v1(p.provider) +
+                    "\",\"host\":\"" + cs_client_json_escape_v1(p.host) +
+                    "\",\"isolation\":\"" + login_isolation_name_v1(p.isolation) +
+                    "\",\"default\":" + (if p.is_default: "true" else: "false") + "}")
+            print "{\"profiles\":[" + items.join(",") + "]}"
+        else:
+            for p in mgr.profiles:
+                val mark = if p.is_default: "*" else: " "
+                print mark + " " + p.id + "  " + login_provider_name_v1(p.provider) + "  host=" + p.host + "  iso=" + login_isolation_name_v1(p.isolation)
+        return LOGIN_EXIT_OK
+
+    if op == "add":
+        if args.len() < 4:
+            print "usage: cs-login login add <provider> <alias> [--config-dir DIR] [--host H] [--isolation native|worker|container] [--model M] [--default]"
+            return LOGIN_EXIT_MISSING_CONFIG
+        val prov = match login_provider_from_name_v1(args[2]):
+            case Ok(pv): pv
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_UNSUPPORTED_CAPABILITY
+        val alias = args[3]
+        val host = _flag_value(args, "--host", "local")
+        val iso = match login_isolation_from_name_v1(_flag_value(args, "--isolation", "native")):
+            case Ok(iv): iv
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+        val auth_m = match login_auth_mode_from_name_v1(_flag_value(args, "--auth", "native")):
+            case Ok(am): am
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+        val cfg_dir = _flag_value(args, "--config-dir", _env_or("HOME", "/tmp") + "/.caret/subs/" + login_provider_name_v1(prov) + "-" + alias)
+        val model = _flag_value(args, "--model", "")
+        val runtime_mode = _flag_value(args, "--runtime", "")
+        val endpoint_ref = _flag_value(args, "--endpoint-ref", "")
+        val org = _flag_value(args, "--org", "")
+        val is_def = _has_flag(args, "--default")
+        val pid = login_provider_name_v1(prov) + "/" + alias
+        val profile = LoginProfileV1(
+            id: pid,
+            alias: alias,
+            provider: prov,
+            host: host,
+            auth_mode: auth_m,
+            isolation: iso,
+            default_model: model,
+            runtime_mode: runtime_mode,
+            endpoint_ref: endpoint_ref,
+            organization: org,
+            config_dir: cfg_dir,
+            is_default: is_def,
+            revision: 1
+        )
+        match mgr.add_profile(profile):
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_IDENTITY_CONFLICT
+            case Ok(_): ()
+        match _save_manager(mgr):
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_SERVICE_UNAVAILABLE
+            case Ok(_): ()
+        print "{\"added\":\"" + cs_client_json_escape_v1(pid) + "\",\"host\":\"" + cs_client_json_escape_v1(host) + "\",\"isolation\":\"" + login_isolation_name_v1(iso) + "\"}"
+        return LOGIN_EXIT_OK
+
+    if op == "use":
+        if args.len() < 4:
+            print "usage: cs-login login use <provider> <alias>"
+            return LOGIN_EXIT_MISSING_CONFIG
+        val pid = args[2] + "/" + args[3]
+        match mgr.set_default_profile(pid):
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+            case Ok(p):
+                val _sv = _save_manager(mgr)
+                print "{\"default\":\"" + cs_client_json_escape_v1(p.id) + "\",\"revision\":" + p.revision.to_text() + "}"
+                return LOGIN_EXIT_OK
+
+    if op == "inspect":
+        if args.len() < 4:
+            print "usage: cs-login login inspect <provider> <alias> [--cached|--refresh] [--json]"
+            return LOGIN_EXIT_MISSING_CONFIG
+        val pid = args[2] + "/" + args[3]
+        val refresh = _has_flag(args, "--refresh")
+        val p = match mgr.find_profile(pid):
+            case Some(pr): pr
+            case None:
+                print "{\"profile\":\"" + cs_client_json_escape_v1(pid) + "\",\"state\":\"missing_config\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+        if not refresh:
+            val obs = mgr.inspect(p.id, true, _now_ms())
+            print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                "\",\"mode\":\"cached\",\"auth_state\":\"" + obs.auth_state +
+                "\",\"identity_status\":\"" + observation_status_name_v1(obs.identity_status) +
+                "\",\"source\":\"" + obs.source + "\"}"
+            return LOGIN_EXIT_OK
+        if p.provider == LoginProviderKindV1.Agy:
+            val sr = _run_agy_status(p)
+            val parsed = agy_parse_login_status_v1(sr.0, sr.1, sr.2, _now_ms())
+            print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                "\",\"mode\":\"refresh\",\"auth_state\":\"" + parsed.auth_state +
+                "\",\"identity\":\"" + cs_client_json_escape_v1(parsed.identity) +
+                "\",\"identity_status\":\"" + observation_status_name_v1(parsed.identity_status) +
+                "\",\"auth_method\":\"" + cs_client_json_escape_v1(parsed.auth_method) +
+                "\",\"source\":\"agy_login_status\"}"
+            return LOGIN_EXIT_OK
+        print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) + "\",\"mode\":\"refresh\",\"auth_state\":\"unsupported\"}"
+        return LOGIN_EXIT_UNSUPPORTED_CAPABILITY
+
+    if op == "usage":
+        if args.len() < 4:
+            print "usage: cs-login login usage <provider> <alias> [--json]"
+            return LOGIN_EXIT_MISSING_CONFIG
+        val pid = args[2] + "/" + args[3]
+        val p = match mgr.find_profile(pid):
+            case Some(pr): pr
+            case None:
+                print "{\"error\":\"login-profile-not-found\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+        if p.provider != LoginProviderKindV1.Agy:
+            print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) + "\",\"status\":\"unsupported\"}"
+            return LOGIN_EXIT_UNSUPPORTED_CAPABILITY
+        val ur = _run_agy_usage(p)
+        if ur.0 != 0:
+            print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) + "\",\"status\":\"unknown\",\"reason\":\"usage_cmd_failed\"}"
+            return LOGIN_EXIT_OK
+        val parsed = agy_parse_usage_json_v1(ur.1, _now_ms())
+        print usage_observation_json_v1(parsed)
+        return LOGIN_EXIT_OK
+
+    if op == "authorize":
+        if args.len() < 4:
+            print "usage: cs-login login authorize <provider> <alias> [--headless]"
+            return LOGIN_EXIT_MISSING_CONFIG
+        val pid = args[2] + "/" + args[3]
+        val headless = _has_flag(args, "--headless")
+        val as_json = _has_flag(args, "--json")
+        val p = match mgr.find_profile(pid):
+            case Some(pr): pr
+            case None:
+                print "{\"error\":\"login-profile-not-found\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+        if p.provider != LoginProviderKindV1.Agy:
+            print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) + "\",\"state\":\"unsupported\"}"
+            return LOGIN_EXIT_UNSUPPORTED_CAPABILITY
+        if p.config_dir != "" and not dir_exists(p.config_dir):
+            val _mk = dir_create_all(p.config_dir)
+            val _ch = process_run_timeout("chmod", ["700", p.config_dir], 5000)
+        val bin = match _resolve_agy_bin():
+            case Ok(b): b
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_SERVICE_UNAVAILABLE
+        val env_pairs = match _agy_env_pairs(p):
+            case Ok(ev): ev
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_IDENTITY_CONFLICT
+        val login_r = process_run_timeout("env", env_pairs + [bin, "login", "--no-browser"], 5000)
+        val combined = login_r.0 + "\n" + login_r.1
+        # Extract URL privately for interactive handoff only; NEVER emit in JSON diagnostics!
+        var auth_url = ""
+        val u_idx = combined.find("https://accounts.google.com/")
+        if u_idx >= 0:
+            val rest = combined.slice(u_idx, combined.byte_len())
+            var end_i: i64 = 0
+            while end_i < rest.byte_len():
+                val b = rest.byte_at(end_i) as i64
+                if b <= 32 or b == 34 or b == 39:
+                    break
+                end_i = end_i + 1
+            auth_url = rest.slice(0, end_i)
+        val auth_res = mgr.authorize(p.id, "cli-local", headless, auth_url, 0, _now_ms())
+        match auth_res:
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(login_redact_diagnostics_v1(e, [auth_url])) + "\"}"
+                return LOGIN_EXIT_IDENTITY_CONFLICT
+            case Ok(pair):
+                if as_json:
+                    match pair.1:
+                        case Some(att):
+                            print mgr.handoffs.format_public_diagnostic_json(att.attempt_id).unwrap_or("{}")
+                        case None:
+                            print "{\"state\":\"verified\"}"
+                    return pair.0
+                match pair.1:
+                    case Some(att):
+                        print simple_browser_handoff_view_v1(att)
+                        if auth_url != "":
+                            print "  private_oauth_url_captured: true (len=" + auth_url.byte_len().to_text() + ")"
+                    case None:
+                        print "already verified"
+                return pair.0
+
+    if op == "logout":
+        if args.len() < 4:
+            print "usage: cs-login login logout <provider> <alias> [--force-host-home]"
+            return LOGIN_EXIT_MISSING_CONFIG
+        val pid = args[2] + "/" + args[3]
+        val force_host = _has_flag(args, "--force-host-home")
+        val p = match mgr.find_profile(pid):
+            case Some(pr): pr
+            case None:
+                print "{\"error\":\"login-profile-not-found\"}"
+                return LOGIN_EXIT_MISSING_CONFIG
+        val host_home = env_get("HOME")
+        match agy_check_logout_scope_v1(p.id, p.config_dir, p.isolation, host_home, force_host):
+            case Err(e):
+                print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) + "\",\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_IDENTITY_CONFLICT
+            case Ok(_): ()
+        if p.provider == LoginProviderKindV1.Agy:
+            val bin = match _resolve_agy_bin():
+                case Ok(b): b
+                case Err(e):
+                    print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                    return LOGIN_EXIT_SERVICE_UNAVAILABLE
+            val env_pairs = match _agy_env_pairs(p):
+                case Ok(ev): ev
+                case Err(e):
+                    print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                    return LOGIN_EXIT_IDENTITY_CONFLICT
+            val _lr = process_run_timeout("env", env_pairs + [bin, "logout"], 15000)
+        print "{\"profile\":\"" + cs_client_json_escape_v1(p.id) + "\",\"logged_out\":true}"
+        return LOGIN_EXIT_OK
+
+    print "usage: cs-login login <add|list|inspect|usage|authorize|use|logout>"
+    LOGIN_EXIT_MISSING_CONFIG
+
+fn _run_agy_hello(bin: text, env_pairs: [text], workdir: text, hello_prompt: text, model_flag: text, mode_flag: text) -> i64:
+    var argv: [text] = env_pairs + [bin, "-p", hello_prompt, "--output-format", "text", "--disable-slash-commands"]
+    if model_flag != "":
+        argv = argv + ["--model", model_flag]
+    if mode_flag != "":
+        argv = argv + ["--mode", mode_flag]
+    val run_res = if workdir != "":
+        val sh_cmd = "mkdir -p \"$1\" && cd \"$1\" && shift && exec \"$@\""
+        process_run_timeout("sh", ["-c", sh_cmd, "_", workdir, "env"] + argv, 120000)
+    else:
+        process_run_timeout("env", argv, 120000)
+    if (run_res.2 as i64) != 0:
+        print "{\"error\":\"" + cs_client_json_escape_v1(login_redact_diagnostics_v1(run_res.1, [])) + "\"}"
+        return LOGIN_EXIT_SERVICE_UNAVAILABLE
+    print run_res.0.trim()
+    LOGIN_EXIT_OK
+
+fn _agy_server_managed_launch(args: [text], mode_plan: CsServerModePlanV1, server_ep: text, temp_daemon_pid: i64) -> i64:
+    val alias = _flag_value(args, "--account", _flag_value(args, "--profile", ""))
+    val non_interactive = _has_flag(args, "--non-interactive")
+    val tmux_target = _flag_value(args, "--tmux-target", "")
+    val workdir = _flag_value(args, "--workdir", "")
+    val show_pane = _has_flag(args, "--show")
+    val raw_cli = _has_flag(args, "--raw-cli")
+    val hello_prompt = _flag_value(args, "--hello", "")
+    val mode_flag = _flag_value(args, "--mode", "")
+    val model_flag = _flag_value(args, "--model", "")
+    val port = _parse_port(_flag_value(args, "--port", "8317"), 8317)
+    val state_dir = _flag_value(args, "--state-dir", _default_state_dir() + "-temp")
+
+    var mgr = match _load_manager():
+        case Ok(m): m
+        case Err(e):
+            print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+            return LOGIN_EXIT_MISSING_CONFIG
+    var pid = if alias != "": "agy/" + alias else: ""
+    if pid == "":
+        for pr in mgr.profiles:
+            if pr.provider == LoginProviderKindV1.Agy and pr.is_default:
+                pid = pr.id
+                break
+    val p = match mgr.find_profile(pid):
+        case Some(pr): pr
+        case None:
+            print "{\"launch_mode\":\"" + mode_plan.mode_name + "\",\"daemon_used\":true,\"server_endpoint\":\"" + cs_client_json_escape_v1(server_ep) + "\",\"profile\":\"" + cs_client_json_escape_v1(pid) + "\",\"state\":\"missing_config\",\"pane_id\":null}"
+            return LOGIN_EXIT_MISSING_CONFIG
+
+    val sr = _run_agy_status(p)
+    val parsed = agy_parse_login_status_v1(sr.0, sr.1, sr.2, _now_ms())
+    var obs = login_observation_unknown_v1(_now_ms(), "agy_login_status")
+    obs.auth_state = if parsed.authenticated: "verified" else: "unauthenticated"
+    obs.auth_status = ObservationStatusV1.Observed
+    obs.identity = parsed.identity
+    obs.identity_status = parsed.identity_status
+    mgr.record_observation(p.id, obs)
+
+    val op_mode = if non_interactive: LoginOperatingModeV1.Unattended else: LoginOperatingModeV1.Interactive
+    val acq = mgr.acquire(p.id, "cli-local", workdir, model_flag, op_mode, [], "", [], _now_ms())
+    if acq.exit_code != LOGIN_EXIT_OK:
+        print acq.json_output
+        return acq.exit_code
+
+    val bin = match _resolve_agy_bin():
+        case Ok(b): b
+        case Err(e):
+            print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+            return LOGIN_EXIT_SERVICE_UNAVAILABLE
+    val env_pairs = match _agy_env_pairs(p):
+        case Ok(ev): ev
+        case Err(e):
+            print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+            return LOGIN_EXIT_IDENTITY_CONFLICT
+
+    if hello_prompt != "":
+        return _run_agy_hello(bin, env_pairs, workdir, hello_prompt, model_flag, mode_flag)
+
+    if tmux_target != "":
+        var cmd = ""
+        if raw_cli:
+            cmd = "env"
+            for ev in env_pairs:
+                cmd = cmd + " '" + ev.replace("'", "'\\''") + "'"
+            cmd = cmd + " '" + bin.replace("'", "'\\''") + "'"
+            if workdir != "":
+                cmd = "cd '" + workdir.replace("'", "'\\''") + "' && " + cmd
+        else:
+            cmd = _build_tui_tmux_cmd(p.alias, mode_plan, server_ep, port, state_dir, workdir)
+        val pane_id = match _spawn_tmux_pane(tmux_target, cmd):
+            case Ok(id): id
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_SERVICE_UNAVAILABLE
+        print "{\"launch_mode\":\"" + mode_plan.mode_name +
+            "\",\"daemon_used\":true,\"server_endpoint\":\"" + cs_client_json_escape_v1(server_ep) +
+            "\",\"temp_daemon_pid\":" + temp_daemon_pid.to_text() +
+            ",\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+            "\",\"identity\":\"" + cs_client_json_escape_v1(parsed.identity) +
+            "\",\"pane_id\":\"" + cs_client_json_escape_v1(pane_id) +
+            "\",\"ui\":\"" + (if raw_cli: "raw_cli" else: "cs_tui") +
+            "\",\"auth_state\":\"verified\"}"
+        if show_pane and pane_id != "":
+            val _sl = process_run_timeout("sleep", ["3"], 5000)
+            val cap = process_run_timeout("tmux", ["capture-pane", "-p", "-t", pane_id], 5000)
+            if (cap.2 as i64) == 0:
+                print "--- PANE " + pane_id + " ---"
+                print cap.0.trim()
+        return LOGIN_EXIT_OK
+
+    print "{\"launch_mode\":\"" + mode_plan.mode_name +
+        "\",\"daemon_used\":true,\"server_endpoint\":\"" + cs_client_json_escape_v1(server_ep) +
+        "\",\"temp_daemon_pid\":" + temp_daemon_pid.to_text() +
+        ",\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+        "\",\"identity\":\"" + cs_client_json_escape_v1(parsed.identity) +
+        "\",\"auth_state\":\"verified\"}"
+    LOGIN_EXIT_OK
+
+fn _cmd_agy(args: [text]) -> i64:
+    val mode_plan = _resolve_launch_mode(args)
+    if mode_plan.exit_code != LOGIN_EXIT_OK:
+        print "{\"launch_mode\":\"" + mode_plan.mode_name + "\",\"error\":\"" + cs_client_json_escape_v1(mode_plan.reason) + "\",\"exit_code\":" + mode_plan.exit_code.to_text() + "}"
+        return mode_plan.exit_code
+
+    # Mode 2: Specified CS/SCV daemon server (fail closed; never spawn local daemon).
+    if mode_plan.mode == CsServerLaunchModeV1.SpecifiedDaemonServer:
+        val hc = _probe_endpoint_health(mode_plan.endpoint)
+        if hc != 200:
+            print "{\"launch_mode\":\"specified_server\",\"daemon_used\":true,\"server_endpoint\":\"" +
+                cs_client_json_escape_v1(mode_plan.endpoint) +
+                "\",\"state\":\"service_unavailable\",\"error\":\"specified_server_unreachable\",\"health_status\":" + hc.to_text() + "}"
+            return LOGIN_EXIT_SERVICE_UNAVAILABLE
+        return _agy_server_managed_launch(args, mode_plan, mode_plan.endpoint, 0)
+
+    # Mode 3: Hidden local temporary CS/SCV daemon (exact same pipeline as Mode 2).
+    if mode_plan.mode == CsServerLaunchModeV1.LocalHiddenTempDaemon:
+        val port = _parse_port(_flag_value(args, "--port", "8317"), 8317)
+        val state_dir = _flag_value(args, "--state-dir", _default_state_dir() + "-temp")
+        val (rc, _started, note, daemon_pid) = _ensure_local_server_inner("127.0.0.1", port, state_dir)
+        if rc != LOGIN_EXIT_OK:
+            print "{\"launch_mode\":\"local_temp_daemon\",\"daemon_used\":true,\"state\":\"service_unavailable\",\"error\":\"" + cs_client_json_escape_v1(note) + "\"}"
+            return LOGIN_EXIT_SERVICE_UNAVAILABLE
+        val ep = "http://127.0.0.1:" + port.to_text()
+        return _agy_server_managed_launch(args, mode_plan, ep, daemon_pid)
+
+    # Mode 1 (DEFAULT): Direct local CLI -- ZERO daemon probes, ZERO daemon spawns.
+    val alias = _flag_value(args, "--account", _flag_value(args, "--profile", ""))
+    val non_interactive = _has_flag(args, "--non-interactive")
+    val tmux_target = _flag_value(args, "--tmux-target", "")
+    val workdir = _flag_value(args, "--workdir", "")
+    val show_pane = _has_flag(args, "--show")
+    val raw_cli = _has_flag(args, "--raw-cli")
+    val hello_prompt = _flag_value(args, "--hello", "")
+    val mode_flag = _flag_value(args, "--mode", "")
+    val model_flag = _flag_value(args, "--model", "")
+    val port = _parse_port(_flag_value(args, "--port", "8317"), 8317)
+    val state_dir = _flag_value(args, "--state-dir", _default_state_dir() + "-temp")
+
+    var mgr_opt = _load_manager()
+    var local_profile = LoginProfileV1(
+        id: if alias != "": "agy/" + alias else: "agy/local",
+        alias: if alias != "": alias else: "local",
+        provider: LoginProviderKindV1.Agy,
+        config_dir: ""
+    )
+    if alias != "":
+        match mgr_opt:
+            case Ok(m):
+                match m.find_profile("agy/" + alias):
+                    case Some(pr): local_profile = pr
+                    case None: ()
+            case Err(_): ()
+
+    # Preserve LLM-01 when an explicit --account is used in unattended mode.
+    if non_interactive and alias != "":
+        val sr_u = _run_agy_status(local_profile)
+        val p_u = agy_parse_login_status_v1(sr_u.0, sr_u.1, sr_u.2, _now_ms())
+        if not p_u.authenticated:
+            print "{\"profile\":\"" + cs_client_json_escape_v1(local_profile.id) + "\",\"host\":\"local\",\"state\":\"action_required\",\"missing_information\":[],\"required_action\":\"authorize_in_browser\",\"continue_with\":\"cs login authorize agy " + cs_client_json_escape_v1(alias) + "\",\"pane_id\":null}"
+            return LOGIN_EXIT_AUTH_REQUIRED
+
+    val bin = match _resolve_agy_bin():
+        case Ok(b): b
+        case Err(e):
+            print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+            return LOGIN_EXIT_SERVICE_UNAVAILABLE
+    val env_pairs = match _agy_env_pairs(local_profile):
+        case Ok(ev): ev
+        case Err(e):
+            print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+            return LOGIN_EXIT_IDENTITY_CONFLICT
+
+    val sr = _run_agy_status(local_profile)
+    val parsed = agy_parse_login_status_v1(sr.0, sr.1, sr.2, _now_ms())
+
+    if hello_prompt != "":
+        return _run_agy_hello(bin, env_pairs, workdir, hello_prompt, model_flag, mode_flag)
+
+    if tmux_target != "":
+        var cmd = ""
+        if raw_cli:
+            cmd = "env"
+            for ev in env_pairs:
+                cmd = cmd + " '" + ev.replace("'", "'\\''") + "'"
+            cmd = cmd + " '" + bin.replace("'", "'\\''") + "'"
+            if workdir != "":
+                cmd = "cd '" + workdir.replace("'", "'\\''") + "' && " + cmd
+        else:
+            cmd = _build_tui_tmux_cmd(alias, mode_plan, "", port, state_dir, workdir)
+        val pane_id = match _spawn_tmux_pane(tmux_target, cmd):
+            case Ok(id): id
+            case Err(e):
+                print "{\"error\":\"" + cs_client_json_escape_v1(e) + "\"}"
+                return LOGIN_EXIT_SERVICE_UNAVAILABLE
+        print "{\"launch_mode\":\"direct_local\",\"daemon_used\":false,\"local_logged_in\":" +
+            (if parsed.authenticated: "true" else: "false") +
+            ",\"identity\":\"" + cs_client_json_escape_v1(parsed.identity) +
+            "\",\"pane_id\":\"" + cs_client_json_escape_v1(pane_id) +
+            "\",\"ui\":\"" + (if raw_cli: "raw_cli" else: "cs_tui") + "\"}"
+        if show_pane and pane_id != "":
+            val _sl = process_run_timeout("sleep", ["3"], 5000)
+            val cap = process_run_timeout("tmux", ["capture-pane", "-p", "-t", pane_id], 5000)
+            if (cap.2 as i64) == 0:
+                print "--- PANE " + pane_id + " ---"
+                print cap.0.trim()
+        return LOGIN_EXIT_OK
+
+    print "{\"launch_mode\":\"direct_local\",\"daemon_used\":false,\"local_logged_in\":" +
+        (if parsed.authenticated: "true" else: "false") +
+        ",\"identity\":\"" + cs_client_json_escape_v1(parsed.identity) +
+        "\",\"bin\":\"" + cs_client_json_escape_v1(bin) + "\"}"
+    LOGIN_EXIT_OK
+
+fn _cmd_tui(args: [text]) -> i64:
+    val mode_plan = _resolve_launch_mode(args)
+    if mode_plan.exit_code != LOGIN_EXIT_OK:
+        print "cs-tui error: " + mode_plan.reason
+        return mode_plan.exit_code
+    val alias_in = _flag_value(args, "--account", _flag_value(args, "--profile", ""))
+    val workdir = _flag_value(args, "--workdir", "")
+    val frame_once = _has_flag(args, "--frame-once")
+    var mgr = match _load_manager():
+        case Ok(m): m
+        case Err(_): LlmLoginManagerV1.new()
+    var alias = alias_in
+    var config_dir = ""
+    if alias == "":
+        for pr in mgr.profiles:
+            if pr.provider == LoginProviderKindV1.Agy and pr.is_default:
+                alias = pr.alias
+                config_dir = pr.config_dir
+                break
+    else:
+        match mgr.find_profile("agy/" + alias):
+            case Some(pr): config_dir = pr.config_dir
+            case None: ()
+    val bin = match _resolve_agy_bin():
+        case Ok(b): b
+        case Err(e):
+            print "cs-tui error: " + e
+            return LOGIN_EXIT_SERVICE_UNAVAILABLE
+    val probe_prof = LoginProfileV1(
+        id: "agy/" + (if alias != "": alias else: "local"),
+        alias: if alias != "": alias else: "local",
+        provider: LoginProviderKindV1.Agy,
+        config_dir: config_dir
+    )
+    val sr = _run_agy_status(probe_prof)
+    val parsed = agy_parse_login_status_v1(sr.0, sr.1, sr.2, _now_ms())
+    val badge = if parsed.authenticated: "VERIFIED" else: "LOCAL"
+    cs_login_tui_run_v1(
+        mgr, alias, config_dir, mode_plan.mode_name, mode_plan.endpoint,
+        bin, workdir, parsed.identity, badge, frame_once
+    )
+
+pub fn cs_login_cli_run_v1(raw_args: [text]) -> i64:
+    if raw_args.len() == 0 or raw_args[0] == "-h" or raw_args[0] == "--help":
+        print "cs-login -- Caret Suite LLM Login Manager CLI"
+        print "  mode [--direct | --server ADDR | --use-cs-server | --use-scv-server | --local-temp-server | --local-scv-temp-server | --launch-mode MODE]"
+        print "  server ensure|status|stop [--host H] [--port P] [--state-dir DIR]"
+        print "  login add|list|inspect|usage|authorize|use|logout ..."
+        print "  tui [--account ALIAS] [--launch-mode MODE] [--server ADDR] [--workdir DIR] [--frame-once]"
+        print "  agy [--account ALIAS] [--non-interactive] [--tmux-target S:W] [--raw-cli] [--workdir DIR] [--show] [--hello PROMPT] [--mode MODE]"
+        print "      Mode 1 (default): direct_local (no daemon)"
+        print "      Mode 2: --server ADDR | --use-cs-server | --use-scv-server (specified daemon, fail-closed)"
+        print "      Mode 3: --local-temp-server | --local-scv-temp-server | --cs-server-auto (hidden local temp daemon)"
+        return LOGIN_EXIT_OK
+    val cmd = raw_args[0]
+    if cmd == "mode":
+        return _cmd_mode(raw_args)
+    if cmd == "server":
+        return _cmd_server(raw_args)
+    if cmd == "login":
+        return _cmd_login(raw_args)
+    if cmd == "tui":
+        return _cmd_tui(raw_args)
+    if cmd == "agy":
+        return _cmd_agy(raw_args)
+    print "unknown command: " + cmd
+    LOGIN_EXIT_MISSING_CONFIG
+
+export cs_login_cli_run_v1

@@ -1,0 +1,370 @@
+#![allow(primitive_api)] # Caret Suite TUI exposes terminal geometry, exit codes, and CLI parameters
+# Caret Suite (`cs`) Interactive Login-Aware TUI Viewport
+#
+# Wraps a real backing SMUX/tmux session (`cs-smux-<alias>`) running the
+# authenticated LLM CLI inside a visible Caret Suite dashboard with:
+#   - Header banner: `CARET SUITE (cs)` + Mode + Server Endpoint + Profile/Identity/State
+#   - Roster & Quota bar: all configured profiles + active mark + quota summary
+#   - Bordered live agent viewport showing captured output from `cs-smux-<alias>`
+#   - Status line & interactive `cs>` composer (`/switch`, `/usage`, `/mode`, `/server`, `/quit`)
+#
+# Uses pure ASCII borders and `\x1b` ANSI escapes for portable rendering and
+# keeps imports limited to `std.nogc_sync_mut.*` for fast low-RSS builds.
+
+use std.nogc_sync_mut.io_runtime.{process_run_timeout}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use app.llm_caret.cs_client_hardening_v1.{cs_client_validate_cli_exe_v1, cs_client_validate_env_pairs_v1}
+use app.llm_caret.login.observations.{ObservationStatusV1, UsageObservationV1}
+use app.llm_caret.login.provider.{LoginProviderKindV1}
+use app.llm_caret.login.agy.{agy_parse_login_status_v1, agy_parse_usage_json_v1}
+use app.llm_caret.login.manager.{
+    LOGIN_EXIT_OK,
+    LOGIN_EXIT_MISSING_CONFIG,
+    LOGIN_EXIT_AUTH_REQUIRED,
+    LOGIN_EXIT_SERVICE_UNAVAILABLE,
+    LoginProfileV1,
+    LlmLoginManagerV1
+}
+
+fn _now_ms() -> i64:
+    val u = time_now_unix_micros()
+    if u > 0: u / 1000 else: 1000
+
+fn _tui_get_size() -> (i64, i64):
+    val r = process_run_timeout("sh", ["-c", "stty size </dev/tty 2>/dev/null || echo '28 110'"], 2000)
+    val parts = r.0.trim().split(" ")
+    if parts.len() >= 2:
+        val rows = parts[0].trim().to_int() ?? 28
+        val cols = parts[1].trim().to_int() ?? 110
+        val safe_cols = if cols >= 48: cols else: 110
+        val safe_rows = if rows >= 12: rows else: 28
+        return (safe_cols, safe_rows)
+    (110, 28)
+
+fn _tui_has_tty() -> bool:
+    val r = process_run_timeout("sh", ["-c", "stty size </dev/tty >/dev/null 2>&1"], 2000)
+    (r.2 as i64) == 0
+
+fn _tui_read_line_timeout() -> (bool, text):
+    val r = process_run_timeout("bash", ["-c", "if IFS= read -r -t 0.5 line </dev/tty; then printf '%s' \"$line\"; else exit 2; fi"], 2000)
+    if (r.2 as i64) == 0:
+        return (true, r.0)
+    (false, "")
+
+fn _pad_or_clip(s: text, width: i64) -> text:
+    if width <= 0:
+        return ""
+    val n = s.byte_len()
+    if n == width:
+        return s
+    if n > width:
+        return s.slice(0, width)
+    var out = s
+    var i: i64 = n
+    while i < width:
+        out = out + " "
+        i = i + 1
+    out
+
+fn _repeat_char(ch: text, count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _sanitize_ascii_line(raw: text) -> text:
+    # Keep printable ASCII bytes (32..126) and replace tabs with spaces so
+    # borders stay aligned even when the child CLI emits ANSI/box characters.
+    var out = ""
+    val bs = raw.bytes()
+    var i: i64 = 0
+    var in_esc = false
+    while i < bs.len():
+        val b = bs[i] as i64
+        if in_esc:
+            if (b >= 65 and b <= 90) or (b >= 97 and b <= 122):
+                in_esc = false
+        elif b == 27:
+            in_esc = true
+        elif b == 9:
+            out = out + "  "
+        elif b >= 32 and b <= 126:
+            out = out + raw.slice(i, i + 1)
+        elif b >= 128:
+            # Skip multi-byte UTF-8 glyphs so ASCII box column math stays exact.
+            out = out + "."
+            while i + 1 < bs.len() and (bs[i + 1] as i64) >= 128 and (bs[i + 1] as i64) < 192:
+                i = i + 1
+        i = i + 1
+    out
+
+fn _smux_session_name(alias: text) -> text:
+    var clean = ""
+    val bs = alias.bytes()
+    for b_u8 in bs:
+        val b = b_u8 as i64
+        if (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 45:
+            clean = clean + alias.slice(clean.byte_len(), clean.byte_len() + 1)
+    if clean == "": "default" else: "cs-smux-" + clean
+
+fn _shell_sq(s: text) -> text:
+    "'" + s.replace("'", "'\\''") + "'"
+
+fn _ensure_smux_session(smux_name: text, bin: text, env_pairs: [text], workdir: text, cols: i64, rows: i64) -> bool:
+    val chk = process_run_timeout("tmux", ["has-session", "-t", smux_name], 4000)
+    if (chk.2 as i64) == 0:
+        return true
+    var cmd = "env"
+    for ev in env_pairs:
+        cmd = cmd + " " + _shell_sq(ev)
+    cmd = cmd + " " + _shell_sq(bin)
+    if workdir != "":
+        cmd = "mkdir -p " + _shell_sq(workdir) + " && cd " + _shell_sq(workdir) + " && " + cmd
+    val w = if cols > 20: cols else: 80
+    val h = if rows > 6: rows else: 20
+    val cr = process_run_timeout("tmux", ["new-session", "-d", "-s", smux_name, "-x", w.to_text(), "-y", h.to_text(), cmd], 8000)
+    (cr.2 as i64) == 0
+
+fn _capture_smux_lines(smux_name: text) -> [text]:
+    val cap = process_run_timeout("tmux", ["capture-pane", "-p", "-t", smux_name], 4000)
+    if (cap.2 as i64) != 0:
+        return ["(backing session " + smux_name + " not readable)"]
+    var lines: [text] = []
+    for raw_ln in cap.0.split("\n"):
+        lines.push(_sanitize_ascii_line(raw_ln))
+    # Trim trailing blank lines so real output sits cleanly in viewport.
+    while lines.len() > 0 and lines[lines.len() - 1].trim() == "":
+        lines.pop()
+    if lines.len() == 0:
+        lines.push("(starting backing session " + smux_name + " ...)")
+    lines
+
+fn _send_smux_prompt(smux_name: text, text_line: text) -> bool:
+    val r1 = process_run_timeout("tmux", ["send-keys", "-t", smux_name, "-l", text_line], 4000)
+    if (r1.2 as i64) != 0:
+        return false
+    val r2 = process_run_timeout("tmux", ["send-keys", "-t", smux_name, "Enter"], 4000)
+    (r2.2 as i64) == 0
+
+fn _roster_bar_text(mgr: LlmLoginManagerV1, active_pid: text, active_state: text, quota_summary: text) -> text:
+    var items: [text] = []
+    var idx: i64 = 1
+    for pr in mgr.profiles:
+        val star = if pr.id == active_pid: "*" else: ""
+        val st = if pr.id == active_pid: active_state else: "profile"
+        items.push("[" + idx.to_text() + star + "] " + pr.id + " (" + st + ")")
+        idx = idx + 1
+    val roster = if items.len() > 0: items.join("  ") else: "(none)"
+    var bar = "Roster: " + roster
+    if quota_summary != "":
+        bar = bar + " | Quota: " + quota_summary
+    bar
+
+pub fn cs_login_tui_render_frame_v1(
+    cols_in: i64,
+    rows_in: i64,
+    mode_name: text,
+    server_ep: text,
+    profile_id: text,
+    identity: text,
+    auth_badge: text,
+    smux_name: text,
+    roster_line: text,
+    agent_lines: [text],
+    status_line: text,
+    input_buf: text,
+    ansi: bool
+) -> text:
+    val cols = if cols_in >= 48: cols_in else: 80
+    val rows = if rows_in >= 12: rows_in else: 24
+    val inner_w = cols - 2
+    val srv_txt = if server_ep != "": server_ep else: "none"
+    val id_txt = if identity != "": identity else: "local"
+
+    val header_raw = " CARET SUITE (cs) | Mode: " + mode_name + " | Server: " + srv_txt + " | Profile: " + profile_id + " (" + id_txt + " - " + auth_badge + ")"
+    val header_pad = _pad_or_clip(header_raw, cols)
+    val roster_pad = _pad_or_clip(" " + roster_line, cols)
+
+    val vp_title = "-- Live Agent: " + profile_id + " [smux:" + smux_name + "] "
+    val vp_top_fill = if inner_w > vp_title.byte_len(): _repeat_char("-", inner_w - vp_title.byte_len()) else: ""
+    val vp_top = "+" + _pad_or_clip(vp_title + vp_top_fill, inner_w) + "+"
+    val vp_bot = "+" + _repeat_char("-", inner_w) + "+"
+
+    # Rows budget: header(1) + roster(1) + vp_top(1) + vp_bot(1) + status(1) + composer(1) + help(1) = 7
+    val vp_rows = if rows > 8: rows - 7 else: 5
+    var start_idx: i64 = 0
+    if agent_lines.len() > vp_rows:
+        start_idx = agent_lines.len() - vp_rows
+
+    var out = ""
+    if ansi:
+        out = out + "\x1b[2J\x1b[H"
+        out = out + "\x1b[1;37;44m" + header_pad + "\x1b[0m\n"
+        out = out + "\x1b[36m" + roster_pad + "\x1b[0m\n"
+        out = out + "\x1b[32m" + vp_top + "\x1b[0m\n"
+    else:
+        out = out + header_pad + "\n" + roster_pad + "\n" + vp_top + "\n"
+
+    var r: i64 = 0
+    while r < vp_rows:
+        val line_idx = start_idx + r
+        val body = if line_idx < agent_lines.len(): agent_lines[line_idx] else: ""
+        val row_txt = "|" + _pad_or_clip(" " + body, inner_w) + "|"
+        out = out + row_txt + "\n"
+        r = r + 1
+
+    val status_pad = _pad_or_clip(" Status: " + status_line, cols)
+    val prompt_pad = _pad_or_clip(" cs> " + input_buf, cols)
+    val help_pad = _pad_or_clip(" /switch <alias>  /usage  /mode  /server status  /quit  (Ctrl-C/Ctrl-Q exit)", cols)
+
+    if ansi:
+        out = out + "\x1b[32m" + vp_bot + "\x1b[0m\n"
+        out = out + "\x1b[33m" + status_pad + "\x1b[0m\n"
+        out = out + "\x1b[1m" + prompt_pad + "\x1b[0m\n"
+        out = out + "\x1b[2m" + help_pad + "\x1b[0m"
+    else:
+        out = out + vp_bot + "\n" + status_pad + "\n" + prompt_pad + "\n" + help_pad
+    out
+
+fn _usage_summary_text(u: UsageObservationV1) -> text:
+    var parts: [text] = []
+    for g in u.groups:
+        for b in g.buckets:
+            if b.unlimited:
+                parts.push(b.id + "=unlimited")
+            elif b.has_remaining:
+                parts.push(b.id + "=" + b.remaining_pct.to_text() + "%")
+    if parts.len() > 0: parts.join(" ") else: "unknown"
+
+fn _fetch_usage_summary(bin: text, env_pairs: [text]) -> text:
+    val r = process_run_timeout("env", env_pairs + [bin, "usage", "--json"], 15000)
+    if (r.2 as i64) != 0:
+        return "unavailable"
+    val u = agy_parse_usage_json_v1(r.0, _now_ms())
+    if u.status == ObservationStatusV1.Observed:
+        return _usage_summary_text(u)
+    "unknown"
+
+fn _env_pairs_for_profile(alias: text, config_dir: text) -> Result<[text], text>:
+    var pairs: [text] = []
+    if config_dir != "":
+        pairs.push("HOME=" + config_dir)
+        pairs.push("XDG_CONFIG_HOME=" + config_dir + "/.config")
+    pairs.push("CARET_SUBSCRIPTION_ID=" + alias)
+    cs_client_validate_env_pairs_v1(pairs)
+
+pub fn cs_login_tui_run_v1(
+    mgr: LlmLoginManagerV1,
+    active_alias_in: text,
+    active_config_dir_in: text,
+    mode_name: text,
+    server_ep: text,
+    agy_bin_in: text,
+    workdir: text,
+    initial_identity: text,
+    initial_auth_badge: text,
+    frame_once: bool
+) -> i64:
+    val bin = match cs_client_validate_cli_exe_v1(agy_bin_in):
+        case Ok(b): b
+        case Err(e):
+            print "cs-tui error: " + e
+            return LOGIN_EXIT_SERVICE_UNAVAILABLE
+
+    var active_alias = if active_alias_in != "": active_alias_in else: "local"
+    var active_pid = "agy/" + active_alias
+    var active_config_dir = active_config_dir_in
+    var active_identity = initial_identity
+    var active_badge = initial_auth_badge
+    var smux_name = _smux_session_name(active_alias)
+    var env_pairs = match _env_pairs_for_profile(active_alias, active_config_dir):
+        case Ok(ep): ep
+        case Err(e):
+            print "cs-tui error: " + e
+            return LOGIN_EXIT_MISSING_CONFIG
+
+    val (init_cols, init_rows) = _tui_get_size()
+    val _ok = _ensure_smux_session(smux_name, bin, env_pairs, workdir, init_cols - 4, init_rows - 8)
+    var quota_summary = ""
+    var status_line = "Ready -- type prompt + Enter to send to " + active_pid + ", or /switch /usage /mode /quit"
+
+    if frame_once or not _tui_has_tty():
+        val _sl = process_run_timeout("sleep", ["2"], 4000)
+        val lines = _capture_smux_lines(smux_name)
+        val roster = _roster_bar_text(mgr, active_pid, active_badge.lower(), quota_summary)
+        val frame = cs_login_tui_render_frame_v1(
+            init_cols, init_rows, mode_name, server_ep,
+            active_pid, active_identity, active_badge, smux_name,
+            roster, lines, status_line, "", false
+        )
+        print frame
+        return LOGIN_EXIT_OK
+
+    var running = true
+    var last_frame = ""
+    while running:
+        val (cols, rows) = _tui_get_size()
+        val lines = _capture_smux_lines(smux_name)
+        val roster = _roster_bar_text(mgr, active_pid, active_badge.lower(), quota_summary)
+        val frame = cs_login_tui_render_frame_v1(
+            cols, rows, mode_name, server_ep,
+            active_pid, active_identity, active_badge, smux_name,
+            roster, lines, status_line, "", true
+        )
+        if frame != last_frame:
+            print frame + "\x1b[?25h"
+            last_frame = frame
+
+        val (got_line, raw_line) = _tui_read_line_timeout()
+        if got_line:
+            val line = raw_line.trim()
+            if line == "/quit" or line == "/exit":
+                running = false
+            elif line == "/mode":
+                status_line = "Mode: " + mode_name + " | Server: " + (if server_ep != "": server_ep else: "none")
+            elif line == "/usage":
+                status_line = "Refreshing quota via agy usage --json ..."
+                quota_summary = _fetch_usage_summary(bin, env_pairs)
+                status_line = "Quota updated: " + quota_summary
+            elif line == "/server" or line.starts_with("/server "):
+                status_line = "Server endpoint: " + (if server_ep != "": server_ep else: "none (Mode 1 direct_local)")
+            elif line.starts_with("/switch "):
+                val target_alias = line.slice(8, line.byte_len()).trim()
+                val target_pid = "agy/" + target_alias
+                match mgr.find_profile(target_pid):
+                    case None:
+                        status_line = "Switch kept " + active_pid + ": unknown profile " + target_pid
+                    case Some(tp):
+                        match _env_pairs_for_profile(tp.alias, tp.config_dir):
+                            case Err(e):
+                                status_line = "Switch kept " + active_pid + ": " + e
+                            case Ok(t_env):
+                                val st = process_run_timeout("env", t_env + [bin, "login", "--status"], 12000)
+                                val parsed = agy_parse_login_status_v1(st.0, st.1, st.2 as i64, _now_ms())
+                                if not parsed.authenticated:
+                                    status_line = "Switch kept " + active_pid + ": " + target_pid + " action_required (authorize first)"
+                                else:
+                                    val next_smux = _smux_session_name(tp.alias)
+                                    val _ok2 = _ensure_smux_session(next_smux, bin, t_env, workdir, cols - 4, rows - 8)
+                                    active_alias = tp.alias
+                                    active_pid = tp.id
+                                    active_config_dir = tp.config_dir
+                                    active_identity = parsed.identity
+                                    active_badge = "VERIFIED"
+                                    smux_name = next_smux
+                                    env_pairs = t_env
+                                    quota_summary = ""
+                                    status_line = "Switched to " + active_pid + " (" + active_identity + ")"
+            elif line != "":
+                if _send_smux_prompt(smux_name, line):
+                    status_line = "Sent prompt to " + smux_name
+                else:
+                    status_line = "Failed to send prompt to " + smux_name
+            last_frame = ""
+
+    print "\x1b[0m"
+    LOGIN_EXIT_OK
+
+export cs_login_tui_render_frame_v1, cs_login_tui_run_v1

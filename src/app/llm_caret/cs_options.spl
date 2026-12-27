@@ -5,7 +5,7 @@
 # reason: classifies one raw argv word
 @allow(primitive_api)
 pub fn cs_option_takes_value(arg: text) -> bool:
-    ["--backend", "--ui-access-port", "--control-port", "--ctl", "--monitor", "--screen", "--capture-png"].contains(arg)
+    ["--backend", "--ui-access-port", "--control-port", "--ctl", "--monitor", "--screen", "--capture-png", "--server", "--launch-mode"].contains(arg)
 
 # The first option `cs` does not have, or "". An option that is skipped starts
 # the agents without it, which for `--sandbox` means unrestricted. The words
@@ -15,7 +15,8 @@ pub fn cs_option_takes_value(arg: text) -> bool:
 @allow(primitive_api)
 pub fn cs_unknown_option(args: [text]) -> text:
     val flags = ["-h", "--help", "--gui", "--gui-native", "--gui-frame-once", "--frame-once", "--tui",
-        "--a2ui", "--a2ui-json", "--a2ui-html", "--demo-roster"]
+        "--a2ui", "--a2ui-json", "--a2ui-html", "--demo-roster",
+        "--direct", "--use-cs-server", "--use-scv-server", "--local-temp-server", "--local-scv-temp-server", "--cs-server-auto"]
     var i = 0
     while i < args.len():
         val arg = args[i]

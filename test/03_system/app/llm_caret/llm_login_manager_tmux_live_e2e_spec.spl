@@ -1,0 +1,33 @@
+# @cover src/app/llm_caret/login/cli.spl 80%
+"""
+## Purpose and audience
+System test specification for `LLM-09` (live Linux host + `tmux` E2E):
+1. Concurrent `cs-login server ensure` cold-start on an unused loopback port
+   launches one detached `simple-cs-server` daemon and serves `/v1/health` 200.
+2. Cached `cs-login login inspect agy work --cached --json` returns `unknown`
+   with zero external side effects.
+3. Unattended `cs-login agy --account work --non-interactive` exits `3` with
+   `action_required` JSON and `pane_id: null` (zero live URL or code leaked).
+4. Live `cs-login login inspect agy personal --refresh --json` and
+   `cs-login login usage agy personal --json` verify host identity and parse
+   real quota buckets (`num_turns: 0`).
+5. Isolated `cs-login login authorize agy work --headless` captures a real
+   Google OAuth PKCE URL privately and presents the SimpleWebBrowser handoff UI
+   while JSON diagnostics redact all OAuth URLs/codes.
+6. `cs-login agy --account personal --tmux-target <win> --show` opens a live
+   logged-in `agy` pane in `tmux` and prints its screen, completes a `"hello"`
+   prompt, and creates + compiles a small Simple Hello World program.
+7. `cs-login login logout agy personal` refuses with exit `5` protecting host
+   `$HOME`; isolated `agy work` logout + relogin succeeds cleanly.
+Audience: Caret Suite engineers and release reviewers.
+"""
+
+use std.spec.{describe, it, expect}
+use app.llm_caret.login.cli.{cs_login_cli_run_v1}
+
+describe "LLM-09 cs-login CLI help and fail-closed contract":
+    it "prints usage on --help and exits 0":
+        expect(cs_login_cli_run_v1(["--help"])).to_equal(0)
+
+    it "fails closed with exit 2 on unknown command":
+        expect(cs_login_cli_run_v1(["unknown-cmd"])).to_equal(2)

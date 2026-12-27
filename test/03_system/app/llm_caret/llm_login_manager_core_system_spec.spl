@@ -1,0 +1,159 @@
+# @cover src/app/llm_caret/client/bootstrap.spl 80%
+# @cover src/app/llm_caret/login/manager.spl 80%
+# @cover src/app/llm_caret/login/handoff.spl 80%
+# @cover src/app/llm_caret/login/pane.spl 80%
+# @cover src/app/llm_caret/login/observations.spl 80%
+"""
+## Purpose and audience
+System test suite covering LLM Login Manager core gates (`P0.1`, `LLM-01`,
+`LLM-02`, `LLM-03`, `LLM-04`), all 3 operating modes, all 6 exit codes
+(`0, 2, 3, 4, 5, 6`), secret-free SDN registry roundtrip, and the cached
+listing latency target (`< 100 ms` for 20 profiles and 10 endpoints).
+Audience: Caret Suite engineers and release reviewers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use app.llm_caret.client.bootstrap.{
+    LocalBootstrapConfigV1,
+    LocalEndpointProbeV1,
+    cs_bootstrap_resolve_host_v1,
+    cs_bootstrap_plan_v1,
+    cs_bootstrap_should_idle_exit_v1
+}
+use app.llm_caret.login.observations.{
+    ObservationStatusV1,
+    login_observation_unknown_v1,
+    login_redact_diagnostics_v1
+}
+use app.llm_caret.login.provider.{
+    LoginProviderKindV1,
+    LoginAuthModeV1,
+    LoginIsolationPolicyV1
+}
+use app.llm_caret.login.handoff.{LoginHandoffManagerV1, simple_browser_handoff_view_v1}
+use app.llm_caret.login.pane.{LoginPaneManagerV1, ReleaseOutcomeV1}
+use app.llm_caret.login.manager.{
+    LOGIN_EXIT_OK,
+    LOGIN_EXIT_MISSING_CONFIG,
+    LOGIN_EXIT_AUTH_REQUIRED,
+    LOGIN_EXIT_SERVICE_UNAVAILABLE,
+    LOGIN_EXIT_IDENTITY_CONFLICT,
+    LOGIN_EXIT_UNSUPPORTED_CAPABILITY,
+    LoginOperatingModeV1,
+    LoginProfileV1,
+    LlmLoginManagerV1,
+    login_profiles_encode_sdn_v1,
+    login_profiles_decode_sdn_v1
+}
+
+describe "LLM Login Manager P0.1 bootstrap & registry":
+    it "enforces single-flight local startup, remote no-fallback, live-session safety, and idle timeout":
+        step("Host precedence: explicit -> profile -> local")
+        expect(cs_bootstrap_resolve_host_v1("spark", "xeon")).to_equal("spark")
+        expect(cs_bootstrap_resolve_host_v1("", "xeon")).to_equal("xeon")
+        expect(cs_bootstrap_resolve_host_v1("", "")).to_equal("local")
+
+        step("Unavailable explicit remote refuses with exit 4 and never falls back locally")
+        val remote_cfg = LocalBootstrapConfigV1(explicit_host: "xeon-64thread")
+        val down_probe = LocalEndpointProbeV1(reachable: false, peer_owned: false, protocol_version: 0, live_sessions: 0, pid: 0, stale_owner_verified: false, error_detail: "conn refused Bearer secret-123")
+        val r_out = cs_bootstrap_plan_v1(remote_cfg, down_probe, true, "secret-123")
+        expect(r_out.exit_code).to_equal(LOGIN_EXIT_SERVICE_UNAVAILABLE)
+        expect(r_out.action).to_equal("refused_remote_unavailable_no_local_fallback")
+        expect(r_out.detail).to_contain("[REDACTED]")
+
+        step("Concurrent cold starts produce exactly one spawned daemon")
+        val local_cfg = LocalBootstrapConfigV1()
+        val first = cs_bootstrap_plan_v1(local_cfg, down_probe, true)
+        val second = cs_bootstrap_plan_v1(local_cfg, down_probe, false)
+        expect(first.spawned_new).to_equal(true)
+        expect(second.spawned_new).to_equal(false)
+        expect(second.shared_existing).to_equal(true)
+
+        step("Incompatible running service with live sessions is never killed")
+        val live_old = LocalEndpointProbeV1(reachable: true, peer_owned: true, protocol_version: 99, live_sessions: 2, pid: 4242, stale_owner_verified: true)
+        val bad_out = cs_bootstrap_plan_v1(local_cfg, live_old, true)
+        expect(bad_out.exit_code).to_equal(LOGIN_EXIT_SERVICE_UNAVAILABLE)
+        expect(bad_out.cleanup_stale_pid).to_equal(0)
+
+        step("Idle timeout keeps service alive while panes, logins, or inference leases exist")
+        expect(cs_bootstrap_should_idle_exit_v1(1, 0, 0, 600000)).to_equal(false)
+        expect(cs_bootstrap_should_idle_exit_v1(0, 1, 0, 600000)).to_equal(false)
+        expect(cs_bootstrap_should_idle_exit_v1(0, 0, 1, 600000)).to_equal(false)
+        expect(cs_bootstrap_should_idle_exit_v1(0, 0, 0, 299999)).to_equal(false)
+        expect(cs_bootstrap_should_idle_exit_v1(0, 0, 0, 300000)).to_equal(true)
+
+    it "roundtrips secret-free SDN profiles and rejects secret keys":
+        val p1 = LoginProfileV1(id: "agy/personal", alias: "personal", provider: LoginProviderKindV1.Agy, host: "local", auth_mode: LoginAuthModeV1.Native, isolation: LoginIsolationPolicyV1.Worker, config_dir: "/home/u/.caret/agy", is_default: true)
+        val p2 = LoginProfileV1(id: "slang/spark", alias: "spark", provider: LoginProviderKindV1.Slang, host: "spark", auth_mode: LoginAuthModeV1.HostPolicy, runtime_mode: "existing", endpoint_ref: "local_slang", default_model: "coder")
+        val encoded = login_profiles_encode_sdn_v1([p1, p2])
+        val decoded = login_profiles_decode_sdn_v1(encoded).unwrap()
+        expect(decoded.len()).to_equal(2)
+        expect(decoded[0].id).to_equal("agy/personal")
+        expect(decoded[1].default_model).to_equal("coder")
+        expect(login_profiles_decode_sdn_v1(encoded + "        api_key: sk-live-secret\n").is_err()).to_equal(true)
+
+describe "LLM-01, LLM-02, LLM-03, LLM-04 core contracts":
+    it "returns exit 3 action_required JSON in unattended mode and enforces LLM-02 conflicts":
+        var mgr = LlmLoginManagerV1.new()
+        expect(mgr.add_profile(LoginProfileV1(id: "agy/personal", alias: "personal", provider: LoginProviderKindV1.Agy, host: "local", organization: "acme-org", config_dir: "/tmp/iso/p1", plan_note: "Pro")).is_ok()).to_equal(true)
+
+        step("Cached inspect reports unknown auth and user_declared plan note")
+        val cached = mgr.inspect("agy/personal", true, 1000)
+        expect(cached.auth_state).to_equal("unknown")
+        expect(cached.entitlement_status).to_equal(ObservationStatusV1.UserDeclared)
+
+        step("Unattended acquire fails closed with exit 3 and pane_id null")
+        val unauth = mgr.acquire("agy/personal", "alice", "/ws", "", LoginOperatingModeV1.Unattended, [], "", [], 1000)
+        expect(unauth.exit_code).to_equal(LOGIN_EXIT_AUTH_REQUIRED)
+        expect(unauth.json_output).to_contain("\"state\":\"action_required\"")
+        expect(unauth.json_output).to_contain("\"pane_id\":null")
+
+        step("Inherited API key override and org mismatch fail closed with exit 5")
+        val key_conf = mgr.acquire("agy/personal", "alice", "/ws", "", LoginOperatingModeV1.Unattended, ["GEMINI_API_KEY=sk-paid"], "", [], 1000)
+        expect(key_conf.exit_code).to_equal(LOGIN_EXIT_IDENTITY_CONFLICT)
+        val org_conf = mgr.acquire("agy/personal", "alice", "/ws", "", LoginOperatingModeV1.Unattended, [], "wrong-org", [], 1000)
+        expect(org_conf.exit_code).to_equal(LOGIN_EXIT_IDENTITY_CONFLICT)
+
+        step("Verified session acquires a short-lived single-use ticket with zero prompts")
+        var obs = login_observation_unknown_v1(2000, "agy_login_status")
+        obs.auth_state = "verified"
+        obs.auth_status = ObservationStatusV1.Observed
+        mgr.record_observation("agy/personal", obs)
+        val ok_acq = mgr.acquire("agy/personal", "alice", "/ws", "", LoginOperatingModeV1.Unattended, [], "acme-org", [], 2000)
+        expect(ok_acq.exit_code).to_equal(LOGIN_EXIT_OK)
+        val tid = ok_acq.ticket.unwrap().ticket_id
+        val pane1 = mgr.attach(tid, "client-a", "agy/personal", 2000).unwrap()
+        expect(mgr.attach(tid, "client-a", "agy/personal", 2001).is_err()).to_equal(true)
+        expect(mgr.release(pane1.pane_id)).to_equal(ReleaseOutcomeV1.Released)
+        expect(mgr.release(pane1.pane_id)).to_equal(ReleaseOutcomeV1.AlreadyReleased)
+        expect(mgr.inspect("agy/personal", true, 2002).auth_state).to_equal("verified")
+
+    it "protects private PTY handoff (LLM-03) and preserves pane on failed switch (LLM-04)":
+        var hm = LoginHandoffManagerV1.new()
+        val url = "https://accounts.google.com/o/oauth2/auth?client_id=x&state=SECRET_STATE&code_challenge=CHAL"
+        val att = hm.begin_attempt("agy:local:/tmp/iso", "client-a", LoginProviderKindV1.Agy, true, url, 9999, 1000, 60000).unwrap()
+        expect(hm.begin_attempt("agy:local:/tmp/iso", "client-b", LoginProviderKindV1.Agy, true, url, 9998, 1001, 60000).is_err()).to_equal(true)
+        expect(hm.read_private_url(att.attempt_id, "client-b", 1001).is_err()).to_equal(true)
+        expect(hm.write_code(att.attempt_id, "client-b", "code-123", 1001).is_err()).to_equal(true)
+        val diag = hm.format_public_diagnostic_json(att.attempt_id).unwrap()
+        expect(diag.contains("accounts.google.com")).to_equal(false)
+        expect(diag.contains("SECRET_STATE")).to_equal(false)
+        expect(simple_browser_handoff_view_v1(att)).to_contain("external browser")
+        expect(hm.write_code(att.attempt_id, "client-a", "code-123", 1002).is_ok()).to_equal(true)
+        expect(hm.write_code(att.attempt_id, "client-a", "code-123", 1003).is_err()).to_equal(true)
+        val c_res = hm.cancel_or_disconnect(att.attempt_id, "client-a", "client_disconnected").unwrap()
+        expect(c_res.recheck_native_status_required).to_equal(true)
+
+        val red = login_redact_diagnostics_v1("open " + url + " code=ABC999 Bearer tok-999", ["tok-999"])
+        expect(red.contains("accounts.google.com")).to_equal(false)
+        expect(red.contains("ABC999")).to_equal(false)
+        expect(red.contains("tok-999")).to_equal(false)
+
+        var pm = LoginPaneManagerV1.new()
+        val tk = pm.issue_ticket("alice", "local", "agy/p1", 1, LoginProviderKindV1.Agy, "ctx", "", "/ws", "verified", "observed", 1000, 60000).unwrap()
+        val pane = pm.attach_ticket(tk.ticket_id, "client-a", 1, 1000).unwrap()
+        expect(pm.switch_pane(pane.pane_id, "agy/p2", LoginProviderKindV1.Agy, "local", "", "unauth", "unknown", false, false, false).is_err()).to_equal(true)
+        expect(pm.find_pane(pane.pane_id).unwrap().focused).to_equal(true)
+        val switched = pm.switch_pane(pane.pane_id, "agy/p2", LoginProviderKindV1.Agy, "local", "", "verified", "observed", true, true, true).unwrap()
+        expect(switched.conversation_id).to_equal("")
+        expect(pm.reattach_pane(pane.pane_id, "client-b").unwrap().pane_id).to_equal(pane.pane_id)

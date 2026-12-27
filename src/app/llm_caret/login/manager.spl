@@ -1,0 +1,498 @@
+#![allow(primitive_api)] # Manager exposes design exit codes (0,2,3,4,5,6), timestamps, and revisions
+# LLM Login Manager — Single Registry, 8 Typed Operations & Exit Code Contract
+#
+# Implements `doc/05_design/llm_login_manager.md` §1–§8:
+#   - Exit codes: 0 ok, 2 missing config, 3 human authorization required,
+#     4 unavailable service, 5 identity/isolation conflict, 6 unsupported cap.
+#   - Operating modes: CachedInspect (zero side effects), Unattended (never
+#     opens browser/prompts/switches/changes billing), Interactive.
+#   - Secret-free SDN profile registry (`profiles:` block; strictly rejects
+#     token/password/secret/cookie/api_key keys).
+#   - Typed operations: inspect, requirements, authorize, observe_usage,
+#     acquire, attach, release, logout.
+
+use app.llm_caret.cs_client_hardening_v1.{cs_client_json_escape_v1}
+use app.llm_caret.login.observations.{
+    ObservationStatusV1,
+    UsageObservationV1,
+    LoginObservationV1,
+    usage_observation_unknown_v1,
+    usage_observation_inapplicable_v1,
+    login_observation_unknown_v1
+}
+use app.llm_caret.login.provider.{
+    LoginProviderKindV1,
+    LoginAuthModeV1,
+    LoginIsolationPolicyV1,
+    login_provider_name_v1,
+    login_provider_from_name_v1,
+    login_auth_mode_name_v1,
+    login_auth_mode_from_name_v1,
+    login_isolation_name_v1,
+    login_isolation_from_name_v1,
+    login_provider_capabilities_v1,
+    login_filter_override_env_v1
+}
+use app.llm_caret.login.agy.{agy_check_isolation_v1, agy_check_logout_scope_v1}
+use app.llm_caret.login.slang.{SlangRuntimeModeV1, slang_mode_name_v1, slang_mode_from_name_v1}
+use app.llm_caret.login.handoff.{LoginHandoffManagerV1, LoginHandoffAttemptV1}
+use app.llm_caret.login.pane.{LoginPaneManagerV1, LaunchTicketV1, ManagedPaneV1, ReleaseOutcomeV1}
+
+pub val LOGIN_EXIT_OK: i64 = 0
+pub val LOGIN_EXIT_MISSING_CONFIG: i64 = 2
+pub val LOGIN_EXIT_AUTH_REQUIRED: i64 = 3
+pub val LOGIN_EXIT_SERVICE_UNAVAILABLE: i64 = 4
+pub val LOGIN_EXIT_IDENTITY_CONFLICT: i64 = 5
+pub val LOGIN_EXIT_UNSUPPORTED_CAPABILITY: i64 = 6
+
+pub enum LoginOperatingModeV1:
+    CachedInspect
+    Unattended
+    Interactive
+
+pub struct LoginProfileV1:
+    id: text
+    alias: text
+    provider: LoginProviderKindV1
+    host: text = "local"
+    auth_mode: LoginAuthModeV1 = LoginAuthModeV1.Native
+    isolation: LoginIsolationPolicyV1 = LoginIsolationPolicyV1.NativeSingle
+    credential_ref: text = ""
+    workspace_policy: text = "default"
+    default_model: text = ""
+    runtime_mode: text = ""
+    endpoint_ref: text = ""
+    organization: text = ""
+    config_dir: text = ""
+    plan_note: text = ""
+    is_default: bool = false
+    revision: i64 = 1
+
+pub struct LoginRequirementsV1:
+    profile_id: text
+    missing_information: [text]
+    required_action: text
+    exit_code: i64
+    continue_with: text
+
+pub struct LoginAcquireResultV1:
+    exit_code: i64
+    state: text
+    ticket: LaunchTicketV1?
+    json_output: text
+    error: text
+
+pub struct LlmLoginManagerV1:
+    profiles: [LoginProfileV1]
+    observations: [LoginObservationV1]
+    observation_ids: [text]
+    handoffs: LoginHandoffManagerV1
+    panes: LoginPaneManagerV1
+
+    static fn new() -> LlmLoginManagerV1:
+        LlmLoginManagerV1(
+            profiles: [],
+            observations: [],
+            observation_ids: [],
+            handoffs: LoginHandoffManagerV1.new(),
+            panes: LoginPaneManagerV1.new()
+        )
+
+    fn _find_profile_index(self, id_or_alias: text) -> i64:
+        var i: i64 = 0
+        while i < self.profiles.len():
+            if self.profiles[i].id == id_or_alias:
+                return i
+            i = i + 1
+        var j: i64 = 0
+        while j < self.profiles.len():
+            if self.profiles[j].alias == id_or_alias:
+                return j
+            j = j + 1
+        -1
+
+    fn find_profile(self, id_or_alias: text) -> LoginProfileV1?:
+        val idx = self._find_profile_index(id_or_alias)
+        if idx < 0:
+            return None
+        Some(self.profiles[idx])
+
+    fn _find_obs_index(self, profile_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.observation_ids.len():
+            if self.observation_ids[i] == profile_id:
+                return i
+            i = i + 1
+        -1
+
+    pub me add_profile(profile: LoginProfileV1) -> Result<(), text>:
+        if profile.id.trim() == "" or profile.alias.trim() == "":
+            return Err("login-profile-id-required")
+        if self._find_profile_index(profile.id) >= 0:
+            return Err("login-profile-duplicate:" + profile.id)
+        if profile.is_default:
+            var k: i64 = 0
+            while k < self.profiles.len():
+                if self.profiles[k].provider == profile.provider:
+                    var p = self.profiles[k]
+                    p.is_default = false
+                    self.profiles[k] = p
+                k = k + 1
+        self.profiles.push(profile)
+        Ok(())
+
+    pub me set_default_profile(id_or_alias: text) -> Result<LoginProfileV1, text>:
+        val idx = self._find_profile_index(id_or_alias)
+        if idx < 0:
+            return Err("login-profile-not-found:" + id_or_alias)
+        val target_prov = self.profiles[idx].provider
+        var k: i64 = 0
+        while k < self.profiles.len():
+            if self.profiles[k].provider == target_prov:
+                var p = self.profiles[k]
+                p.is_default = (k == idx)
+                if k == idx:
+                    p.revision = p.revision + 1
+                self.profiles[k] = p
+            k = k + 1
+        Ok(self.profiles[idx])
+
+    pub me record_observation(profile_id: text, obs: LoginObservationV1):
+        val idx = self._find_obs_index(profile_id)
+        if idx >= 0:
+            self.observations[idx] = obs
+        else:
+            self.observation_ids.push(profile_id)
+            self.observations.push(obs)
+
+    # Operation 1: inspect(profile, cached) — cached mode has ZERO side effects.
+    pub fn inspect(self, id_or_alias: text, cached: bool, now_ms: i64) -> LoginObservationV1:
+        val idx = self._find_obs_index(id_or_alias)
+        if idx >= 0:
+            return self.observations[idx]
+        val p_opt = self.find_profile(id_or_alias)
+        match p_opt:
+            case None: login_observation_unknown_v1(now_ms, if cached: "cache_miss" else: "not_found")
+            case Some(p):
+                var obs = login_observation_unknown_v1(now_ms, if cached: "cache_miss" else: "unobserved")
+                if p.provider == LoginProviderKindV1.Slang:
+                    obs.usage = usage_observation_inapplicable_v1("slang_local_runtime", now_ms)
+                    obs.entitlement = "inapplicable"
+                    obs.entitlement_status = ObservationStatusV1.Inapplicable
+                elif p.plan_note != "":
+                    # User-declared plan label is a note only, never entitlement proof (§1).
+                    obs.entitlement = p.plan_note
+                    obs.entitlement_status = ObservationStatusV1.UserDeclared
+                obs
+
+    # Operation 2: requirements(profile, intent) — pure, side-effect-free.
+    pub fn requirements(self, id_or_alias: text, now_ms: i64) -> LoginRequirementsV1:
+        val p = match self.find_profile(id_or_alias):
+            case Some(pr): pr
+            case None:
+                return LoginRequirementsV1(
+                    profile_id: id_or_alias,
+                    missing_information: ["profile"],
+                    required_action: "configure_profile",
+                    exit_code: LOGIN_EXIT_MISSING_CONFIG,
+                    continue_with: "cs login add <provider> <alias>"
+                )
+        val prov_name = login_provider_name_v1(p.provider)
+        var missing: [text] = []
+        if p.provider == LoginProviderKindV1.Slang:
+            if p.default_model.trim() == "":
+                missing.push("model")
+            if (p.runtime_mode == "existing" or p.runtime_mode == "remote") and p.endpoint_ref.trim() == "":
+                missing.push("endpoint_ref")
+            if missing.len() > 0:
+                return LoginRequirementsV1(
+                    profile_id: p.id,
+                    missing_information: missing,
+                    required_action: "provide_missing_config",
+                    exit_code: LOGIN_EXIT_MISSING_CONFIG,
+                    continue_with: "cs login add slang " + p.alias + " --model <model>"
+                )
+            return LoginRequirementsV1(
+                profile_id: p.id,
+                missing_information: [],
+                required_action: "none",
+                exit_code: LOGIN_EXIT_OK,
+                continue_with: "cs slang --account " + p.alias
+            )
+        if p.auth_mode == LoginAuthModeV1.ApiKey and p.credential_ref.trim() == "":
+            missing.push("credential_ref")
+            return LoginRequirementsV1(
+                profile_id: p.id,
+                missing_information: missing,
+                required_action: "provision_credential",
+                exit_code: LOGIN_EXIT_MISSING_CONFIG,
+                continue_with: "cs login add " + prov_name + " " + p.alias + " --credential-ref <ref>"
+            )
+        val obs = self.inspect(p.id, true, now_ms)
+        if obs.auth_state == "verified":
+            return LoginRequirementsV1(
+                profile_id: p.id,
+                missing_information: [],
+                required_action: "none",
+                exit_code: LOGIN_EXIT_OK,
+                continue_with: "cs " + prov_name + " --account " + p.alias
+            )
+        LoginRequirementsV1(
+            profile_id: p.id,
+            missing_information: [],
+            required_action: "authorize_in_browser",
+            exit_code: LOGIN_EXIT_AUTH_REQUIRED,
+            continue_with: "cs login authorize " + prov_name + " " + p.alias
+        )
+
+    # Operation 3: authorize(profile, ...) — exclusive namespace lease.
+    pub me authorize(
+        id_or_alias: text,
+        owner_client_id: text,
+        headless: bool,
+        private_auth_url: text,
+        child_pid: i64,
+        now_ms: i64
+    ) -> Result<(i64, LoginHandoffAttemptV1?), text>:
+        val p = match self.find_profile(id_or_alias):
+            case Some(pr): pr
+            case None: return Err("login-profile-not-found:" + id_or_alias)
+        val caps = login_provider_capabilities_v1(p.provider)
+        if not caps.consumer_oauth:
+            if p.provider == LoginProviderKindV1.Slang:
+                return Ok((LOGIN_EXIT_OK, None))
+            return Err("unsupported-consumer-oauth:" + caps.program)
+        val obs = self.inspect(p.id, true, now_ms)
+        if obs.auth_state == "verified":
+            return Ok((LOGIN_EXIT_OK, None))
+        val ns_key = login_provider_name_v1(p.provider) + ":" + p.host + ":" + p.config_dir
+        val attempt = self.handoffs.begin_attempt(
+            ns_key, owner_client_id, p.provider, headless, private_auth_url, child_pid, now_ms, 300000
+        )?
+        Ok((LOGIN_EXIT_AUTH_REQUIRED, Some(attempt)))
+
+    # Operation 4: observe_usage(profile) — never invokes synthetic model turns.
+    pub fn observe_usage(self, id_or_alias: text, now_ms: i64) -> UsageObservationV1:
+        val p = match self.find_profile(id_or_alias):
+            case Some(pr): pr
+            case None: return usage_observation_unknown_v1("profile_not_found", now_ms, "manager")
+        if p.provider == LoginProviderKindV1.Slang:
+            return usage_observation_inapplicable_v1("slang_local_runtime", now_ms)
+        val obs = self.inspect(p.id, true, now_ms)
+        obs.usage
+
+    # Operation 5: acquire(profile, workspace, model, ...) — enforces LLM-01/LLM-02.
+    pub me acquire(
+        id_or_alias: text,
+        principal_id: text,
+        workspace: text,
+        model: text,
+        mode: LoginOperatingModeV1,
+        inherited_env: [text],
+        observed_org: text,
+        active_agy_entries: [(text, text, LoginIsolationPolicyV1)],
+        now_ms: i64
+    ) -> LoginAcquireResultV1:
+        val p = match self.find_profile(id_or_alias):
+            case Some(pr): pr
+            case None:
+                return LoginAcquireResultV1(
+                    exit_code: LOGIN_EXIT_MISSING_CONFIG,
+                    state: "missing_config",
+                    ticket: None,
+                    json_output: "{\"profile\":\"" + cs_client_json_escape_v1(id_or_alias) +
+                        "\",\"state\":\"missing_config\",\"pane_id\":null}",
+                    error: "login-profile-not-found:" + id_or_alias
+                )
+        val prov_name = login_provider_name_v1(p.provider)
+        val (_filt, conflicts) = login_filter_override_env_v1(p.provider, p.auth_mode, inherited_env)
+        if conflicts.len() > 0:
+            return LoginAcquireResultV1(
+                exit_code: LOGIN_EXIT_IDENTITY_CONFLICT,
+                state: "identity_conflict",
+                ticket: None,
+                json_output: "{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                    "\",\"host\":\"" + cs_client_json_escape_v1(p.host) +
+                    "\",\"state\":\"identity_conflict\",\"reason\":\"inherited_api_key_override\",\"pane_id\":null}",
+                error: "inherited-api-key-conflict:" + conflicts.join(",")
+            )
+        if p.organization != "" and observed_org != "" and p.organization != observed_org:
+            return LoginAcquireResultV1(
+                exit_code: LOGIN_EXIT_IDENTITY_CONFLICT,
+                state: "identity_conflict",
+                ticket: None,
+                json_output: "{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                    "\",\"host\":\"" + cs_client_json_escape_v1(p.host) +
+                    "\",\"state\":\"identity_conflict\",\"reason\":\"organization_mismatch\",\"pane_id\":null}",
+                error: "organization-mismatch:" + observed_org
+            )
+        if p.provider == LoginProviderKindV1.Agy:
+            match agy_check_isolation_v1(p.id, p.host, p.isolation, active_agy_entries):
+                case Err(e):
+                    return LoginAcquireResultV1(
+                        exit_code: LOGIN_EXIT_IDENTITY_CONFLICT,
+                        state: "isolation_conflict",
+                        ticket: None,
+                        json_output: "{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                            "\",\"host\":\"" + cs_client_json_escape_v1(p.host) +
+                            "\",\"state\":\"isolation_conflict\",\"pane_id\":null}",
+                        error: e
+                    )
+                case Ok(_): ()
+        val reqs = self.requirements(p.id, now_ms)
+        if reqs.exit_code != LOGIN_EXIT_OK:
+            val json = ("{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                "\",\"host\":\"" + cs_client_json_escape_v1(p.host) +
+                "\",\"state\":\"action_required\",\"missing_information\":[" +
+                (if reqs.missing_information.len() == 0: "" else: "\"" + reqs.missing_information.join("\",\"") + "\"") +
+                "],\"required_action\":\"" + cs_client_json_escape_v1(reqs.required_action) +
+                "\",\"continue_with\":\"" + cs_client_json_escape_v1(reqs.continue_with) +
+                "\",\"pane_id\":null}")
+            return LoginAcquireResultV1(
+                exit_code: reqs.exit_code,
+                state: "action_required",
+                ticket: None,
+                json_output: json,
+                error: ""
+            )
+        val use_model = if model.trim() != "": model.trim() else: p.default_model
+        val obs = self.inspect(p.id, true, now_ms)
+        val t_res = self.panes.issue_ticket(
+            principal_id, p.host, p.id, p.revision, p.provider,
+            prov_name + ":" + p.host + ":" + p.config_dir,
+            use_model, workspace, obs.auth_state,
+            if obs.usage.status == ObservationStatusV1.Observed: "observed" else: "unknown",
+            now_ms, 60000
+        )
+        match t_res:
+            case Err(e):
+                LoginAcquireResultV1(exit_code: LOGIN_EXIT_MISSING_CONFIG, state: "error", ticket: None, json_output: "", error: e)
+            case Ok(ticket):
+                LoginAcquireResultV1(
+                    exit_code: LOGIN_EXIT_OK,
+                    state: "ready",
+                    ticket: Some(ticket),
+                    json_output: "{\"profile\":\"" + cs_client_json_escape_v1(p.id) +
+                        "\",\"host\":\"" + cs_client_json_escape_v1(p.host) +
+                        "\",\"state\":\"ready\",\"ticket_id\":\"" + ticket.ticket_id + "\"}",
+                    error: ""
+                )
+
+    # Operation 6: attach(ticket) — rechecks revision and consumes ticket once.
+    pub me attach(ticket_id: text, writer_client_id: text, profile_id: text, now_ms: i64) -> Result<ManagedPaneV1, text>:
+        val p = match self.find_profile(profile_id):
+            case Some(pr): pr
+            case None: return Err("login-profile-not-found:" + profile_id)
+        self.panes.attach_ticket(ticket_id, writer_client_id, p.revision, now_ms)
+
+    # Operation 7: release(pane_id) — idempotent, zero implicit logout.
+    pub me release(pane_id: text) -> ReleaseOutcomeV1:
+        self.panes.release_pane(pane_id)
+
+    # Operation 8: logout(profile) — native logout only in a proven scope.
+    pub me logout(id_or_alias: text, host_home: text, force_host_home: bool) -> Result<i64, text>:
+        val p = match self.find_profile(id_or_alias):
+            case Some(pr): pr
+            case None: return Err("login-profile-not-found:" + id_or_alias)
+        val caps = login_provider_capabilities_v1(p.provider)
+        if not caps.supports_logout:
+            return Ok(LOGIN_EXIT_UNSUPPORTED_CAPABILITY)
+        match agy_check_logout_scope_v1(p.id, p.config_dir, p.isolation, host_home, force_host_home):
+            case Err(e): return Err(e)
+            case Ok(_): ()
+        val oidx = self._find_obs_index(p.id)
+        if oidx >= 0:
+            var obs = self.observations[oidx]
+            obs.auth_state = "unauthenticated"
+            obs.auth_status = ObservationStatusV1.Observed
+            self.observations[oidx] = obs
+        Ok(LOGIN_EXIT_OK)
+
+fn _is_secret_key(k: text) -> bool:
+    val low = k.trim().lower()
+    (low.contains("token") or low.contains("secret") or low.contains("password") or
+        low.contains("cookie") or low.contains("api_key") or low.contains("apikey") or
+        low.contains("private_key") or low.contains("authorization"))
+
+pub fn login_profiles_encode_sdn_v1(profiles: [LoginProfileV1]) -> text:
+    var out = "profiles:\n"
+    for p in profiles:
+        out = out + "    " + p.alias + ":\n"
+        out = out + "        id: " + p.id + "\n"
+        out = out + "        provider: " + login_provider_name_v1(p.provider) + "\n"
+        out = out + "        host: " + p.host + "\n"
+        out = out + "        auth: " + login_auth_mode_name_v1(p.auth_mode) + "\n"
+        out = out + "        isolation: " + login_isolation_name_v1(p.isolation) + "\n"
+        if p.credential_ref != "":
+            out = out + "        credential_ref: " + p.credential_ref + "\n"
+        if p.runtime_mode != "":
+            out = out + "        runtime: " + p.runtime_mode + "\n"
+        if p.endpoint_ref != "":
+            out = out + "        endpoint_ref: " + p.endpoint_ref + "\n"
+        if p.default_model != "":
+            out = out + "        model: " + p.default_model + "\n"
+        if p.organization != "":
+            out = out + "        organization: " + p.organization + "\n"
+        if p.config_dir != "":
+            out = out + "        config_dir: " + p.config_dir + "\n"
+        if p.plan_note != "":
+            out = out + "        plan_note: " + p.plan_note + "\n"
+        out = out + "        default: " + (if p.is_default: "true" else: "false") + "\n"
+        out = out + "        revision: " + p.revision.to_text() + "\n"
+    out
+
+pub fn login_profiles_decode_sdn_v1(raw: text) -> Result<[LoginProfileV1], text>:
+    var out: [LoginProfileV1] = []
+    var in_profiles = false
+    var cur_alias = ""
+    var cur = LoginProfileV1(id: "", alias: "", provider: LoginProviderKindV1.Agy)
+    var has_cur = false
+    for line in raw.split("\n"):
+        val trimmed = line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            continue
+        if trimmed == "profiles:":
+            in_profiles = true
+            continue
+        if not in_profiles:
+            continue
+        val indent = line.byte_len() - line.trim_start().byte_len()
+        if indent == 4 and trimmed.ends_with(":"):
+            if has_cur:
+                out.push(cur)
+            cur_alias = trimmed.slice(0, trimmed.byte_len() - 1).trim()
+            cur = LoginProfileV1(id: cur_alias, alias: cur_alias, provider: LoginProviderKindV1.Agy)
+            has_cur = true
+            continue
+        if indent >= 8 and has_cur:
+            val colon = trimmed.find(":")
+            if colon <= 0:
+                return Err("login-sdn-malformed-line")
+            val k = trimmed.slice(0, colon).trim()
+            val v = trimmed.slice(colon + 1, trimmed.byte_len()).trim()
+            if _is_secret_key(k):
+                return Err("login-sdn-secret-key-forbidden:" + k)
+            match k:
+                case "id": cur.id = v
+                case "provider": cur.provider = login_provider_from_name_v1(v)?
+                case "host": cur.host = v
+                case "auth": cur.auth_mode = login_auth_mode_from_name_v1(v)?
+                case "isolation": cur.isolation = login_isolation_from_name_v1(v)?
+                case "credential_ref": cur.credential_ref = v
+                case "runtime": cur.runtime_mode = v
+                case "endpoint_ref": cur.endpoint_ref = v
+                case "model": cur.default_model = v
+                case "organization": cur.organization = v
+                case "config_dir": cur.config_dir = v
+                case "plan_note": cur.plan_note = v
+                case "default": cur.is_default = (v == "true")
+                case "revision": cur.revision = v.to_int() ?? 1
+                case _: ()
+    if has_cur:
+        out.push(cur)
+    Ok(out)
+
+export LOGIN_EXIT_OK, LOGIN_EXIT_MISSING_CONFIG, LOGIN_EXIT_AUTH_REQUIRED
+export LOGIN_EXIT_SERVICE_UNAVAILABLE, LOGIN_EXIT_IDENTITY_CONFLICT, LOGIN_EXIT_UNSUPPORTED_CAPABILITY
+export LoginOperatingModeV1, LoginProfileV1, LoginRequirementsV1, LoginAcquireResultV1, LlmLoginManagerV1
+export login_profiles_encode_sdn_v1, login_profiles_decode_sdn_v1
