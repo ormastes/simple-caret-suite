@@ -1,0 +1,135 @@
+use std.spec.{describe, it, expect}
+use app.io.mod.{env_get, env_set, file_exists, file_write, file_read,
+    dir_exists, dir_create_all, dir_remove_all, process_run_timeout}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_async_mut.sosix.host_facade.{sosix_host_os}
+use app.llm_caret.cs_container_image_gc_v1.{
+    CS_IMAGE_TEMP_DEFAULT_MAX_BYTES_V1,
+    cs_container_image_temp_dir_v1,
+    cs_container_image_temp_max_bytes_v1,
+    cs_container_dir_size_bytes_v1,
+    cs_container_image_move_to_temp_v1,
+    cs_container_image_temp_evict_v1,
+    cs_container_image_quarantine_and_evict_v1
+}
+use app.llm_caret.cs_container_lifecycle_v1.{
+    CsContainerSessionRecordV1,
+    cs_container_session_store_root_v1,
+    cs_container_record_save_v1,
+    cs_container_close_with_image_gc_v1
+}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+fn _repeat_char(ch: text, count: i64) -> text:
+    var out = ""
+    var i: i64 = 0
+    while i < count:
+        out = out + ch
+        i = i + 1
+    out
+
+fn _set_mtime(path: text, epoch_secs: i64):
+    val _r = process_run_timeout("touch", ["-d", "@" + epoch_secs.to_text(), path], 5000)
+
+describe "cs_container_image_gc_v1":
+    it "defaults the image-temp eviction cap to 10 GiB (10737418240 bytes)":
+        val prev = env_get("SIMPLE_CS_IMAGE_TEMP_MAX_BYTES") ?? ""
+        env_set("SIMPLE_CS_IMAGE_TEMP_MAX_BYTES", "")
+        expect(CS_IMAGE_TEMP_DEFAULT_MAX_BYTES_V1).to_equal(10737418240)
+        expect(cs_container_image_temp_max_bytes_v1()).to_equal(10737418240)
+        env_set("SIMPLE_CS_IMAGE_TEMP_MAX_BYTES", "2048")
+        expect(cs_container_image_temp_max_bytes_v1()).to_equal(2048)
+        env_set("SIMPLE_CS_IMAGE_TEMP_MAX_BYTES", prev)
+
+    it "quarantines the working image on close, deletes all working data, and evicts oldest entries first":
+        val prev_root = env_get("SIMPLE_CONTAINER_SESSION_ROOT") ?? ""
+        val prev_tmp = env_get("SIMPLE_CS_IMAGE_TEMP_DIR") ?? ""
+        val root = secure_temp_dir(TMP_ROOT, "cs-imggc-close-").unwrap()
+        val store_base = root + "/store"
+        val temp_dir = root + "/image-temp"
+        env_set("SIMPLE_CONTAINER_SESSION_ROOT", store_base)
+        env_set("SIMPLE_CS_IMAGE_TEMP_DIR", temp_dir)
+        val session = "gc-sess-1"
+        val agent_id = "agent-gc-1"
+        val store = cs_container_session_store_root_v1(session)
+        val attempt_dir = store + "/containers/cs-gc-1"
+        val stderr_path = root + "/agent.stderr"
+        val wt_dir = store + "/worktrees/" + agent_id
+        dir_create_all(attempt_dir)
+        dir_create_all(wt_dir)
+        dir_create_all(temp_dir)
+        expect(file_write(stderr_path, "stderr-data")).to_equal(true)
+        expect(file_write(attempt_dir + "/exit_code", "0\n")).to_equal(true)
+        expect(file_write(wt_dir + "/hello.spl", "print \"hi\"\n")).to_equal(true)
+
+        # Pre-seed 3 image files: oldest (100B), middle (100B), newer (100B)
+        val payload100 = _repeat_char("A", 100)
+        val old1 = temp_dir + "/1000-old1.tar"
+        val old2 = temp_dir + "/2000-old2.tar"
+        val newer = temp_dir + "/3000-newer.tar"
+        expect(file_write(old1, payload100)).to_equal(true)
+        expect(file_write(old2, payload100)).to_equal(true)
+        expect(file_write(newer, payload100)).to_equal(true)
+        _set_mtime(old1, 1000)
+        _set_mtime(old2, 2000)
+        _set_mtime(newer, 3000)
+
+        # Working image (100B) from this task
+        val working_img = root + "/task-working.tar"
+        expect(file_write(working_img, payload100)).to_equal(true)
+
+        val rec = CsContainerSessionRecordV1(
+            name: "cs-gc-1", owner: session, session: session, agent_id: agent_id,
+            spec: "sh --worktree", backend: "host-worktree", image: "task-working.tar",
+            executable: "/bin/sh", argv: ["-c", "exit 0"], repo_root: "",
+            worktree_path: wt_dir, worktree_owned: true,
+            attempt_dir: attempt_dir, stderr_path: stderr_path,
+            pane_id: "", pid: -1, instance: "inst-1", network: "none",
+            mounts: [], env: [], state: "exited-clean", exit_code: 0
+        )
+        expect(cs_container_record_save_v1(rec)).to_equal(true)
+
+        # Cap = 220 bytes; total = 400 bytes -> must delete 2 oldest (old1, old2) and keep newer + quarantined working image
+        val (ok, msg, ev_opt) = cs_container_close_with_image_gc_v1(session, agent_id, [], false, working_img, 220)
+        expect(ok).to_equal(true)
+        expect(ev_opt.?).to_equal(true)
+        val ev = ev_opt.unwrap()
+        expect(ev.bytes_before).to_equal(400)
+        expect(ev.bytes_after).to_equal(200)
+        expect(ev.deleted.len()).to_equal(2)
+        expect(ev.deleted[0]).to_equal("1000-old1.tar")
+        expect(ev.deleted[1]).to_equal("2000-old2.tar")
+        expect(file_exists(old1)).to_equal(false)
+        expect(file_exists(old2)).to_equal(false)
+        expect(file_exists(newer)).to_equal(true)
+        expect(file_exists(working_img)).to_equal(false)
+        expect(file_exists(ev.moved_path)).to_equal(true)
+        # All working task data must be fully deleted
+        expect(dir_exists(attempt_dir)).to_equal(false)
+        expect(dir_exists(wt_dir)).to_equal(false)
+        expect(file_exists(stderr_path)).to_equal(false)
+
+        env_set("SIMPLE_CONTAINER_SESSION_ROOT", prev_root)
+        env_set("SIMPLE_CS_IMAGE_TEMP_DIR", prev_tmp)
+        val _cleanup = dir_remove_all(root)
+
+    it "refuses symlink escapes inside image-temp without deleting the outside target":
+        if sosix_host_os() == "windows":
+            return
+        val root = secure_temp_dir(TMP_ROOT, "cs-imggc-sym-").unwrap()
+        val temp_dir = root + "/image-temp"
+        val outside = root + "/outside-keep"
+        dir_create_all(temp_dir)
+        dir_create_all(outside)
+        expect(file_write(outside + "/secret.txt", "keep-me")).to_equal(true)
+        val link_path = temp_dir + "/escape-link"
+        val res = process_run_timeout("ln", ["-s", outside, link_path], 5000)
+        expect(res.2 as i64).to_equal(0)
+
+        val ev = cs_container_image_temp_evict_v1(temp_dir, 1)
+        expect(ev.is_err()).to_equal(true)
+        expect(ev.unwrap_err()).to_contain("symlink-escape")
+        expect(file_exists(outside + "/secret.txt")).to_equal(true)
+        val _cleanup = dir_remove_all(root)

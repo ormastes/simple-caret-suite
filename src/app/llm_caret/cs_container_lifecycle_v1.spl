@@ -27,6 +27,8 @@ use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_join_path_for
 use app.llm_caret.cs_container.{CsContainerRequest, cs_container_owner,
     cs_container_name, cs_container_rw_refusal, cs_container_normal_path,
     cs_container_reap_recorded}
+use app.llm_caret.cs_container_image_gc_v1.{CsImageTempEvictResultV1,
+    cs_container_image_quarantine_and_evict_v1}
 use app.llm_caret.pane_backend.{posix_quote_arg, posix_command_line,
     windows_batch_quote_arg, windows_batch_spawn_command_line}
 use std.common.sdn.strict_v1.sdn_parse_strict_v1
@@ -548,6 +550,25 @@ pub fn cs_container_close_record_v1(session: text, key: text, live_pane_ids: [te
             return result
     (true, "")
 
+# Close container, delete owned worktree/attempt/stderr working data, move any
+# task working image into `image-temp`, and evict oldest temp images while
+# total size exceeds `max_temp_bytes` (default 10 GiB when <= 0).
+pub fn cs_container_close_with_image_gc_v1(session: text, key: text, live_pane_ids: [text],
+        force_reap: bool, working_image_path: text, max_temp_bytes: i64) -> (bool, text, Option<CsImageTempEvictResultV1>):
+    val (ok, msg) = cs_container_close_record_v1(session, key, live_pane_ids, force_reap)
+    if not ok:
+        return (false, msg, None)
+    if working_image_path == "":
+        return (true, msg, None)
+    match cs_container_image_quarantine_and_evict_v1(session, working_image_path, key, max_temp_bytes):
+        case Ok(ev):
+            val detail = (msg + "; quarantined image -> " + ev.moved_path +
+                " (deleted=" + ev.deleted.len().to_text() +
+                ", bytes_after=" + ev.bytes_after.to_text() + ")")
+            (true, detail, Some(ev))
+        case Err(err):
+            (false, msg + "; image-temp gc failed: " + err, None)
+
 pub fn cs_container_cleanup_old_v1(session: text, live_pane_ids: [text],
         apply_changes: bool) -> CsOldCleanupResultV1:
     val now_seconds = time_now_unix_micros() / 1000000
@@ -650,6 +671,6 @@ export cs_container_session_store_root_for_v1
 export cs_container_session_store_root_v1, cs_worktree_create_v1, cs_worktree_remove_owned_v1
 export cs_container_record_save_v1, cs_container_write_runner_for_os_v1, cs_container_write_runner_v1
 export cs_container_prepare_macos_seatbelt_v1, cs_container_podman_record_v1, cs_container_records_load_v1
-export cs_container_reconcile_v1, cs_container_close_record_v1
+export cs_container_reconcile_v1, cs_container_close_record_v1, cs_container_close_with_image_gc_v1
 export cs_container_cleanup_old_v1
 export cs_container_crashed_records_v1, cs_container_prepare_relaunch_for_os_v1, cs_container_prepare_relaunch_v1
