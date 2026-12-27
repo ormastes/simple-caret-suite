@@ -1,0 +1,70 @@
+#!/bin/sh
+# check-host-servers.shs — unified health check for SCV, Orchestrator, and CS Server.
+# Usage: sh scripts/setup/check-host-servers.shs [--service-mode auto|systemd|pidfile] [--skip-probe]
+set -eu
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+EXTRA_ARGS=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --service-mode)
+            EXTRA_ARGS="${EXTRA_ARGS} --service-mode $2"
+            shift
+            ;;
+        --skip-probe)
+            EXTRA_ARGS="${EXTRA_ARGS} --skip-probe"
+            ;;
+        -h|--help)
+            echo "Usage: sh scripts/setup/check-host-servers.shs [--service-mode auto|systemd|pidfile] [--skip-probe]"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+FAIL=0
+
+echo "=== SCV Server ==="
+# shellcheck disable=SC2086
+if sh "${SCRIPT_DIR}/install-scv-server.shs" --check $EXTRA_ARGS; then
+    echo "PASS — SCV"
+else
+    echo "FAIL — SCV"
+    FAIL=1
+fi
+
+echo ""
+echo "=== Orchestrator Server ==="
+# shellcheck disable=SC2086
+if sh "${SCRIPT_DIR}/install-orch-server.shs" --check $EXTRA_ARGS; then
+    echo "PASS — Orchestrator"
+else
+    echo "FAIL — Orchestrator"
+    FAIL=1
+fi
+
+echo ""
+echo "=== CS Server ==="
+# shellcheck disable=SC2086
+if sh "${SCRIPT_DIR}/install-cs-server.shs" --check $EXTRA_ARGS; then
+    echo "PASS — CS Server"
+else
+    echo "FAIL — CS Server"
+    FAIL=1
+fi
+
+echo ""
+if command -v loginctl >/dev/null 2>&1; then
+    linger="$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || echo unknown)"
+    echo "Info: systemd user linger=${linger} (run 'loginctl enable-linger $(id -un)' to persist across logout/reboot)"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+    echo "HOST_SERVERS_STATUS: FAIL"
+    exit 1
+fi
+echo "HOST_SERVERS_STATUS: PASS"

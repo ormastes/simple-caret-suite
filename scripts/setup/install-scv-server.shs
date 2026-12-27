@@ -1,0 +1,680 @@
+#!/bin/sh
+# install-scv-server.shs — install, configure, check, replace, rollback, and
+# remove the local SCV gateway daemons (read-only + combined CI/publish).
+#
+# Binaries are stored under ${XDG_DATA_HOME:-$HOME/.local/share}/scv-server/releases/
+# with atomic `current` and `previous` symlinks so updates never overwrite a
+# running binary and never disturb configs, tokens, or state.
+#
+# Usage:
+#   sh scripts/setup/install-scv-server.shs --apply [--bin PATH] [OPTIONS]
+#   sh scripts/setup/install-scv-server.shs --replace-bin PATH [OPTIONS]
+#   sh scripts/setup/install-scv-server.shs --rollback [OPTIONS]
+#   sh scripts/setup/install-scv-server.shs --check|--status [OPTIONS]
+#   sh scripts/setup/install-scv-server.shs --restart|--stop [OPTIONS]
+#   sh scripts/setup/install-scv-server.shs --remove [--purge] [OPTIONS]
+#
+# Options:
+#   --modes read,publish|read|publish   Units to manage (default: read,publish)
+#   --publish-mode ci|publish           Port 24321 mode (default: ci; serves /scv/v2/ci + /scv/v2/publish)
+#   --service-mode auto|systemd|pidfile Daemon backend (default: auto)
+#   --work-dir DIR                      WorkingDirectory for units (default: /home/yoon/dev/simple or $HOME)
+#   --read-port PORT                    Loopback read port when scaffolding config (default: 24322)
+#   --publish-port PORT                 Loopback publish/CI port when scaffolding config (default: 24321)
+#   --force-config                      Overwrite existing SDN configs and token.env
+#   --skip-probe                        Skip live HTTP/client probes during --check (for mock tests)
+#   --purge                             With --remove, also delete config and state directories
+set -eu
+
+ACTION=""
+BIN_PATH=""
+MODES="read,publish"
+PUBLISH_MODE="ci"
+SERVICE_MODE="auto"
+WORK_DIR=""
+READ_PORT="24322"
+PUBLISH_PORT="24321"
+FORCE_CONFIG=0
+SKIP_PROBE=0
+PURGE=0
+
+die() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --apply|--install) ACTION="apply" ;;
+        --replace-bin)
+            [ $# -ge 2 ] || die "--replace-bin requires a path"
+            ACTION="replace-bin"
+            BIN_PATH="$2"
+            shift
+            ;;
+        --rollback) ACTION="rollback" ;;
+        --check|--status) ACTION="check" ;;
+        --restart) ACTION="restart" ;;
+        --stop) ACTION="stop" ;;
+        --remove) ACTION="remove" ;;
+        --bin)
+            [ $# -ge 2 ] || die "--bin requires a path"
+            BIN_PATH="$2"
+            shift
+            ;;
+        --modes)
+            [ $# -ge 2 ] || die "--modes requires read,publish|read|publish"
+            MODES="$2"
+            shift
+            ;;
+        --publish-mode)
+            [ $# -ge 2 ] || die "--publish-mode requires ci|publish"
+            PUBLISH_MODE="$2"
+            shift
+            ;;
+        --service-mode)
+            [ $# -ge 2 ] || die "--service-mode requires auto|systemd|pidfile"
+            SERVICE_MODE="$2"
+            shift
+            ;;
+        --work-dir)
+            [ $# -ge 2 ] || die "--work-dir requires a directory"
+            WORK_DIR="$2"
+            shift
+            ;;
+        --read-port)
+            [ $# -ge 2 ] || die "--read-port requires a port"
+            READ_PORT="$2"
+            shift
+            ;;
+        --publish-port)
+            [ $# -ge 2 ] || die "--publish-port requires a port"
+            PUBLISH_PORT="$2"
+            shift
+            ;;
+        --force-config) FORCE_CONFIG=1 ;;
+        --skip-probe) SKIP_PROBE=1 ;;
+        --purge) PURGE=1 ;;
+        -h|--help)
+            sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *) die "unknown argument: $1" ;;
+    esac
+    shift
+done
+
+[ -n "$ACTION" ] || die "an action is required (--apply|--replace-bin|--rollback|--check|--restart|--stop|--remove)"
+
+case "$PUBLISH_MODE" in
+    ci|publish) ;;
+    *) die "invalid --publish-mode: $PUBLISH_MODE (expected ci|publish)" ;;
+esac
+
+ENABLE_READ=0
+ENABLE_PUBLISH=0
+OLD_IFS="$IFS"
+IFS=","
+for m in $MODES; do
+    case "$m" in
+        read) ENABLE_READ=1 ;;
+        publish) ENABLE_PUBLISH=1 ;;
+        *) IFS="$OLD_IFS"; die "invalid mode in --modes: $m" ;;
+    esac
+done
+IFS="$OLD_IFS"
+[ "$ENABLE_READ" -eq 1 ] || [ "$ENABLE_PUBLISH" -eq 1 ] || die "--modes must include read and/or publish"
+
+if [ -z "$WORK_DIR" ]; then
+    if [ -d "/home/yoon/dev/simple" ]; then
+        WORK_DIR="/home/yoon/dev/simple"
+    else
+        WORK_DIR="$HOME"
+    fi
+fi
+
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/scv-server"
+RELEASES_DIR="${DATA_DIR}/releases"
+CURRENT_LINK="${DATA_DIR}/current"
+PREVIOUS_LINK="${DATA_DIR}/previous"
+RUN_PUBLISH_SCRIPT="${DATA_DIR}/run-publish.shs"
+
+BIN_DIR="${HOME}/.local/bin"
+BIN_LINK="${BIN_DIR}/scv-gateway"
+SCV_ALIAS="${BIN_DIR}/scv"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/scv-server"
+READ_CFG="${CONFIG_DIR}/read-gateway.sdn"
+PUBLISH_CFG="${CONFIG_DIR}/publish-gateway.sdn"
+TOKEN_ENV="${CONFIG_DIR}/token.env"
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/scv-server"
+SCRATCH_DIR="${STATE_DIR}/scratch"
+OUTBOX_DIR="${STATE_DIR}/outbox"
+CI_SCRATCH_DIR="${STATE_DIR}/ci-scratch"
+RUN_DIR="${STATE_DIR}/run"
+
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+READ_UNIT="scv-gateway-read"
+PUBLISH_UNIT="scv-gateway-publish"
+
+have_systemd_user() {
+    command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+resolve_service_mode() {
+    case "$SERVICE_MODE" in
+        systemd)
+            have_systemd_user || die "systemd --user is not available"
+            echo "systemd"
+            ;;
+        pidfile) echo "pidfile" ;;
+        auto)
+            if have_systemd_user; then echo "systemd"; else echo "pidfile"; fi
+            ;;
+        *) die "invalid --service-mode: $SERVICE_MODE" ;;
+    esac
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "neither sha256sum nor shasum is available"
+    fi
+}
+
+gen_hex_token() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 32
+    else
+        od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+atomic_symlink() {
+    target="$1"
+    link="$2"
+    tmp="${link}.tmp.$$"
+    ln -sfn "$target" "$tmp"
+    mv -Tf "$tmp" "$link" 2>/dev/null || {
+        rm -f "$tmp"
+        ln -sfn "$target" "$link"
+    }
+}
+
+sdn_get_value() {
+    file="$1"
+    key="$2"
+    default="$3"
+    if [ ! -f "$file" ]; then
+        echo "$default"
+        return
+    fi
+    val="$(awk -v k="$key" '
+        $0 ~ "^[[:space:]]*" k ":[[:space:]]*" {
+            sub("^[[:space:]]*" k ":[[:space:]]*", "")
+            gsub(/^"|"$/, "")
+            gsub(/[[:space:]]+$/, "")
+            print
+            exit
+        }
+    ' "$file")"
+    if [ -n "$val" ]; then echo "$val"; else echo "$default"; fi
+}
+
+ensure_dirs() {
+    mkdir -p "$RELEASES_DIR" "$BIN_DIR" "$CONFIG_DIR" "$STATE_DIR" \
+        "$SCRATCH_DIR" "$OUTBOX_DIR" "$CI_SCRATCH_DIR" "$RUN_DIR"
+    chmod 0700 "$CONFIG_DIR" "$STATE_DIR" "$SCRATCH_DIR" "$OUTBOX_DIR" "$CI_SCRATCH_DIR" "$RUN_DIR"
+}
+
+stage_binary() {
+    src="$1"
+    [ -f "$src" ] || die "binary does not exist: $src"
+    [ -x "$src" ] || die "binary is not executable: $src"
+    ensure_dirs
+    sha="$(sha256_file "$src")"
+    sha12="$(printf '%s' "$sha" | cut -c1-12)"
+    ts="$(date -u +%Y%m%dT%H%M%SZ)"
+    dest="${RELEASES_DIR}/scv-gateway-${ts}-${sha12}"
+    if [ -e "$dest" ]; then
+        dest="${dest}-$$"
+    fi
+    cp -f "$src" "$dest"
+    chmod 0755 "$dest"
+    old_target=""
+    old_sha=""
+    if [ -L "$CURRENT_LINK" ]; then
+        old_target="$(readlink "$CURRENT_LINK")"
+        if [ -f "$old_target" ]; then
+            old_sha="$(sha256_file "$old_target")"
+        fi
+    fi
+    if [ -n "$old_target" ] && [ "$old_target" != "$dest" ]; then
+        atomic_symlink "$old_target" "$PREVIOUS_LINK"
+    fi
+    atomic_symlink "$dest" "$CURRENT_LINK"
+    if [ -f "$BIN_LINK" ] && [ ! -L "$BIN_LINK" ]; then
+        rm -f "$BIN_LINK"
+    fi
+    atomic_symlink "$CURRENT_LINK" "$BIN_LINK"
+    atomic_symlink "scv-gateway" "$SCV_ALIAS"
+    if [ -n "$old_sha" ]; then
+        echo "Replaced scv-gateway: old=${old_sha} -> new=${sha} (${dest})"
+    else
+        echo "Staged scv-gateway: sha256=${sha} (${dest})"
+    fi
+}
+
+ensure_initial_binary() {
+    ensure_dirs
+    if [ -n "$BIN_PATH" ]; then
+        stage_binary "$BIN_PATH"
+        return
+    fi
+    if [ -L "$CURRENT_LINK" ] && [ -x "$CURRENT_LINK" ]; then
+        atomic_symlink "$CURRENT_LINK" "$BIN_LINK"
+        atomic_symlink "scv-gateway" "$SCV_ALIAS"
+        return
+    fi
+    if [ -f "$BIN_LINK" ] && [ ! -L "$BIN_LINK" ] && [ -x "$BIN_LINK" ]; then
+        echo "Migrating existing regular binary ${BIN_LINK} into releases/..."
+        stage_binary "$BIN_LINK"
+        return
+    fi
+    die "no binary found; pass --bin <path-to-scv-gateway>"
+}
+
+ensure_configs() {
+    ensure_dirs
+    if [ "$FORCE_CONFIG" -eq 1 ] || [ ! -f "$TOKEN_ENV" ]; then
+        tok="$(gen_hex_token)"
+        umask 077
+        printf 'SCV_GATEWAY_TOKEN=%s\n' "$tok" > "$TOKEN_ENV"
+        chmod 0600 "$TOKEN_ENV"
+        echo "Generated ${TOKEN_ENV} (0600, token value not printed)"
+    fi
+    if [ "$FORCE_CONFIG" -eq 1 ] || [ ! -f "$READ_CFG" ]; then
+        umask 077
+        cat > "$READ_CFG" <<EOF
+version: 1
+repository: simple
+listen_host: "127.0.0.1"
+listen_port: ${READ_PORT}
+bearer_token_env: SCV_GATEWAY_TOKEN
+github_host: github.com
+github_owner: ormastes
+github_repository: simple
+github_repository_id: "1175797696"
+EOF
+        chmod 0600 "$READ_CFG"
+        echo "Wrote ${READ_CFG}"
+    fi
+    if [ "$FORCE_CONFIG" -eq 1 ] || [ ! -f "$PUBLISH_CFG" ]; then
+        umask 077
+        cat > "$PUBLISH_CFG" <<EOF
+version: 2
+repository: simple
+listen_host: "127.0.0.1"
+listen_port: ${PUBLISH_PORT}
+bearer_token_env: SCV_GATEWAY_TOKEN
+github_host: github.com
+github_owner: ormastes
+github_repository: simple
+github_repository_id: "1175797696"
+remote: "https://github.com/ormastes/simple"
+source_root: "${WORK_DIR}"
+scratch_parent: "${SCRATCH_DIR}"
+outbox_root: "${OUTBOX_DIR}"
+principal_id: "yoon-local-client"
+base_ref: "refs/heads/release/1.0.0"
+allow_prepare: true
+allow_reconcile: true
+allow_topic_publish: true
+allow_landing_reconcile: true
+allow_landing_observation_write: true
+landing_request_budget: 12
+allow_overlay_base_tree: true
+EOF
+        chmod 0600 "$PUBLISH_CFG"
+        echo "Wrote ${PUBLISH_CFG}"
+    fi
+}
+
+write_publish_wrapper() {
+    ensure_dirs
+    if [ "$PUBLISH_MODE" = "ci" ]; then
+        cat > "$RUN_PUBLISH_SCRIPT" <<EOF
+#!/bin/sh
+set -eu
+BIN="${CURRENT_LINK}"
+CFG="${PUBLISH_CFG}"
+CI_SCRATCH="${CI_SCRATCH_DIR}"
+if [ -n "\${SCV_CI_SIGNER_KEY_ID:-}" ] && [ -n "\${SCV_CI_SIGNER_SEED:-}" ]; then
+    exec "\$BIN" gateway ci serve --config "\$CFG" --ci-scratch "\$CI_SCRATCH" --development-loopback --reason "local-host-scv-ci-publish-gateway" --signer-key-id "\$SCV_CI_SIGNER_KEY_ID" --signer-seed-env SCV_CI_SIGNER_SEED
+fi
+exec "\$BIN" gateway ci serve --config "\$CFG" --ci-scratch "\$CI_SCRATCH" --development-loopback --reason "local-host-scv-ci-publish-gateway"
+EOF
+    else
+        cat > "$RUN_PUBLISH_SCRIPT" <<EOF
+#!/bin/sh
+set -eu
+exec "${CURRENT_LINK}" gateway publish-serve --config "${PUBLISH_CFG}" --development-loopback --reason "local-host-scv-gateway-release-1-0-0"
+EOF
+    fi
+    chmod 0755 "$RUN_PUBLISH_SCRIPT"
+}
+
+write_systemd_units() {
+    mkdir -p "$UNIT_DIR"
+    if [ "$ENABLE_READ" -eq 1 ]; then
+        cat > "${UNIT_DIR}/${READ_UNIT}.service" <<EOF
+[Unit]
+Description=SCV Read-Only Gateway v1 (loopback)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${WORK_DIR}
+EnvironmentFile=${TOKEN_ENV}
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=${CURRENT_LINK} gateway serve --config ${READ_CFG} --development-loopback --reason "local-host-scv-read-gateway-release-1-0-0"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+    fi
+    if [ "$ENABLE_PUBLISH" -eq 1 ]; then
+        write_publish_wrapper
+        if [ "$PUBLISH_MODE" = "ci" ]; then
+            desc="SCV Combined CI and Publish Gateway v2 (loopback)"
+        else
+            desc="SCV GitHub Publish Gateway v2 (loopback)"
+        fi
+        cat > "${UNIT_DIR}/${PUBLISH_UNIT}.service" <<EOF
+[Unit]
+Description=${desc}
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=${WORK_DIR}
+EnvironmentFile=${TOKEN_ENV}
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=${RUN_PUBLISH_SCRIPT}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+    fi
+}
+
+pid_alive() {
+    pf="$1"
+    [ -f "$pf" ] || return 1
+    pid="$(cat "$pf" 2>/dev/null || true)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+pidfile_stop_one() {
+    name="$1"
+    pf="${RUN_DIR}/${name}.pid"
+    if pid_alive "$pf"; then
+        pid="$(cat "$pf")"
+        kill "$pid" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$pf"
+}
+
+pidfile_start_one() {
+    name="$1"
+    pidfile_stop_one "$name"
+    log="${RUN_DIR}/${name}.log"
+    pf="${RUN_DIR}/${name}.pid"
+    if [ "$name" = "$READ_UNIT" ]; then
+        (
+            cd "$WORK_DIR"
+            set -a
+            # shellcheck disable=SC1090
+            . "$TOKEN_ENV"
+            set +a
+            nohup "$CURRENT_LINK" gateway serve --config "$READ_CFG" --development-loopback --reason "local-host-scv-read-gateway-release-1-0-0" >> "$log" 2>&1 &
+            echo $! > "$pf"
+        )
+    else
+        write_publish_wrapper
+        (
+            cd "$WORK_DIR"
+            set -a
+            # shellcheck disable=SC1090
+            . "$TOKEN_ENV"
+            set +a
+            nohup "$RUN_PUBLISH_SCRIPT" >> "$log" 2>&1 &
+            echo $! > "$pf"
+        )
+    fi
+}
+
+start_or_restart_units() {
+    mode="$1"
+    if [ "$mode" = "systemd" ]; then
+        systemctl --user daemon-reload
+        if [ "$ENABLE_READ" -eq 1 ] && [ -f "${UNIT_DIR}/${READ_UNIT}.service" ]; then
+            systemctl --user enable "${READ_UNIT}.service" >/dev/null
+            systemctl --user restart "${READ_UNIT}.service"
+        fi
+        if [ "$ENABLE_PUBLISH" -eq 1 ] && [ -f "${UNIT_DIR}/${PUBLISH_UNIT}.service" ]; then
+            systemctl --user enable "${PUBLISH_UNIT}.service" >/dev/null
+            systemctl --user restart "${PUBLISH_UNIT}.service"
+        fi
+    else
+        if [ "$ENABLE_READ" -eq 1 ]; then pidfile_start_one "$READ_UNIT"; fi
+        if [ "$ENABLE_PUBLISH" -eq 1 ]; then pidfile_start_one "$PUBLISH_UNIT"; fi
+    fi
+}
+
+stop_units() {
+    mode="$1"
+    if [ "$mode" = "systemd" ]; then
+        if [ "$ENABLE_READ" -eq 1 ]; then systemctl --user stop "${READ_UNIT}.service" 2>/dev/null || true; fi
+        if [ "$ENABLE_PUBLISH" -eq 1 ]; then systemctl --user stop "${PUBLISH_UNIT}.service" 2>/dev/null || true; fi
+    else
+        if [ "$ENABLE_READ" -eq 1 ]; then pidfile_stop_one "$READ_UNIT"; fi
+        if [ "$ENABLE_PUBLISH" -eq 1 ]; then pidfile_stop_one "$PUBLISH_UNIT"; fi
+    fi
+}
+
+port_listening() {
+    port="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -Eq "127\\.0\\.0\\.1:${port}[[:space:]]|\\*:${port}[[:space:]]|:${port}[[:space:]]"
+    else
+        return 0
+    fi
+}
+
+wait_for_port() {
+    port="$1"
+    i=0
+    while [ "$i" -lt 25 ]; do
+        if port_listening "$port"; then return 0; fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+check_units() {
+    mode="$1"
+    fail=0
+    if [ -L "$CURRENT_LINK" ]; then
+        tgt="$(readlink "$CURRENT_LINK")"
+        if [ -f "$tgt" ]; then
+            echo "scv-gateway current -> ${tgt} (sha256=$(sha256_file "$tgt"))"
+        else
+            echo "FAIL — scv-gateway current target missing: ${tgt}"
+            fail=1
+        fi
+    else
+        echo "FAIL — scv-gateway current symlink missing: ${CURRENT_LINK}"
+        fail=1
+    fi
+
+    r_port="$(sdn_get_value "$READ_CFG" "listen_port" "$READ_PORT")"
+    p_port="$(sdn_get_value "$PUBLISH_CFG" "listen_port" "$PUBLISH_PORT")"
+    repo="$(sdn_get_value "$READ_CFG" "repository" "simple")"
+
+    if [ "$ENABLE_READ" -eq 1 ]; then
+        if [ "$mode" = "systemd" ]; then
+            state="$(systemctl --user is-active "${READ_UNIT}.service" 2>/dev/null || true)"
+            if [ "$state" = "active" ]; then
+                echo "OK — ${READ_UNIT}.service active"
+            else
+                echo "FAIL — ${READ_UNIT}.service state=${state:-unknown}"
+                fail=1
+            fi
+        else
+            if pid_alive "${RUN_DIR}/${READ_UNIT}.pid"; then
+                echo "OK — ${READ_UNIT} running (pid=$(cat "${RUN_DIR}/${READ_UNIT}.pid"))"
+            else
+                echo "FAIL — ${READ_UNIT} not running (pidfile mode)"
+                fail=1
+            fi
+        fi
+        if [ "$SKIP_PROBE" -eq 0 ]; then
+            if wait_for_port "$r_port"; then
+                echo "OK — read gateway listening on 127.0.0.1:${r_port}"
+            else
+                echo "FAIL — read gateway not listening on 127.0.0.1:${r_port}"
+                fail=1
+            fi
+            probe_out="$(set -a; . "$TOKEN_ENV"; set +a; "$CURRENT_LINK" gateway read --endpoint "http://127.0.0.1:${r_port}/scv/v1" --repository "$repo" --method capabilities --id "host-check-read" --token-env SCV_GATEWAY_TOKEN --development-loopback 2>&1)" || true
+            if printf '%s' "$probe_out" | grep -q 'status: ok'; then
+                echo "OK — read gateway capabilities probe passed"
+            else
+                echo "FAIL — read gateway capabilities probe failed: $(printf '%s' "$probe_out" | head -c 240)"
+                fail=1
+            fi
+        fi
+    fi
+
+    if [ "$ENABLE_PUBLISH" -eq 1 ]; then
+        if [ "$mode" = "systemd" ]; then
+            state="$(systemctl --user is-active "${PUBLISH_UNIT}.service" 2>/dev/null || true)"
+            if [ "$state" = "active" ]; then
+                echo "OK — ${PUBLISH_UNIT}.service active"
+            else
+                echo "FAIL — ${PUBLISH_UNIT}.service state=${state:-unknown}"
+                fail=1
+            fi
+        else
+            if pid_alive "${RUN_DIR}/${PUBLISH_UNIT}.pid"; then
+                echo "OK — ${PUBLISH_UNIT} running (pid=$(cat "${RUN_DIR}/${PUBLISH_UNIT}.pid"))"
+            else
+                echo "FAIL — ${PUBLISH_UNIT} not running (pidfile mode)"
+                fail=1
+            fi
+        fi
+        if [ "$SKIP_PROBE" -eq 0 ]; then
+            if wait_for_port "$p_port"; then
+                echo "OK — publish/CI gateway listening on 127.0.0.1:${p_port}"
+            else
+                echo "FAIL — publish/CI gateway not listening on 127.0.0.1:${p_port}"
+                fail=1
+            fi
+            if [ -f "$RUN_PUBLISH_SCRIPT" ] && grep -q 'gateway ci serve' "$RUN_PUBLISH_SCRIPT"; then
+                ci_out="$(set -a; . "$TOKEN_ENV"; set +a; "$CURRENT_LINK" gateway ci client status --url "http://127.0.0.1:${p_port}/scv/v2/ci" --repository "$repo" --token-env SCV_GATEWAY_TOKEN --operation-id "host-probe-1" --development-loopback 2>&1)" || true
+                if printf '%s' "$ci_out" | grep -Eq 'scv\.gateway\.ci|publication: not_acceptance' && ! printf '%s' "$ci_out" | grep -Eq 'gateway_endpoint_denied|connection refused|ci_client_http_failed'; then
+                    echo "OK — CI/publish gateway /scv/v2/ci endpoint responded"
+                else
+                    echo "FAIL — CI/publish gateway probe failed: $(printf '%s' "$ci_out" | head -c 240)"
+                    fail=1
+                fi
+            fi
+        fi
+    fi
+
+    [ "$fail" -eq 0 ]
+}
+
+MODE="$(resolve_service_mode)"
+
+case "$ACTION" in
+    apply)
+        ensure_initial_binary
+        ensure_configs
+        if [ "$MODE" = "systemd" ]; then
+            write_systemd_units
+        fi
+        start_or_restart_units "$MODE"
+        check_units "$MODE"
+        ;;
+    replace-bin)
+        stage_binary "$BIN_PATH"
+        start_or_restart_units "$MODE"
+        check_units "$MODE"
+        ;;
+    rollback)
+        [ -L "$PREVIOUS_LINK" ] || die "no previous release symlink found at ${PREVIOUS_LINK}"
+        prev_target="$(readlink "$PREVIOUS_LINK")"
+        [ -x "$prev_target" ] || die "previous release is not executable: ${prev_target}"
+        cur_target=""
+        if [ -L "$CURRENT_LINK" ]; then
+            cur_target="$(readlink "$CURRENT_LINK")"
+        fi
+        atomic_symlink "$prev_target" "$CURRENT_LINK"
+        if [ -n "$cur_target" ] && [ "$cur_target" != "$prev_target" ]; then
+            atomic_symlink "$cur_target" "$PREVIOUS_LINK"
+        fi
+        echo "Rolled back scv-gateway -> ${prev_target} (sha256=$(sha256_file "$prev_target"))"
+        start_or_restart_units "$MODE"
+        check_units "$MODE"
+        ;;
+    restart)
+        start_or_restart_units "$MODE"
+        check_units "$MODE"
+        ;;
+    stop)
+        stop_units "$MODE"
+        echo "Stopped SCV gateway unit(s)"
+        ;;
+    check)
+        check_units "$MODE"
+        ;;
+    remove)
+        stop_units "$MODE"
+        if [ "$MODE" = "systemd" ]; then
+            if [ "$ENABLE_READ" -eq 1 ]; then
+                systemctl --user disable "${READ_UNIT}.service" >/dev/null 2>&1 || true
+                rm -f "${UNIT_DIR}/${READ_UNIT}.service"
+            fi
+            if [ "$ENABLE_PUBLISH" -eq 1 ]; then
+                systemctl --user disable "${PUBLISH_UNIT}.service" >/dev/null 2>&1 || true
+                rm -f "${UNIT_DIR}/${PUBLISH_UNIT}.service"
+            fi
+            systemctl --user daemon-reload
+        fi
+        if [ "$PURGE" -eq 1 ]; then
+            rm -rf "$CONFIG_DIR" "$STATE_DIR" "$DATA_DIR"
+            rm -f "$BIN_LINK" "$SCV_ALIAS"
+            echo "Removed SCV gateway units, binaries, configs, and state"
+        else
+            echo "Removed SCV gateway units (preserved configs, state, and releases)"
+        fi
+        ;;
+esac

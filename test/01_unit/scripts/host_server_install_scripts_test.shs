@@ -1,0 +1,106 @@
+#!/bin/sh
+# Isolated test for host server install scripts (SCV, Orchestrator, CS Server).
+# Runs strictly inside a temporary HOME/XDG sandbox using --service-mode pidfile
+# and lightweight mock binaries — never touches real host services or configs.
+set -eu
+
+REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+SCV_SCRIPT="${REPO_ROOT}/scripts/setup/install-scv-server.shs"
+ORCH_SCRIPT="${REPO_ROOT}/scripts/setup/install-orch-server.shs"
+CS_SCRIPT="${REPO_ROOT}/scripts/setup/install-cs-server.shs"
+CHECK_SCRIPT="${REPO_ROOT}/scripts/setup/check-host-servers.shs"
+
+for s in "$SCV_SCRIPT" "$ORCH_SCRIPT" "$CS_SCRIPT" "$CHECK_SCRIPT"; do
+    sh -n "$s"
+done
+echo "PASS — sh -n syntax checks"
+
+TMP_ROOT="$(mktemp -d)"
+cleanup() {
+    HOME="$TMP_ROOT/home" \
+    XDG_DATA_HOME="$TMP_ROOT/data" \
+    XDG_CONFIG_HOME="$TMP_ROOT/config" \
+    XDG_STATE_HOME="$TMP_ROOT/state" \
+    sh "$SCV_SCRIPT" --service-mode pidfile --remove --purge >/dev/null 2>&1 || true
+    HOME="$TMP_ROOT/home" \
+    XDG_DATA_HOME="$TMP_ROOT/data" \
+    XDG_CONFIG_HOME="$TMP_ROOT/config" \
+    XDG_STATE_HOME="$TMP_ROOT/state" \
+    sh "$ORCH_SCRIPT" --service-mode pidfile --remove --purge >/dev/null 2>&1 || true
+    HOME="$TMP_ROOT/home" \
+    XDG_DATA_HOME="$TMP_ROOT/data" \
+    XDG_CONFIG_HOME="$TMP_ROOT/config" \
+    XDG_STATE_HOME="$TMP_ROOT/state" \
+    sh "$CS_SCRIPT" --service-mode pidfile --remove --purge >/dev/null 2>&1 || true
+    rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+export HOME="$TMP_ROOT/home"
+export XDG_DATA_HOME="$TMP_ROOT/data"
+export XDG_CONFIG_HOME="$TMP_ROOT/config"
+export XDG_STATE_HOME="$TMP_ROOT/state"
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$TMP_ROOT/mock"
+
+cat > "$TMP_ROOT/mock/bin-v1" <<'EOF'
+#!/bin/sh
+# mock server v1
+exec sleep 60
+EOF
+cat > "$TMP_ROOT/mock/bin-v2" <<'EOF'
+#!/bin/sh
+# mock server v2
+exec sleep 60
+EOF
+chmod +x "$TMP_ROOT/mock/bin-v1" "$TMP_ROOT/mock/bin-v2"
+
+V1_SHA="$(sha256sum "$TMP_ROOT/mock/bin-v1" | awk '{print $1}')"
+V2_SHA="$(sha256sum "$TMP_ROOT/mock/bin-v2" | awk '{print $1}')"
+
+# --- SCV lifecycle ---
+sh "$SCV_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --apply --bin "$TMP_ROOT/mock/bin-v1"
+[ "$(sha256sum "$XDG_DATA_HOME/scv-server/current" | awk '{print $1}')" = "$V1_SHA" ]
+TOK_BEFORE="$(sha256sum "$XDG_CONFIG_HOME/scv-server/token.env" | awk '{print $1}')"
+sh "$SCV_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --replace-bin "$TMP_ROOT/mock/bin-v2"
+[ "$(sha256sum "$XDG_DATA_HOME/scv-server/current" | awk '{print $1}')" = "$V2_SHA" ]
+[ "$(sha256sum "$XDG_CONFIG_HOME/scv-server/token.env" | awk '{print $1}')" = "$TOK_BEFORE" ]
+sh "$SCV_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --rollback
+[ "$(sha256sum "$XDG_DATA_HOME/scv-server/current" | awk '{print $1}')" = "$V1_SHA" ]
+echo "PASS — SCV apply/replace-bin/rollback/token-preserved"
+
+# --- Orchestrator lifecycle ---
+sh "$ORCH_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --apply --bin "$TMP_ROOT/mock/bin-v1" --worker-serve-bin "$TMP_ROOT/mock/bin-v1"
+[ "$(sha256sum "$XDG_DATA_HOME/simple-orchestrator/caret-current" | awk '{print $1}')" = "$V1_SHA" ]
+[ "$(sha256sum "$XDG_DATA_HOME/simple-orchestrator/worker-serve-current" | awk '{print $1}')" = "$V1_SHA" ]
+sh "$ORCH_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --replace-bin "$TMP_ROOT/mock/bin-v2"
+[ "$(sha256sum "$XDG_DATA_HOME/simple-orchestrator/caret-current" | awk '{print $1}')" = "$V2_SHA" ]
+sh "$ORCH_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --replace-worker-serve-bin "$TMP_ROOT/mock/bin-v2"
+[ "$(sha256sum "$XDG_DATA_HOME/simple-orchestrator/worker-serve-current" | awk '{print $1}')" = "$V2_SHA" ]
+sh "$ORCH_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --rollback
+[ "$(sha256sum "$XDG_DATA_HOME/simple-orchestrator/caret-current" | awk '{print $1}')" = "$V1_SHA" ]
+[ "$(sha256sum "$XDG_DATA_HOME/simple-orchestrator/worker-serve-current" | awk '{print $1}')" = "$V1_SHA" ]
+echo "PASS — Orchestrator apply/replace/rollback"
+
+# --- CS Server lifecycle ---
+sh "$CS_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --apply --bin "$TMP_ROOT/mock/bin-v1"
+[ "$(sha256sum "$XDG_DATA_HOME/cs-server/current" | awk '{print $1}')" = "$V1_SHA" ]
+CS_TOK_BEFORE="$(sha256sum "$XDG_CONFIG_HOME/cs-server/token.env" | awk '{print $1}')"
+sh "$CS_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --replace-bin "$TMP_ROOT/mock/bin-v2"
+[ "$(sha256sum "$XDG_DATA_HOME/cs-server/current" | awk '{print $1}')" = "$V2_SHA" ]
+[ "$(sha256sum "$XDG_CONFIG_HOME/cs-server/token.env" | awk '{print $1}')" = "$CS_TOK_BEFORE" ]
+sh "$CS_SCRIPT" --service-mode pidfile --work-dir "$TMP_ROOT" --skip-probe --rollback
+[ "$(sha256sum "$XDG_DATA_HOME/cs-server/current" | awk '{print $1}')" = "$V1_SHA" ]
+echo "PASS — CS Server apply/replace-bin/rollback/token-preserved"
+
+# --- Combined check ---
+sh "$CHECK_SCRIPT" --service-mode pidfile --skip-probe | grep -q 'HOST_SERVERS_STATUS: PASS'
+echo "PASS — check-host-servers.shs"
+
+# --- Remove without purge preserves config ---
+sh "$SCV_SCRIPT" --service-mode pidfile --remove
+sh "$ORCH_SCRIPT" --service-mode pidfile --remove
+sh "$CS_SCRIPT" --service-mode pidfile --remove
+[ -f "$XDG_CONFIG_HOME/scv-server/token.env" ]
+[ -f "$XDG_CONFIG_HOME/cs-server/token.env" ]
+echo "PASS — --remove preserves configs"
+echo "ALL_INSTALL_SCRIPT_TESTS_PASS"
