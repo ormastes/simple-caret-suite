@@ -1,0 +1,406 @@
+#![allow(primitive_api)] # Section 8 cs_server.sdn policy decoder exposes revisions, counts, and flags
+# CS Server Section 8 Table-Form Policy Decoder & Validator (`cs_server.sdn`)
+#
+# Strict bounded decoder supporting:
+#   - `cs_server_v1 |field, value|`
+#   - `cs_profiles |sub_id, provider, host, browser_ref, retention|`
+#   - `cs_endpoints |id, engine, host, origin, auth_ref, trust_ref, owner, launch_ref|`
+#   - `cs_routes |alias, endpoint_id, model_id, max_inflight, allow_cloud, enabled|`
+#   - `cs_api_accounts |id, provider, host, auth_ref, project_ref, enabled|`
+#   - `cs_api_routes |alias, account_id, model_id, spend_policy, enabled|`
+#
+# Rejects duplicate IDs/aliases, unknown headers, wrong column counts, unsafe
+# paths (`..`), inline raw secrets, invalid engines, unresolved active refs,
+# and cloud fallback on local aliases.
+
+use app.llm_caret.json_helpers.{jo6, jp, js}
+use app.llm_caret.model_catalog_v1.{
+    model_endpoint_is_loopback_v1,
+    model_endpoint_is_subnet_probe_v1
+}
+
+pub struct CsPolicyProfileV1:
+    sub_id: text
+    provider: text
+    host: text
+    browser_ref: text
+    retention: text
+
+pub struct CsPolicyEndpointV1:
+    id: text
+    engine: text
+    host: text
+    origin: text
+    auth_ref: text
+    trust_ref: text
+    owner: text
+    launch_ref: text
+
+pub struct CsPolicyRouteV1:
+    alias: text
+    endpoint_id: text
+    model_id: text
+    max_inflight: i64
+    allow_cloud: bool
+    enabled: bool
+
+pub struct CsPolicyApiAccountV1:
+    id: text
+    provider: text
+    host: text
+    auth_ref: text
+    project_ref: text
+    enabled: bool
+
+pub struct CsPolicyApiRouteV1:
+    alias: text
+    account_id: text
+    model_id: text
+    spend_policy: text
+    enabled: bool
+
+pub struct CsServerPolicyDocV1:
+    schema_version: i64 = 1
+    revision: i64 = 1
+    listener: text = "loopback"
+    pairing: text = "required"
+    default_host: text = "local"
+    timezone: text = "UTC"
+    allow_cloud_fallback: bool = false
+    profiles: [CsPolicyProfileV1] = []
+    endpoints: [CsPolicyEndpointV1] = []
+    routes: [CsPolicyRouteV1] = []
+    api_accounts: [CsPolicyApiAccountV1] = []
+    api_routes: [CsPolicyApiRouteV1] = []
+
+fn _is_safe_ascii(value: text) -> bool:
+    for b in value.bytes():
+        if b < 32 or b > 126:
+            return false
+    true
+
+fn _parse_pos_i64(raw: text) -> i64:
+    val s = raw.trim()
+    if s == "":
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < s.byte_len():
+        val b = s.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
+
+fn _parse_bool_strict(raw: text) -> Result<bool, text>:
+    val low = raw.trim().lower()
+    if low == "true":
+        return Ok(true)
+    if low == "false":
+        return Ok(false)
+    Err("cs-policy-v1-invalid-bool:" + raw)
+
+fn _looks_like_raw_secret(value: text) -> bool:
+    val v = value.trim().lower()
+    (v.contains("sk-") or v.contains("ghp_") or v.contains("gho_") or
+        v.contains("github_pat_") or v.contains("aiza") or v.contains("xox") or
+        v.contains("bearer ") or v.contains("-----begin ") or
+        v.contains("api_key=") or v.contains("apikey=") or
+        v.contains("password=") or v.contains("token="))
+
+fn _has_unsafe_path(value: text) -> bool:
+    value.contains("..")
+
+fn _is_valid_engine(engine: text) -> bool:
+    val e = engine.trim().lower()
+    e == "slang" or e == "ollama" or e == "vllm" or e == "llama_cpp" or e == "openai_compat"
+
+fn _is_local_engine(engine: text) -> bool:
+    val e = engine.trim().lower()
+    e == "slang" or e == "ollama"
+
+fn _split_csv_cells(line: text) -> Result<[text], text>:
+    if not _is_safe_ascii(line):
+        return Err("cs-policy-v1-non-ascii")
+    var cells: [text] = []
+    val n = line.byte_len()
+    var i: i64 = 0
+    while i < n:
+        while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+            i = i + 1
+        if i >= n:
+            break
+        if line.substring(i, i + 1) == "\"":
+            i = i + 1
+            var out = ""
+            var closed = false
+            while i < n:
+                val ch = line.substring(i, i + 1)
+                if ch == "\\":
+                    if i + 2 > n:
+                        return Err("cs-policy-v1-malformed-escape")
+                    val code = line.substring(i + 1, i + 2)
+                    if code == "\"" or code == "\\":
+                        out = out + code
+                    else:
+                        return Err("cs-policy-v1-malformed-escape")
+                    i = i + 2
+                elif ch == "\"":
+                    closed = true
+                    i = i + 1
+                    break
+                else:
+                    out = out + ch
+                    i = i + 1
+            if not closed:
+                return Err("cs-policy-v1-unclosed-quote")
+            cells.push(out.trim())
+            while i < n and (line.substring(i, i + 1) == " " or line.substring(i, i + 1) == "\t"):
+                i = i + 1
+            if i < n:
+                if line.substring(i, i + 1) != ",":
+                    return Err("cs-policy-v1-expected-comma")
+                i = i + 1
+        else:
+            var out = ""
+            while i < n and line.substring(i, i + 1) != ",":
+                out = out + line.substring(i, i + 1)
+                i = i + 1
+            cells.push(out.trim())
+            if i < n and line.substring(i, i + 1) == ",":
+                i = i + 1
+    Ok(cells)
+
+fn _contains_text(items: [text], target: text) -> bool:
+    for it in items:
+        if it == target:
+            return true
+    false
+
+fn _find_endpoint_engine(endpoints: [CsPolicyEndpointV1], ep_id: text) -> text:
+    for ep in endpoints:
+        if ep.id == ep_id:
+            return ep.engine
+    ""
+
+fn _has_api_account(accounts: [CsPolicyApiAccountV1], acct_id: text) -> bool:
+    for a in accounts:
+        if a.id == acct_id:
+            return true
+    false
+
+pub fn cs_decode_server_policy_v1(source: text) -> Result<CsServerPolicyDocV1, text>:
+    if source.byte_len() > 262144:
+        return Err("cs-policy-v1-size-bound")
+    if source.trim() == "":
+        return Err("cs-policy-v1-empty")
+
+    var doc = CsServerPolicyDocV1()
+    var saw_header = false
+    var current_table = ""
+    var profile_ids: [text] = []
+    var endpoint_ids: [text] = []
+    var route_aliases: [text] = []
+    var api_account_ids: [text] = []
+    var api_route_aliases: [text] = []
+
+    val lines = source.split("\n")
+    var li: i64 = 0
+    while li < lines.len():
+        var raw_line = lines[li]
+        if raw_line.ends_with("\r"):
+            raw_line = raw_line.slice(0, raw_line.byte_len() - 1)
+        val trimmed = raw_line.trim()
+        if trimmed == "" or trimmed.starts_with("#"):
+            li = li + 1
+            continue
+        if not raw_line.starts_with(" ") and not raw_line.starts_with("\t"):
+            if trimmed == "cs_server_v1 |field, value|":
+                current_table = "cs_server_v1"
+                saw_header = true
+            elif trimmed == "cs_profiles |sub_id, provider, host, browser_ref, retention|":
+                current_table = "cs_profiles"
+            elif trimmed == "cs_endpoints |id, engine, host, origin, auth_ref, trust_ref, owner, launch_ref|":
+                current_table = "cs_endpoints"
+            elif trimmed == "cs_routes |alias, endpoint_id, model_id, max_inflight, allow_cloud, enabled|":
+                current_table = "cs_routes"
+            elif trimmed == "cs_api_accounts |id, provider, host, auth_ref, project_ref, enabled|":
+                current_table = "cs_api_accounts"
+            elif trimmed == "cs_api_routes |alias, account_id, model_id, spend_policy, enabled|":
+                current_table = "cs_api_routes"
+            else:
+                return Err("cs-policy-v1-unknown-table:" + trimmed)
+            li = li + 1
+            continue
+
+        if current_table == "":
+            return Err("cs-policy-v1-row-before-table")
+        val cells = _split_csv_cells(trimmed)?
+
+        if current_table == "cs_server_v1":
+            if cells.len() != 2:
+                return Err("cs-policy-v1-bad-column-count:cs_server_v1")
+            val k = cells[0]
+            val v = cells[1]
+            if k == "schema_version":
+                val sv = _parse_pos_i64(v)
+                if sv != 1:
+                    return Err("cs-policy-v1-unsupported-schema-version:" + v)
+                doc.schema_version = sv
+            elif k == "revision":
+                val rev = _parse_pos_i64(v)
+                if rev <= 0:
+                    return Err("cs-policy-v1-invalid-revision:" + v)
+                doc.revision = rev
+            elif k == "listener":
+                if v != "loopback" and v != "lan":
+                    return Err("cs-policy-v1-invalid-listener:" + v)
+                doc.listener = v
+            elif k == "pairing":
+                doc.pairing = v
+            elif k == "default_host":
+                doc.default_host = v
+            elif k == "timezone":
+                doc.timezone = v
+            elif k == "allow_cloud_fallback":
+                val acf = _parse_bool_strict(v)?
+                if acf:
+                    return Err("cs-policy-v1-cloud-fallback-forbidden")
+                doc.allow_cloud_fallback = false
+            else:
+                pass
+        elif current_table == "cs_profiles":
+            if cells.len() != 5:
+                return Err("cs-policy-v1-bad-column-count:cs_profiles")
+            val sub_id = cells[0]
+            if sub_id == "" or _contains_text(profile_ids, sub_id):
+                return Err("cs-policy-v1-duplicate-or-empty-profile:" + sub_id)
+            if _has_unsafe_path(cells[3]):
+                return Err("cs-policy-v1-unsafe-path:" + cells[3])
+            profile_ids.push(sub_id)
+            doc.profiles.push(CsPolicyProfileV1(
+                sub_id: sub_id,
+                provider: cells[1],
+                host: cells[2],
+                browser_ref: cells[3],
+                retention: cells[4]
+            ))
+        elif current_table == "cs_endpoints":
+            if cells.len() != 8:
+                return Err("cs-policy-v1-bad-column-count:cs_endpoints")
+            val ep_id = cells[0]
+            val engine = cells[1].lower()
+            if ep_id == "" or _contains_text(endpoint_ids, ep_id):
+                return Err("cs-policy-v1-duplicate-or-empty-endpoint:" + ep_id)
+            if not _is_valid_engine(engine):
+                return Err("cs-policy-v1-invalid-engine:" + cells[1])
+            if _has_unsafe_path(cells[3]) or _has_unsafe_path(cells[4]) or _has_unsafe_path(cells[5]) or _has_unsafe_path(cells[7]):
+                return Err("cs-policy-v1-unsafe-path-in-endpoint:" + ep_id)
+            if _looks_like_raw_secret(cells[3]) or _looks_like_raw_secret(cells[4]) or _looks_like_raw_secret(cells[5]):
+                return Err("cs-policy-v1-raw-secret-in-endpoint:" + ep_id)
+            val ep_origin = cells[3]
+            if ep_origin != "-":
+                if ep_origin.contains("@") or ep_origin.contains("\\"):
+                    return Err("cs-policy-v1-invalid-url-authority:" + ep_id)
+                if model_endpoint_is_subnet_probe_v1(ep_origin):
+                    return Err("cs-policy-v1-subnet-probe-forbidden:" + ep_id)
+                if engine == "slang" and not model_endpoint_is_loopback_v1(ep_origin):
+                    return Err("cs-policy-v1-slang-must-be-loopback:" + ep_id)
+            endpoint_ids.push(ep_id)
+            doc.endpoints.push(CsPolicyEndpointV1(
+                id: ep_id,
+                engine: engine,
+                host: cells[2],
+                origin: cells[3],
+                auth_ref: cells[4],
+                trust_ref: cells[5],
+                owner: cells[6],
+                launch_ref: cells[7]
+            ))
+        elif current_table == "cs_routes":
+            if cells.len() != 6:
+                return Err("cs-policy-v1-bad-column-count:cs_routes")
+            val alias = cells[0]
+            if alias == "" or _contains_text(route_aliases, alias):
+                return Err("cs-policy-v1-duplicate-or-empty-route:" + alias)
+            val max_inf = _parse_pos_i64(cells[3])
+            if max_inf <= 0:
+                return Err("cs-policy-v1-invalid-max-inflight:" + cells[3])
+            val allow_cloud = _parse_bool_strict(cells[4])?
+            val enabled = _parse_bool_strict(cells[5])?
+            route_aliases.push(alias)
+            doc.routes.push(CsPolicyRouteV1(
+                alias: alias,
+                endpoint_id: cells[1],
+                model_id: cells[2],
+                max_inflight: max_inf,
+                allow_cloud: allow_cloud,
+                enabled: enabled
+            ))
+        elif current_table == "cs_api_accounts":
+            if cells.len() != 6:
+                return Err("cs-policy-v1-bad-column-count:cs_api_accounts")
+            val aid = cells[0]
+            if aid == "" or _contains_text(api_account_ids, aid):
+                return Err("cs-policy-v1-duplicate-or-empty-api-account:" + aid)
+            if _looks_like_raw_secret(cells[3]) or _looks_like_raw_secret(cells[4]):
+                return Err("cs-policy-v1-raw-secret-in-api-account:" + aid)
+            if _has_unsafe_path(cells[3]):
+                return Err("cs-policy-v1-unsafe-path-in-api-account:" + aid)
+            val enabled = _parse_bool_strict(cells[5])?
+            api_account_ids.push(aid)
+            doc.api_accounts.push(CsPolicyApiAccountV1(
+                id: aid,
+                provider: cells[1],
+                host: cells[2],
+                auth_ref: cells[3],
+                project_ref: cells[4],
+                enabled: enabled
+            ))
+        elif current_table == "cs_api_routes":
+            if cells.len() != 5:
+                return Err("cs-policy-v1-bad-column-count:cs_api_routes")
+            val alias = cells[0]
+            if alias == "" or _contains_text(api_route_aliases, alias):
+                return Err("cs-policy-v1-duplicate-or-empty-api-route:" + alias)
+            val enabled = _parse_bool_strict(cells[4])?
+            api_route_aliases.push(alias)
+            doc.api_routes.push(CsPolicyApiRouteV1(
+                alias: alias,
+                account_id: cells[1],
+                model_id: cells[2],
+                spend_policy: cells[3],
+                enabled: enabled
+            ))
+        li = li + 1
+
+    if not saw_header:
+        return Err("cs-policy-v1-missing-server-header")
+
+    # Cross-table validation
+    for r in doc.routes:
+        val eng = _find_endpoint_engine(doc.endpoints, r.endpoint_id)
+        if r.enabled and eng == "":
+            return Err("cs-policy-v1-unresolved-endpoint:" + r.endpoint_id)
+        if eng != "" and _is_local_engine(eng) and r.allow_cloud:
+            return Err("cs-policy-v1-cloud-forbidden-on-local-route:" + r.alias)
+    for ar in doc.api_routes:
+        if ar.enabled and not _has_api_account(doc.api_accounts, ar.account_id):
+            return Err("cs-policy-v1-unresolved-api-account:" + ar.account_id)
+
+    Ok(doc)
+
+pub fn cs_server_policy_doc_summary_json_v1(doc: CsServerPolicyDocV1) -> text:
+    jo6(
+        jp("schema_version", doc.schema_version.to_text()),
+        jp("revision", doc.revision.to_text()),
+        jp("listener", js(doc.listener)),
+        jp("profiles_count", doc.profiles.len().to_text()),
+        jp("endpoints_count", doc.endpoints.len().to_text()),
+        jp("routes_count", doc.routes.len().to_text())
+    )
+
+export CsPolicyProfileV1, CsPolicyEndpointV1, CsPolicyRouteV1
+export CsPolicyApiAccountV1, CsPolicyApiRouteV1, CsServerPolicyDocV1
+export cs_decode_server_policy_v1, cs_server_policy_doc_summary_json_v1

@@ -1,0 +1,199 @@
+# @cover src/app/cs_server/operations_v1.spl 80%
+# @cover src/app/cs_server/policy_v1_sdn.spl 80%
+# @cover src/app/cs_server/provider_caps_v1.spl 80%
+# @cover src/app/cs_server/router_v1.spl 80%
+# @cover src/app/llm_caret/auth/browser_bridge_v1.spl 80%
+"""
+## Purpose and audience
+Unit spec for CS Server Wave 2 Lane D + remaining Lane C polish:
+- Multi-turn `messages[]` + `max_tokens` forwarding and `stream: true` `422` vs buffered SSE
+- Operations lookup (`GET /cs/v1/operations/<id>`), redacted events (JSON & SSE)
+- Immutable session bindings (`create` / `resume` / logout-`409` / `cancel`)
+- Readiness-filtered `GET /v1/models`
+- Section 8 `cs_server.sdn` table-form policy decoder & validator
+- Read-only CLI `--version` qualification (`matched`, `drifted`, `missing`)
+- Single-read unlink in `login_browser_hook_consume_v1`
+Audience: CS Server and Caret Suite maintainers.
+"""
+
+use std.spec.{describe, it, expect}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{
+    SubscriptionAuthModeV1,
+    LoginHandoffStateV1,
+    subscription_profile_new
+}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.auth.browser_bridge_v1.{login_browser_hook_consume_v1}
+use app.llm_caret.openai_compat.{CompatRequest}
+use app.cs_server.access_policy_v1.{CsBackendKindV1, CsBackendServerV1, CsServerPolicyStoreV1}
+use app.cs_server.server_probe_v1.{CsServerProbeStateV1, CsServerProbeRecordV1}
+use app.cs_server.provider_caps_v1.{
+    cs_qualify_provider_cli_version_v1,
+    cs_qualify_installed_providers_v1
+}
+use app.cs_server.policy_v1_sdn.{cs_decode_server_policy_v1}
+use app.cs_server.router_v1.{cs_server_state_new_v1, cs_server_handle_request_v1}
+
+var _last_compat_body: text = ""
+
+fn _recording_compat_transport(req: CompatRequest) -> (i64, text, text):
+    _last_compat_body = req.body
+    (200, "{\"id\":\"chatcmpl-t\",\"object\":\"chat.completion\",\"model\":\"m1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello multiturn\"},\"finish_reason\":\"stop\"}]}", "")
+
+fn _mock_version_cli(bin: text, _args: [text], _env: [text]) -> (text, text, i64):
+    if bin.ends_with("codex"):
+        return ("codex-cli 0.169.0\n", "", 0)
+    if bin.ends_with("claude"):
+        return ("2.1.358 (Claude Code)\n", "", 0)
+    ("", "", 127)
+
+fn _noop_cli(_e: text, _a: [text], _ev: [text]) -> (text, text, i64):
+    ("", "", 0)
+
+describe "CS Server Wave 2 Lane D":
+    it "forwards full messages[] and max_tokens and enforces stream capability":
+        val tmp = get_temp_dir() + "/cs_wave2_lane_d_chat"
+        val _mk = dir_create_all(tmp)
+        var pol = CsServerPolicyStoreV1.new(tmp + "/policy.sdn")
+        val _adm = pol.register_principal("admin", "admin", "tok-adm")
+        val _srv = pol.register_server(CsBackendServerV1(
+            server_id: "compat-1",
+            kind: CsBackendKindV1.OpenAiCompat,
+            endpoint_or_cmd: "http://127.0.0.1:19999",
+            default_model: "m1",
+            enabled: true
+        ))
+        val subs = CaretSubscriptionStoreV1.new(tmp + "/subs.sdn")
+        val usage = CaretAccountUsageStoreV1.new(tmp + "/usage.sdn")
+        var st = cs_server_state_new_v1(pol, subs, usage, "local", "", true)
+        val req_mt = "{\"model\":\"m1\",\"server\":\"compat-1\",\"max_tokens\":77,\"temperature\":0.25,\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\"}]}"
+        val r1 = cs_server_handle_request_v1(st, "POST", "/v1/chat/completions", "Bearer tok-adm", "compat-1", "", req_mt, 1000, _recording_compat_transport, _noop_cli)
+        expect(r1.status_code).to_equal(200)
+        expect(_last_compat_body).to_contain("\"role\":\"system\"")
+        expect(_last_compat_body).to_contain("\"max_tokens\":77")
+
+        val req_stream = "{\"model\":\"m1\",\"server\":\"compat-1\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        val r2 = cs_server_handle_request_v1(r1.state, "POST", "/v1/chat/completions", "Bearer tok-adm", "compat-1", "", req_stream, 1001, _recording_compat_transport, _noop_cli)
+        expect(r2.status_code).to_equal(422)
+        expect(r2.body).to_contain("capability_unavailable")
+
+        var st_buf = r2.state
+        st_buf.server_probes["compat-1"] = CsServerProbeRecordV1(
+            server_id: "compat-1",
+            state: CsServerProbeStateV1.Ready,
+            owner_mode: "external",
+            stream_mode: "buffered"
+        )
+        val r3 = cs_server_handle_request_v1(st_buf, "POST", "/v1/chat/completions", "Bearer tok-adm", "compat-1", "", req_stream, 1002, _recording_compat_transport, _noop_cli)
+        expect(r3.status_code).to_equal(200)
+        expect(r3.content_type).to_contain("text/event-stream")
+        expect(r3.body).to_contain("data: [DONE]")
+        val _rm = dir_remove_all(tmp)
+
+    it "tracks operations, redacted events (JSON & SSE), sessions, and filtered /v1/models":
+        val tmp = get_temp_dir() + "/cs_wave2_lane_d_ops"
+        val _mk = dir_create_all(tmp)
+        var pol = CsServerPolicyStoreV1.new(tmp + "/policy.sdn")
+        val _adm = pol.register_principal("admin", "admin", "tok-adm")
+        val _s1 = pol.register_server(CsBackendServerV1(
+            server_id: "slang-ready", kind: CsBackendKindV1.SlangLocalHttp,
+            endpoint_or_cmd: "http://127.0.0.1:8721", default_model: "m-ready", enabled: true
+        ))
+        val _s2 = pol.register_server(CsBackendServerV1(
+            server_id: "slang-drain", kind: CsBackendKindV1.SlangLocalHttp,
+            endpoint_or_cmd: "http://127.0.0.1:8722", default_model: "m-drain", enabled: true
+        ))
+        var subs = CaretSubscriptionStoreV1.new(tmp + "/subs.sdn")
+        val p = subscription_profile_new("codex-work", ProviderCliProviderV1.Codex, "Work", tmp + "/codex", SubscriptionAuthModeV1.BrowserOAuth).unwrap()
+        val _ap = subs.add_profile(p)
+        val _au = subs.update_profile_status("codex-work", LoginHandoffStateV1.Authenticated, 1000)
+        val usage = CaretAccountUsageStoreV1.new(tmp + "/usage.sdn")
+        var st = cs_server_state_new_v1(pol, subs, usage, "local", "", true)
+        st.server_probes["slang-ready"] = CsServerProbeRecordV1(server_id: "slang-ready", state: CsServerProbeStateV1.Ready, stream_mode: "none")
+        st.server_probes["slang-drain"] = CsServerProbeRecordV1(server_id: "slang-drain", state: CsServerProbeStateV1.Draining, stream_mode: "none")
+
+        val mods = cs_server_handle_request_v1(st, "GET", "/v1/models", "Bearer tok-adm", "", "", "", 1000, _recording_compat_transport, _noop_cli)
+        expect(mods.status_code).to_equal(200)
+        expect(mods.body).to_contain("m-ready")
+        expect(mods.body).to_contain("\"readiness\":\"ready\"")
+        expect(not mods.body.contains("m-drain")).to_equal(true)
+
+        val lgn = cs_server_handle_request_v1(mods.state, "POST", "/cs/v1/accounts/codex-work/login", "Bearer tok-adm", "", "", "{\"verification_uri\":\"https://secret.example/u\",\"user_code\":\"TOP-SECRET\"}", 1001, _recording_compat_transport, _noop_cli)
+        expect(lgn.status_code).to_equal(202)
+        val op = cs_server_handle_request_v1(lgn.state, "GET", "/cs/v1/operations/op_1", "Bearer tok-adm", "", "", "", 1002, _recording_compat_transport, _noop_cli)
+        expect(op.status_code).to_equal(200)
+        expect(op.body).to_contain("\"state\":\"pending\"")
+        val ev_sse = cs_server_handle_request_v1(op.state, "GET", "/cs/v1/events?format=sse", "Bearer tok-adm", "", "", "", 1003, _recording_compat_transport, _noop_cli)
+        expect(ev_sse.status_code).to_equal(200)
+        expect(ev_sse.body).to_contain("login.user_action_required")
+        expect(not ev_sse.body.contains("TOP-SECRET")).to_equal(true)
+        expect(not ev_sse.body.contains("secret.example")).to_equal(true)
+
+        val sc = cs_server_handle_request_v1(ev_sse.state, "POST", "/cs/v1/sessions", "Bearer tok-adm", "", "", "{\"account_id\":\"codex-work\",\"model\":\"gpt-5\",\"workspace_id\":\"ws-1\"}", 1004, _recording_compat_transport, _noop_cli)
+        expect(sc.status_code).to_equal(201)
+        val sr = cs_server_handle_request_v1(sc.state, "POST", "/cs/v1/sessions/sess_1/resume", "Bearer tok-adm", "", "", "{}", 1005, _recording_compat_transport, _noop_cli)
+        expect(sr.status_code).to_equal(200)
+        expect(sr.body).to_contain("\"writer_epoch\":2")
+        val lo = cs_server_handle_request_v1(sr.state, "POST", "/cs/v1/accounts/codex-work/logout", "Bearer tok-adm", "", "", "{}", 1006, _recording_compat_transport, _noop_cli)
+        expect(lo.status_code).to_equal(200)
+        val sr2 = cs_server_handle_request_v1(lo.state, "POST", "/cs/v1/sessions/sess_1/resume", "Bearer tok-adm", "", "", "{}", 1007, _recording_compat_transport, _noop_cli)
+        expect(sr2.status_code).to_equal(409)
+        val sx = cs_server_handle_request_v1(sr2.state, "POST", "/cs/v1/sessions/sess_1/cancel", "Bearer tok-adm", "", "", "{}", 1008, _recording_compat_transport, _noop_cli)
+        expect(sx.status_code).to_equal(200)
+        expect(sx.body).to_contain("\"state\":\"cancelled\"")
+        val _rm = dir_remove_all(tmp)
+
+    it "validates Section 8 cs_server.sdn table-form policies strictly":
+        val valid_doc = "cs_server_v1 |field, value|\n" +
+            "    schema_version, 1\n" +
+            "    revision, 12\n" +
+            "    listener, loopback\n" +
+            "    allow_cloud_fallback, false\n" +
+            "cs_profiles |sub_id, provider, host, browser_ref, retention|\n" +
+            "    codex-work, codex, local, google-work, persistent\n" +
+            "cs_endpoints |id, engine, host, origin, auth_ref, trust_ref, owner, launch_ref|\n" +
+            "    slang-main, slang, local, \"http://127.0.0.1:8721\", -, -, managed, slang-gguf\n" +
+            "cs_routes |alias, endpoint_id, model_id, max_inflight, allow_cloud, enabled|\n" +
+            "    local-coder, slang-main, Qwen2.5-1.5B, 1, false, true\n" +
+            "cs_api_accounts |id, provider, host, auth_ref, project_ref, enabled|\n" +
+            "    team-api, openai, local, \"secret://cs/team-api\", proj-1, false\n" +
+            "cs_api_routes |alias, account_id, model_id, spend_policy, enabled|\n" +
+            "    team-coder, team-api, ex-model, cap-1, false\n"
+        expect(cs_decode_server_policy_v1(valid_doc).is_ok()).to_equal(true)
+
+        val bad_secret = "cs_server_v1 |field, value|\n    schema_version, 1\n    revision, 1\n    listener, loopback\ncs_endpoints |id, engine, host, origin, auth_ref, trust_ref, owner, launch_ref|\n    ep1, vllm, local, \"https://x.invalid\", \"sk-123456\", -, external, -\n"
+        expect(cs_decode_server_policy_v1(bad_secret).is_err()).to_equal(true)
+
+        val bad_cloud = "cs_server_v1 |field, value|\n    schema_version, 1\n    revision, 1\n    listener, loopback\ncs_endpoints |id, engine, host, origin, auth_ref, trust_ref, owner, launch_ref|\n    s1, slang, local, \"http://127.0.0.1:8721\", -, -, managed, -\ncs_routes |alias, endpoint_id, model_id, max_inflight, allow_cloud, enabled|\n    r1, s1, m1, 1, true, true\n"
+        expect(cs_decode_server_policy_v1(bad_cloud).is_err()).to_equal(true)
+
+        val bad_dup = "cs_server_v1 |field, value|\n    schema_version, 1\n    revision, 1\n    listener, loopback\ncs_profiles |sub_id, provider, host, browser_ref, retention|\n    p1, codex, local, g1, persistent\n    p1, claude, local, g2, persistent\n"
+        expect(cs_decode_server_policy_v1(bad_dup).is_err()).to_equal(true)
+
+        val bad_ref = "cs_server_v1 |field, value|\n    schema_version, 1\n    revision, 1\n    listener, loopback\ncs_routes |alias, endpoint_id, model_id, max_inflight, allow_cloud, enabled|\n    r1, missing-ep, m1, 1, false, true\n"
+        expect(cs_decode_server_policy_v1(bad_ref).is_err()).to_equal(true)
+
+    it "qualifies installed CLI versions read-only and unlinks browser capture on consume":
+        val q_codex = cs_qualify_provider_cli_version_v1("codex", "/bin/codex", _mock_version_cli)
+        val q_claude = cs_qualify_provider_cli_version_v1("claude", "/bin/claude", _mock_version_cli)
+        val q_kimi = cs_qualify_provider_cli_version_v1("kimi", "/bin/kimi", _mock_version_cli)
+        expect(q_codex.status).to_equal("matched")
+        expect(q_claude.status).to_equal("drifted")
+        expect(q_kimi.status).to_equal("missing")
+        val all_q = cs_qualify_installed_providers_v1("/bin", _mock_version_cli)
+        expect(all_q.len()).to_equal(4)
+
+        val cap_dir = get_temp_dir() + "/cs_wave2_hook_consume"
+        val _mk = dir_create_all(cap_dir)
+        val cap_file = cap_dir + "/url.cap"
+        val _wr = file_write(cap_file, "https://accounts.example.invalid/oauth\n")
+        val got = login_browser_hook_consume_v1(cap_file)
+        expect(got.is_ok()).to_equal(true)
+        expect(got.unwrap()).to_equal("https://accounts.example.invalid/oauth")
+        expect(file_exists(cap_file)).to_equal(false)
+        val _rm = dir_remove_all(cap_dir)

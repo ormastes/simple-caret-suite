@@ -262,7 +262,8 @@ describe "Caret Auth A2UI Surface on IdeA2uiHost":
         val html = ide_host.render_surface_html("caret.auth_panel").unwrap()
         expect(html.contains("Caret Multi-Subscription Auth")).to_equal(true)
         expect(html.contains("agy-a2ui")).to_equal(true)
-        expect(html.contains("accounts.google.com")).to_equal(true)
+        expect(html.contains("accounts.google.com")).to_equal(false)
+        expect(html.contains("[redacted")).to_equal(true)
         expect(html.contains("ssh -N -L 127.0.0.1:43210:127.0.0.1:43210 dev@box")).to_equal(true)
 
         step("Verify /draft/auth_input writable vs protected draft path rejection and auth.* dispatch")

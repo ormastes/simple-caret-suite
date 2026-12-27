@@ -1,0 +1,515 @@
+#![allow(primitive_api)] # Usage collector exposes epoch ms timestamps, token counts, percentages, and slot counts
+# CS Server Cross-Provider Usage, Entitlement, Shared Windows & KST Reset Collector
+#
+# Pure-Simple implementation of Section 5 of the 26 Dec 2026 CS Server plan:
+#   - Normalizes all timestamps to UTC ms; formats UTC ISO-8601 and KST (Asia/Seoul, UTC+9)
+#     with exact Gregorian calendar day rollover (e.g. 2026-12-26T15:30:00Z -> 2026-12-27 00:30 KST).
+#   - Never infers paid status or remaining tokens from login or percentage alone (`-1` / `"unknown"`).
+#   - Shared limit windows keyed by `(provider, principal_scope, limit_id)` so multiple models
+#     under the same Codex account share one window without double-counting.
+#   - Deduplicates delta events by `dedup_key` and keeps highest value for cumulative counters.
+#   - Freshness: 30s manual refresh coalescing, 10min stale threshold, `due_for_recheck` at reset
+#     instant (never refills a bar until confirmed).
+#   - Uses strict decimal byte parsing (`loopback_parse_i64`) — never `match raw.to_int():`.
+
+use app.llm_caret.loopback_http_v1.{loopback_parse_i64}
+use app.llm_caret.json_helpers.{jo2, jo3, jo5, jo6, jp, js, ja, extract_json_string}
+
+val KST_OFFSET_MS: i64 = 32400000
+val MANUAL_REFRESH_COALESCE_MS: i64 = 30000
+val STALE_WINDOW_MS: i64 = 600000
+
+pub struct BillingEntitlementV1:
+    kind: text = "unknown"
+    paid: text = "unknown"
+    payer: text = "unknown"
+    plan_label: text = "unknown"
+    source: text = "unknown"
+
+pub struct LimitWindowV1:
+    window_key: text
+    id: text
+    provider: text
+    principal_scope: text
+    scope: text = "provider_account"
+    unit: text = "percent"
+    used: i64 = -1
+    remaining: i64 = -1
+    reset_at_ms: i64 = -1
+    retry_after_ms: i64 = -1
+    source: text = "unknown"
+    observed_at_ms: i64 = 0
+    quality: text = "unknown"
+
+pub struct UsageObservationV1:
+    dedup_key: text
+    profile_id: text
+    provider: text
+    host: text
+    profile_generation: i64
+    session_id: text
+    turn_id: text
+    event_id: text
+    model_id: text
+    counter_mode: text
+    input_tokens: i64 = -1
+    output_tokens: i64 = -1
+    cached_input_tokens: i64 = -1
+    billing: BillingEntitlementV1 = BillingEntitlementV1()
+    limit_refs: [text] = []
+    observed_at_ms: i64 = 0
+    source: text = "unknown"
+
+pub struct CsUsageCollectorStoreV1:
+    observations: Dict<text, UsageObservationV1>
+    windows: Dict<text, LimitWindowV1>
+    seen_dedup_keys: Dict<text, bool>
+    last_manual_refresh_ms: Dict<text, i64>
+
+    static fn new() -> CsUsageCollectorStoreV1:
+        CsUsageCollectorStoreV1(
+            observations: {},
+            windows: {},
+            seen_dedup_keys: {},
+            last_manual_refresh_ms: {}
+        )
+
+    fn should_coalesce_manual_refresh(self, profile_id: text, now_ms: i64) -> bool:
+        if not self.last_manual_refresh_ms.contains_key(profile_id):
+            return false
+        val prev = self.last_manual_refresh_ms[profile_id]
+        (now_ms - prev) < MANUAL_REFRESH_COALESCE_MS and now_ms >= prev
+
+    me mark_manual_refresh(profile_id: text, now_ms: i64):
+        self.last_manual_refresh_ms[profile_id] = now_ms
+
+    me upsert_window(win: LimitWindowV1):
+        self.windows[win.window_key] = win
+
+    me record_observation(obs: UsageObservationV1) -> bool:
+        val obs_key = obs.profile_id + "|" + obs.model_id
+        if obs.counter_mode == "delta":
+            if obs.dedup_key != "" and self.seen_dedup_keys.contains_key(obs.dedup_key):
+                return false
+            if obs.dedup_key != "":
+                self.seen_dedup_keys[obs.dedup_key] = true
+            if self.observations.contains_key(obs_key):
+                val prev = self.observations[obs_key]
+                var next_in = prev.input_tokens
+                var next_out = prev.output_tokens
+                var next_cached = prev.cached_input_tokens
+                if obs.input_tokens >= 0:
+                    next_in = (if prev.input_tokens >= 0: prev.input_tokens else: 0) + obs.input_tokens
+                if obs.output_tokens >= 0:
+                    next_out = (if prev.output_tokens >= 0: prev.output_tokens else: 0) + obs.output_tokens
+                if obs.cached_input_tokens >= 0:
+                    next_cached = (if prev.cached_input_tokens >= 0: prev.cached_input_tokens else: 0) + obs.cached_input_tokens
+                val merged_refs = if obs.limit_refs.len() > 0: obs.limit_refs else: prev.limit_refs
+                val merged_billing = if obs.billing.kind != "unknown": obs.billing else: prev.billing
+                self.observations[obs_key] = UsageObservationV1(
+                    dedup_key: obs.dedup_key,
+                    profile_id: obs.profile_id,
+                    provider: obs.provider,
+                    host: obs.host,
+                    profile_generation: obs.profile_generation,
+                    session_id: obs.session_id,
+                    turn_id: obs.turn_id,
+                    event_id: obs.event_id,
+                    model_id: obs.model_id,
+                    counter_mode: "delta",
+                    input_tokens: next_in,
+                    output_tokens: next_out,
+                    cached_input_tokens: next_cached,
+                    billing: merged_billing,
+                    limit_refs: merged_refs,
+                    observed_at_ms: obs.observed_at_ms,
+                    source: obs.source
+                )
+                return true
+            self.observations[obs_key] = obs
+            return true
+        # Cumulative mode: retain highest observed value without double-counting
+        if self.observations.contains_key(obs_key):
+            val prev = self.observations[obs_key]
+            val next_in = if obs.input_tokens > prev.input_tokens: obs.input_tokens else: prev.input_tokens
+            val next_out = if obs.output_tokens > prev.output_tokens: obs.output_tokens else: prev.output_tokens
+            val next_cached = if obs.cached_input_tokens > prev.cached_input_tokens: obs.cached_input_tokens else: prev.cached_input_tokens
+            val merged_refs = if obs.limit_refs.len() > 0: obs.limit_refs else: prev.limit_refs
+            val merged_billing = if obs.billing.kind != "unknown": obs.billing else: prev.billing
+            self.observations[obs_key] = UsageObservationV1(
+                dedup_key: obs.dedup_key,
+                profile_id: obs.profile_id,
+                provider: obs.provider,
+                host: obs.host,
+                profile_generation: obs.profile_generation,
+                session_id: obs.session_id,
+                turn_id: obs.turn_id,
+                event_id: obs.event_id,
+                model_id: obs.model_id,
+                counter_mode: "cumulative",
+                input_tokens: next_in,
+                output_tokens: next_out,
+                cached_input_tokens: next_cached,
+                billing: merged_billing,
+                limit_refs: merged_refs,
+                observed_at_ms: if obs.observed_at_ms >= prev.observed_at_ms: obs.observed_at_ms else: prev.observed_at_ms,
+                source: obs.source
+            )
+            return true
+        self.observations[obs_key] = obs
+        true
+
+    me ingest_codex_payload(profile_id: text, host: text, gen: i64, payload_json: text, now_ms: i64) -> bool:
+        val model_id = _json_str_default(payload_json, "model_id", "unknown")
+        val limit_id = _json_str_default(payload_json, "limit_id", "W1")
+        val principal = _json_str_default(payload_json, "principal_scope", profile_id)
+        val event_id = _json_str_default(payload_json, "event_id", "")
+        val session_id = _json_str_default(payload_json, "session_id", "")
+        val turn_id = _json_str_default(payload_json, "turn_id", "")
+        val mode = _json_str_default(payload_json, "counter_mode", "delta")
+        val in_tok = _json_opt_i64(payload_json, "input_tokens")
+        val out_tok = _json_opt_i64(payload_json, "output_tokens")
+        val cached_tok = _json_opt_i64(payload_json, "cached_input_tokens")
+        val used_pct = _json_opt_i64(payload_json, "used_percent")
+        val resets_at = _json_opt_i64(payload_json, "resets_at_ms")
+        val retry_after = _json_opt_i64(payload_json, "retry_after_ms")
+        val plan_label = _json_str_default(payload_json, "plan_type", "unknown")
+        val payer = _json_str_default(payload_json, "payer", "unknown")
+        val paid_val = if plan_label != "unknown" and plan_label != "free": "true" elif plan_label == "free": "false" else: "unknown"
+        val win_key = "codex|" + principal + "|" + limit_id
+        if used_pct >= 0:
+            val rem = if used_pct <= 100: 100 - used_pct else: 0
+            self.upsert_window(LimitWindowV1(
+                window_key: win_key,
+                id: limit_id,
+                provider: "codex",
+                principal_scope: principal,
+                scope: "provider_account",
+                unit: "percent",
+                used: used_pct,
+                remaining: rem,
+                reset_at_ms: resets_at,
+                retry_after_ms: retry_after,
+                source: "codex.account/rateLimits/read",
+                observed_at_ms: now_ms,
+                quality: "reported"
+            ))
+        val dkey = "codex|" + host + "|" + gen.to_text() + "|" + session_id + "|" + turn_id + "|" + event_id
+        self.record_observation(UsageObservationV1(
+            dedup_key: if event_id != "": dkey else: "",
+            profile_id: profile_id,
+            provider: "codex",
+            host: host,
+            profile_generation: gen,
+            session_id: session_id,
+            turn_id: turn_id,
+            event_id: event_id,
+            model_id: model_id,
+            counter_mode: mode,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            cached_input_tokens: cached_tok,
+            billing: BillingEntitlementV1(
+                kind: "subscription",
+                paid: paid_val,
+                payer: payer,
+                plan_label: plan_label,
+                source: "provider"
+            ),
+            limit_refs: [win_key],
+            observed_at_ms: now_ms,
+            source: "codex.app-server"
+        ))
+
+    me ingest_claude_statusline(profile_id: text, host: text, gen: i64, payload_json: text, now_ms: i64) -> bool:
+        val model_id = _json_str_default(payload_json, "model_id", "unknown")
+        val event_id = _json_str_default(payload_json, "event_id", "")
+        val in_tok = _json_opt_i64(payload_json, "input_tokens")
+        val out_tok = _json_opt_i64(payload_json, "output_tokens")
+        val fh_used = _json_opt_i64(payload_json, "five_hour_used_pct")
+        val fh_reset = _json_opt_i64(payload_json, "five_hour_reset_ms")
+        val sd_used = _json_opt_i64(payload_json, "seven_day_used_pct")
+        val sd_reset = _json_opt_i64(payload_json, "seven_day_reset_ms")
+        var refs: [text] = []
+        if fh_used >= 0:
+            val wk = "claude|" + profile_id + "|five_hour"
+            refs.push(wk)
+            self.upsert_window(LimitWindowV1(
+                window_key: wk, id: "five_hour", provider: "claude",
+                principal_scope: profile_id, scope: "provider_account", unit: "percent",
+                used: fh_used, remaining: (if fh_used <= 100: 100 - fh_used else: 0),
+                reset_at_ms: fh_reset, retry_after_ms: -1,
+                source: "claude.status_line.five_hour", observed_at_ms: now_ms, quality: "reported"
+            ))
+        if sd_used >= 0:
+            val wk = "claude|" + profile_id + "|seven_day"
+            refs.push(wk)
+            self.upsert_window(LimitWindowV1(
+                window_key: wk, id: "seven_day", provider: "claude",
+                principal_scope: profile_id, scope: "provider_account", unit: "percent",
+                used: sd_used, remaining: (if sd_used <= 100: 100 - sd_used else: 0),
+                reset_at_ms: sd_reset, retry_after_ms: -1,
+                source: "claude.status_line.seven_day", observed_at_ms: now_ms, quality: "reported"
+            ))
+        val dkey = if event_id != "": "claude|" + host + "|" + gen.to_text() + "|" + event_id else: ""
+        self.record_observation(UsageObservationV1(
+            dedup_key: dkey, profile_id: profile_id, provider: "claude", host: host,
+            profile_generation: gen, session_id: "", turn_id: "", event_id: event_id,
+            model_id: model_id, counter_mode: "delta", input_tokens: in_tok,
+            output_tokens: out_tok, cached_input_tokens: -1,
+            billing: BillingEntitlementV1(kind: "unknown", paid: "unknown", payer: "unknown", plan_label: "unknown", source: "unknown"),
+            limit_refs: refs, observed_at_ms: now_ms, source: "claude.status_line"
+        ))
+
+    me ingest_kimi_usage(profile_id: text, host: text, gen: i64, payload_text: text, now_ms: i64) -> bool:
+        val model_id = _kv_str_default(payload_text, "model_id=", "unknown")
+        val in_tok = _kv_opt_i64(payload_text, "input_tokens=")
+        val out_tok = _kv_opt_i64(payload_text, "output_tokens=")
+        val event_id = _kv_str_default(payload_text, "event_id=", "")
+        val dkey = if event_id != "": "kimi|" + host + "|" + gen.to_text() + "|" + event_id else: ""
+        self.record_observation(UsageObservationV1(
+            dedup_key: dkey, profile_id: profile_id, provider: "kimi", host: host,
+            profile_generation: gen, session_id: "", turn_id: "", event_id: event_id,
+            model_id: model_id, counter_mode: "delta", input_tokens: in_tok,
+            output_tokens: out_tok, cached_input_tokens: -1,
+            billing: BillingEntitlementV1(kind: "unknown", paid: "unknown", payer: "unknown", plan_label: "unknown", source: "unknown"),
+            limit_refs: [], observed_at_ms: now_ms, source: "kimi.usage_text"
+        ))
+
+    me ingest_agy_usage_json(profile_id: text, host: text, gen: i64, payload_json: text, now_ms: i64) -> bool:
+        val model_id = _json_str_default(payload_json, "model_id", "unknown")
+        val group = _json_str_default(payload_json, "group", "")
+        val rem_pct = _json_opt_i64(payload_json, "remaining_pct")
+        val reset_at = _json_opt_i64(payload_json, "reset_at_ms")
+        val in_tok = _json_opt_i64(payload_json, "input_tokens")
+        val out_tok = _json_opt_i64(payload_json, "output_tokens")
+        val event_id = _json_str_default(payload_json, "event_id", "")
+        var refs: [text] = []
+        if group != "" and rem_pct >= 0:
+            val wk = "agy|" + profile_id + "|" + group
+            refs.push(wk)
+            self.upsert_window(LimitWindowV1(
+                window_key: wk, id: group, provider: "agy",
+                principal_scope: profile_id, scope: "provider_account", unit: "percent",
+                used: (if rem_pct <= 100: 100 - rem_pct else: 0), remaining: rem_pct,
+                reset_at_ms: reset_at, retry_after_ms: -1,
+                source: "agy.usage_json", observed_at_ms: now_ms, quality: "reported"
+            ))
+        val dkey = if event_id != "": "agy|" + host + "|" + gen.to_text() + "|" + event_id else: ""
+        self.record_observation(UsageObservationV1(
+            dedup_key: dkey, profile_id: profile_id, provider: "agy", host: host,
+            profile_generation: gen, session_id: "", turn_id: "", event_id: event_id,
+            model_id: model_id, counter_mode: "delta", input_tokens: in_tok,
+            output_tokens: out_tok, cached_input_tokens: -1,
+            billing: BillingEntitlementV1(kind: "unknown", paid: "unknown", payer: "unknown", plan_label: "unknown", source: "unknown"),
+            limit_refs: refs, observed_at_ms: now_ms, source: "agy.usage_json"
+        ))
+
+    me ingest_slang_slots(profile_id: text, host: text, model_id: text, active_slots: i64, max_inflight: i64, input_tokens: i64, output_tokens: i64, now_ms: i64) -> bool:
+        val safe_max = if max_inflight > 0: max_inflight else: 1
+        val safe_active = if active_slots >= 0: active_slots else: 0
+        val free_slots = if safe_max >= safe_active: safe_max - safe_active else: 0
+        val wk = "slang|" + host + "|" + profile_id
+        self.upsert_window(LimitWindowV1(
+            window_key: wk, id: "slots", provider: "slang",
+            principal_scope: host, scope: "local_host", unit: "slots",
+            used: safe_active, remaining: free_slots, reset_at_ms: -1, retry_after_ms: -1,
+            source: "slang.capabilities", observed_at_ms: now_ms, quality: "measured"
+        ))
+        self.record_observation(UsageObservationV1(
+            dedup_key: "", profile_id: profile_id, provider: "slang", host: host,
+            profile_generation: 1, session_id: "", turn_id: "", event_id: "",
+            model_id: model_id, counter_mode: "cumulative", input_tokens: input_tokens,
+            output_tokens: output_tokens, cached_input_tokens: -1,
+            billing: BillingEntitlementV1(kind: "local", paid: "false", payer: "local", plan_label: "local", source: "host"),
+            limit_refs: [wk], observed_at_ms: now_ms, source: "slang.host"
+        ))
+
+    fn list_observations(self, profile_filter: text) -> [UsageObservationV1]:
+        var out: [UsageObservationV1] = []
+        for k in self.observations.keys():
+            val obs = self.observations[k]
+            if profile_filter == "" or obs.profile_id == profile_filter:
+                out.push(obs)
+        out
+
+    fn list_windows(self) -> [LimitWindowV1]:
+        var out: [LimitWindowV1] = []
+        for k in self.windows.keys():
+            out.push(self.windows[k])
+        out
+
+    fn to_json_for_profiles(self, allowed_profiles: [text], include_all: bool, now_ms: i64) -> text:
+        var obs_items: [text] = []
+        var allowed_limit_refs: [text] = []
+        for obs in self.list_observations(""):
+            var visible = include_all
+            if not visible:
+                for pid in allowed_profiles:
+                    if pid == obs.profile_id:
+                        visible = true
+            if not visible:
+                continue
+            var ref_items: [text] = []
+            for r in obs.limit_refs:
+                ref_items.push(js(r))
+                var seen_ref = false
+                for ex in allowed_limit_refs:
+                    if ex == r:
+                        seen_ref = true
+                if not seen_ref:
+                    allowed_limit_refs.push(r)
+            val in_txt = if obs.input_tokens >= 0: obs.input_tokens.to_text() else: "null"
+            val out_txt = if obs.output_tokens >= 0: obs.output_tokens.to_text() else: "null"
+            val billing_json = jo5(
+                jp("kind", js(obs.billing.kind)),
+                jp("paid", js(obs.billing.paid)),
+                jp("payer", js(obs.billing.payer)),
+                jp("plan_label", js(obs.billing.plan_label)),
+                jp("source", js(obs.billing.source))
+            )
+            obs_items.push(jo6(
+                jp("profile_id", js(obs.profile_id)),
+                jp("provider", js(obs.provider)),
+                jp("model_id", js(obs.model_id)),
+                jp("session_tokens", jo2(jp("input", in_txt), jp("output", out_txt))),
+                jp("billing", billing_json),
+                jp("limit_refs", ja(ref_items))
+            ))
+        var win_items: [text] = []
+        for win in self.list_windows():
+            var win_visible = include_all
+            if not win_visible:
+                for lref in allowed_limit_refs:
+                    if lref == win.window_key:
+                        win_visible = true
+            if not win_visible:
+                continue
+            val fresh = cs_window_freshness_v1(win, now_ms)
+            val used_txt = if win.used >= 0: win.used.to_text() else: "null"
+            val rem_txt = if win.remaining >= 0: win.remaining.to_text() else: "null"
+            val reset_utc = if win.reset_at_ms > 0: js(cs_format_utc_iso_v1(win.reset_at_ms)) else: js("unknown")
+            val reset_kst = if win.reset_at_ms > 0: js(cs_format_kst_v1(win.reset_at_ms)) else: js("unknown")
+            val inner = jo6(
+                jp("id", js(win.id)),
+                jp("window_key", js(win.window_key)),
+                jp("unit", js(win.unit)),
+                jp("used", used_txt),
+                jp("remaining", rem_txt),
+                jp("freshness", js(fresh))
+            )
+            win_items.push(inner.substring(0, inner.byte_len() - 1) +
+                "," + jp("reset_utc", reset_utc) +
+                "," + jp("reset_kst", reset_kst) +
+                "," + jp("countdown", js(cs_format_countdown_v1(win.reset_at_ms, now_ms))) +
+                "," + jp("source", js(win.source)) + "}")
+        jo2(jp("observations", ja(obs_items)), jp("windows", ja(win_items)))
+
+    fn to_json(self, profile_filter: text, now_ms: i64) -> text:
+        if profile_filter == "":
+            return self.to_json_for_profiles([], true, now_ms)
+        self.to_json_for_profiles([profile_filter], false, now_ms)
+
+pub fn cs_window_freshness_v1(win: LimitWindowV1, now_ms: i64) -> text:
+    if win.reset_at_ms > 0 and now_ms >= win.reset_at_ms:
+        return "due_for_recheck"
+    if win.observed_at_ms > 0 and (now_ms - win.observed_at_ms) > STALE_WINDOW_MS:
+        return "stale"
+    "fresh"
+
+pub fn cs_format_countdown_v1(reset_at_ms: i64, now_ms: i64) -> text:
+    if reset_at_ms <= 0:
+        return "N/A"
+    if now_ms >= reset_at_ms:
+        return "due"
+    val diff_s = (reset_at_ms - now_ms) / 1000
+    val hrs = diff_s / 3600
+    val mins = (diff_s % 3600) / 60
+    if hrs > 0:
+        return hrs.to_text() + "h " + mins.to_text() + "m"
+    mins.to_text() + "m"
+
+fn _pad2(v: i64) -> text:
+    if v < 10: "0" + v.to_text() else: v.to_text()
+
+# Howard Hinnant civil-from-days algorithm (pure integer, zero float, exact leap years)
+fn _civil_from_days(days: i64) -> (i64, i64, i64):
+    val z = days + 719468
+    val era = (if z >= 0: z else: z - 146096) / 146097
+    val doe = z - era * 146097
+    val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val d = doy - (153 * mp + 2) / 5 + 1
+    val m = if mp < 10: mp + 3 else: mp - 9
+    if m <= 2:
+        y = y + 1
+    (y, m, d)
+
+pub fn cs_format_utc_iso_v1(ms: i64) -> text:
+    if ms <= 0:
+        return "unknown"
+    val total_s = ms / 1000
+    val days = total_s / 86400
+    val rem_s = total_s % 86400
+    val (y, m, d) = _civil_from_days(days)
+    val hh = rem_s / 3600
+    val mm = (rem_s % 3600) / 60
+    val ss = rem_s % 60
+    y.to_text() + "-" + _pad2(m) + "-" + _pad2(d) + "T" + _pad2(hh) + ":" + _pad2(mm) + ":" + _pad2(ss) + "Z"
+
+pub fn cs_format_kst_v1(ms: i64) -> text:
+    if ms <= 0:
+        return "unknown"
+    val kst_s = (ms + KST_OFFSET_MS) / 1000
+    val days = kst_s / 86400
+    val rem_s = kst_s % 86400
+    val (y, m, d) = _civil_from_days(days)
+    val hh = rem_s / 3600
+    val mm = (rem_s % 3600) / 60
+    y.to_text() + "-" + _pad2(m) + "-" + _pad2(d) + " " + _pad2(hh) + ":" + _pad2(mm) + " KST"
+
+fn _json_str_default(raw: text, key: text, fallback: text) -> text:
+    val v = extract_json_string(raw, key)
+    if v.trim() == "": fallback else: v.trim()
+
+fn _json_opt_i64(raw: text, key: text) -> i64:
+    val needle = "\"" + key + "\":"
+    val idx = raw.find(needle)
+    if idx < 0:
+        return -1
+    var rest = raw.slice(idx + needle.byte_len(), raw.byte_len()).trim()
+    if rest.starts_with("\""):
+        rest = rest.slice(1, rest.byte_len())
+    if rest.starts_with("null") or rest == "":
+        return -1
+    val b = rest.byte_at(0)
+    if b != 45 and (b < 48 or b > 57):
+        return -1
+    loopback_parse_i64(rest)
+
+fn _kv_str_default(raw: text, prefix: text, fallback: text) -> text:
+    val idx = raw.find(prefix)
+    if idx < 0:
+        return fallback
+    val rest = raw.slice(idx + prefix.byte_len(), raw.byte_len())
+    var end_idx = rest.byte_len()
+    for sep in [" ", "\n", "\r", ",", ";"]:
+        val s = rest.find(sep)
+        if s >= 0 and s < end_idx:
+            end_idx = s
+    val v = rest.slice(0, end_idx).trim()
+    if v == "": fallback else: v
+
+fn _kv_opt_i64(raw: text, prefix: text) -> i64:
+    val s = _kv_str_default(raw, prefix, "")
+    if s == "":
+        return -1
+    val b = s.byte_at(0)
+    if b != 45 and (b < 48 or b > 57):
+        return -1
+    loopback_parse_i64(s)
+
+export BillingEntitlementV1, LimitWindowV1, UsageObservationV1, CsUsageCollectorStoreV1
+export cs_window_freshness_v1, cs_format_countdown_v1, cs_format_utc_iso_v1, cs_format_kst_v1

@@ -1,0 +1,311 @@
+#![allow(primitive_api)] # Capability table exposes provider version strings, action states, and separation flags
+# CS Server Provider Capability Table (Single Source of Truth)
+#
+# Resolves discrepancies across the 26 Dec 2026 CS Server plan:
+#   - Kimi `doctor` is diagnostic-only and cannot prove account identity -> `inspect_identity = unavailable`.
+#   - Consumer Gemini CLI Google login retired 2026-06-18 -> `gemini.login = unavailable`.
+#   - Interactive CLI authorization is strictly separate from `inference_api`:
+#     all CLI providers report `inference_api = unavailable`; only `direct_api` reports `supported`.
+
+use app.llm_caret.json_helpers.{jo2, jo3, jo5, jo6, jp, js, ja}
+
+pub struct ProviderVersionQualificationV1:
+    provider: text
+    binary_path: text
+    expected_version: text
+    observed_version: text
+    status: text
+    detail: text = ""
+
+pub enum ProviderCapabilityStateV1:
+    Supported
+    Unavailable
+    Untested
+
+pub struct ProviderActionCapV1:
+    action: text
+    state: ProviderCapabilityStateV1
+    reason: text = ""
+
+pub struct ProviderCapabilityRecordV1:
+    provider: text
+    expected_version: text
+    platform: text
+    actions: [ProviderActionCapV1]
+    interactive_cli: bool
+    inference_api_separate: bool = true
+
+pub fn provider_cap_state_name_v1(state: ProviderCapabilityStateV1) -> text:
+    match state:
+        case ProviderCapabilityStateV1.Supported: "supported"
+        case ProviderCapabilityStateV1.Unavailable: "unavailable"
+        case ProviderCapabilityStateV1.Untested: "untested"
+
+fn _cap(action: text, state: ProviderCapabilityStateV1, reason: text) -> ProviderActionCapV1:
+    ProviderActionCapV1(action: action, state: state, reason: reason)
+
+fn _cli_actions(
+    inspect_state: ProviderCapabilityStateV1,
+    inspect_reason: text,
+    login_state: ProviderCapabilityStateV1,
+    login_reason: text,
+    logout_state: ProviderCapabilityStateV1,
+    limits_state: ProviderCapabilityStateV1,
+    limits_reason: text,
+    usage_state: ProviderCapabilityStateV1,
+    usage_reason: text,
+    models_state: ProviderCapabilityStateV1,
+    models_reason: text
+) -> [ProviderActionCapV1]:
+    [
+        _cap("inspect_identity", inspect_state, inspect_reason),
+        _cap("login", login_state, login_reason),
+        _cap("logout", logout_state, ""),
+        _cap("list_models", models_state, models_reason),
+        _cap("read_limits", limits_state, limits_reason),
+        _cap("usage_events", usage_state, usage_reason),
+        _cap("start", ProviderCapabilityStateV1.Supported, ""),
+        _cap("attach", ProviderCapabilityStateV1.Supported, ""),
+        _cap("resume", ProviderCapabilityStateV1.Untested, "requires version probe on target host"),
+        _cap("interrupt", ProviderCapabilityStateV1.Supported, ""),
+        _cap("cancel", ProviderCapabilityStateV1.Supported, ""),
+        _cap("inference_api", ProviderCapabilityStateV1.Unavailable, "interactive CLI authorization is separate from inference API grant")
+    ]
+
+pub fn cs_provider_capabilities_all_v1() -> [ProviderCapabilityRecordV1]:
+    [
+        ProviderCapabilityRecordV1(
+            provider: "codex",
+            expected_version: "0.169.0",
+            platform: "linux-x86_64",
+            interactive_cli: true,
+            inference_api_separate: true,
+            actions: _cli_actions(
+                ProviderCapabilityStateV1.Supported, "app-server account/read (plain login status is presence-only)",
+                ProviderCapabilityStateV1.Supported, "account/login/start or device auth in CODEX_HOME",
+                ProviderCapabilityStateV1.Supported,
+                ProviderCapabilityStateV1.Supported, "account/rateLimits/read (rateLimitsByLimitId)",
+                ProviderCapabilityStateV1.Supported, "thread/tokenUsage/updated and account/rateLimits/updated",
+                ProviderCapabilityStateV1.Supported, "model/list"
+            )
+        ),
+        ProviderCapabilityRecordV1(
+            provider: "claude",
+            expected_version: "2.1.325",
+            platform: "linux-x86_64",
+            interactive_cli: true,
+            inference_api_separate: true,
+            actions: _cli_actions(
+                ProviderCapabilityStateV1.Supported, "claude auth status JSON in CLAUDE_CONFIG_DIR",
+                ProviderCapabilityStateV1.Supported, "claude auth login in CLAUDE_CONFIG_DIR",
+                ProviderCapabilityStateV1.Supported,
+                ProviderCapabilityStateV1.Untested, "opt-in status-line rate_limits.five_hour/seven_day after response",
+                ProviderCapabilityStateV1.Untested, "status-line payload only; no paid polling turns",
+                ProviderCapabilityStateV1.Untested, "probe installed version for model list"
+            )
+        ),
+        ProviderCapabilityRecordV1(
+            provider: "kimi",
+            expected_version: "2.5.3",
+            platform: "linux-x86_64",
+            interactive_cli: true,
+            inference_api_separate: true,
+            actions: _cli_actions(
+                ProviderCapabilityStateV1.Unavailable, "kimi doctor is diagnostic-only and cannot prove account identity",
+                ProviderCapabilityStateV1.Supported, "kimi /login device authorization in KIMI_CODE_HOME",
+                ProviderCapabilityStateV1.Supported,
+                ProviderCapabilityStateV1.Untested, "/usage text output requires qualified version parser",
+                ProviderCapabilityStateV1.Unavailable, "no structured usage event stream qualified",
+                ProviderCapabilityStateV1.Untested, "probe installed version for model list"
+            )
+        ),
+        ProviderCapabilityRecordV1(
+            provider: "agy",
+            expected_version: "1.5.19",
+            platform: "linux-x86_64",
+            interactive_cli: true,
+            inference_api_separate: true,
+            actions: _cli_actions(
+                ProviderCapabilityStateV1.Untested, "verify keyring isolation and agy login --status on target host",
+                ProviderCapabilityStateV1.Supported, "agy login in isolated HOME/XDG_CONFIG_HOME",
+                ProviderCapabilityStateV1.Supported,
+                ProviderCapabilityStateV1.Untested, "agy usage --json when supported by enterprise tier",
+                ProviderCapabilityStateV1.Unavailable, "no push usage event stream qualified",
+                ProviderCapabilityStateV1.Untested, "probe installed version for model list"
+            )
+        ),
+        ProviderCapabilityRecordV1(
+            provider: "gemini",
+            expected_version: "0.68.0",
+            platform: "linux-x86_64",
+            interactive_cli: true,
+            inference_api_separate: true,
+            actions: _cli_actions(
+                ProviderCapabilityStateV1.Untested, "enterprise/API-key eligibility must be probed independently",
+                ProviderCapabilityStateV1.Unavailable, "consumer Gemini CLI Google login retired 2026-06-18; use agy or enterprise/API key",
+                ProviderCapabilityStateV1.Supported,
+                ProviderCapabilityStateV1.Unavailable, "use project console for API quota",
+                ProviderCapabilityStateV1.Unavailable, "use documented session counters when available",
+                ProviderCapabilityStateV1.Untested, "probe installed version for model list"
+            )
+        ),
+        ProviderCapabilityRecordV1(
+            provider: "direct_api",
+            expected_version: "v1",
+            platform: "any",
+            interactive_cli: false,
+            inference_api_separate: true,
+            actions: [
+                _cap("inspect_identity", ProviderCapabilityStateV1.Unavailable, "API key belongs to project scope, not user login identity"),
+                _cap("login", ProviderCapabilityStateV1.Unavailable, "configured via host-side secret reference"),
+                _cap("logout", ProviderCapabilityStateV1.Unavailable, "revoke secret reference on execution host"),
+                _cap("list_models", ProviderCapabilityStateV1.Supported, "GET /v1/models"),
+                _cap("read_limits", ProviderCapabilityStateV1.Supported, "response rate-limit headers and reporting API"),
+                _cap("usage_events", ProviderCapabilityStateV1.Supported, "response usage tokens"),
+                _cap("start", ProviderCapabilityStateV1.Unavailable, "API-only account"),
+                _cap("attach", ProviderCapabilityStateV1.Unavailable, "API-only account"),
+                _cap("resume", ProviderCapabilityStateV1.Unavailable, "API-only account"),
+                _cap("interrupt", ProviderCapabilityStateV1.Unavailable, "use HTTP request cancellation"),
+                _cap("cancel", ProviderCapabilityStateV1.Supported, "HTTP request cancellation"),
+                _cap("inference_api", ProviderCapabilityStateV1.Supported, "requires explicit CS grant, budget policy, and cloud opt-in")
+            ]
+        )
+    ]
+
+pub fn cs_provider_capabilities_for_v1(provider: text) -> ProviderCapabilityRecordV1?:
+    val target = provider.trim().lower()
+    for rec in cs_provider_capabilities_all_v1():
+        if rec.provider == target:
+            return Some(rec)
+    None
+
+pub fn cs_provider_action_state_v1(provider: text, action: text) -> ProviderCapabilityStateV1:
+    match cs_provider_capabilities_for_v1(provider):
+        case Some(rec):
+            for act in rec.actions:
+                if act.action == action:
+                    return act.state
+            ProviderCapabilityStateV1.Unavailable
+        case None:
+            ProviderCapabilityStateV1.Unavailable
+
+pub fn cs_provider_capabilities_json_v1(records: [ProviderCapabilityRecordV1]) -> text:
+    var items: [text] = []
+    for rec in records:
+        var act_items: [text] = []
+        for a in rec.actions:
+            act_items.push(jo3(
+                jp("action", js(a.action)),
+                jp("state", js(provider_cap_state_name_v1(a.state))),
+                jp("reason", js(a.reason))
+            ))
+        val cli_txt = if rec.interactive_cli: "true" else: "false"
+        val sep_txt = if rec.inference_api_separate: "true" else: "false"
+        items.push(jo5(
+            jp("provider", js(rec.provider)),
+            jp("expected_version", js(rec.expected_version)),
+            jp("platform", js(rec.platform)),
+            jp("interactive_cli", cli_txt),
+            jp("actions", ja(act_items))
+        ))
+    jo2(
+        jp("schema_version", "1"),
+        jp("providers", ja(items))
+    )
+
+pub fn _first_non_empty_line(raw: text) -> text:
+    for line in raw.split("\n"):
+        val clean = line.trim()
+        if clean != "":
+            return clean
+    ""
+
+pub fn cs_qualify_provider_cli_version_v1(
+    provider: text,
+    binary_path: text,
+    cli_runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> ProviderVersionQualificationV1:
+    val prov = provider.trim().lower()
+    val expected = match cs_provider_capabilities_for_v1(prov):
+        case Some(rec): rec.expected_version
+        case None: ""
+    val res = cli_runner(binary_path, ["--version"], ["NO_COLOR=1"])
+    val stdout_line = _first_non_empty_line(res.0)
+    val stderr_line = _first_non_empty_line(res.1)
+    val observed = if stdout_line != "": stdout_line else: stderr_line
+    if res.2 == 0 and observed != "":
+        if expected != "" and observed.contains(expected):
+            return ProviderVersionQualificationV1(
+                provider: prov,
+                binary_path: binary_path,
+                expected_version: expected,
+                observed_version: observed,
+                status: "matched",
+                detail: ""
+            )
+        return ProviderVersionQualificationV1(
+            provider: prov,
+            binary_path: binary_path,
+            expected_version: expected,
+            observed_version: observed,
+            status: "drifted",
+            detail: "expected=" + expected + " observed=" + observed
+        )
+    if res.2 != 0 and observed == "":
+        return ProviderVersionQualificationV1(
+            provider: prov,
+            binary_path: binary_path,
+            expected_version: expected,
+            observed_version: "",
+            status: "missing",
+            detail: "exit_code=" + res.2.to_text()
+        )
+    ProviderVersionQualificationV1(
+        provider: prov,
+        binary_path: binary_path,
+        expected_version: expected,
+        observed_version: observed,
+        status: "probe_error",
+        detail: "exit_code=" + res.2.to_text()
+    )
+
+pub fn cs_qualify_installed_providers_v1(
+    bin_dir: text,
+    cli_runner: fn(text, [text], [text]) -> (text, text, i64)
+) -> [ProviderVersionQualificationV1]:
+    val names = ["codex", "claude", "kimi", "agy"]
+    val base = bin_dir.trim()
+    var out: [ProviderVersionQualificationV1] = []
+    for name in names:
+        val bin_path = if base == "":
+            name
+        elif base.ends_with("/"):
+            base + name
+        else:
+            base + "/" + name
+        out.push(cs_qualify_provider_cli_version_v1(name, bin_path, cli_runner))
+    out
+
+pub fn cs_provider_qualifications_json_v1(items: [ProviderVersionQualificationV1]) -> text:
+    var encoded: [text] = []
+    for q in items:
+        encoded.push(jo6(
+            jp("provider", js(q.provider)),
+            jp("binary_path", js(q.binary_path)),
+            jp("expected_version", js(q.expected_version)),
+            jp("observed_version", js(q.observed_version)),
+            jp("status", js(q.status)),
+            jp("detail", js(q.detail))
+        ))
+    jo2(
+        jp("schema_version", "1"),
+        jp("qualifications", ja(encoded))
+    )
+
+export ProviderCapabilityStateV1, ProviderActionCapV1, ProviderCapabilityRecordV1
+export ProviderVersionQualificationV1
+export provider_cap_state_name_v1
+export cs_provider_capabilities_all_v1, cs_provider_capabilities_for_v1
+export cs_provider_action_state_v1, cs_provider_capabilities_json_v1
+export cs_qualify_provider_cli_version_v1, cs_qualify_installed_providers_v1
+export cs_provider_qualifications_json_v1

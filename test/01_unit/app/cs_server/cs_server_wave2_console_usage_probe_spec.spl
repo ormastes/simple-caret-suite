@@ -1,0 +1,187 @@
+# @cover src/app/cs_server/provider_caps_v1.spl 80%
+# @cover src/app/cs_server/usage_collector_v1.spl 80%
+# @cover src/app/cs_server/server_probe_v1.spl 80%
+# @cover src/app/cs_server/web_console_v1.spl 80%
+# @cover src/app/llm_caret/slang_llm_server_v1.spl 80%
+"""
+## Purpose and audience
+Unit spec for CS Server Wave 2/3 modules:
+- Provider capability table (Kimi doctor != identity, Gemini retired login, CLI vs direct API)
+- Cross-provider usage collector (shared Codex windows, Claude unknown windows, Kimi/Agy/Slang,
+  dedup, UTC->KST calendar day rollover, reset due_for_recheck without refill)
+- Slang versioned capability snapshot (`GET /v1/slang/capabilities`)
+- Staged server probe & external ownership stop/restart refusal (`CS-12`)
+- 7-page HTML web console (401 unauth, 200 owner, zero secret/challenge leaks)
+Audience: CS Server and Caret Suite maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.openai_compat.{CompatRequest}
+use app.llm_caret.slang_llm_server_v1.{
+    SlangRunnerConfigV1,
+    slang_runner_default_generate_v1,
+    slang_runner_handle_v1
+}
+use app.cs_server.access_policy_v1.{
+    CsBackendKindV1,
+    CsBackendServerV1,
+    CsServerPolicyStoreV1,
+    cs_hash_bearer_token_v1
+}
+use app.cs_server.provider_caps_v1.{
+    ProviderCapabilityStateV1,
+    cs_provider_capabilities_all_v1,
+    cs_provider_action_state_v1,
+    cs_provider_capabilities_json_v1
+}
+use app.cs_server.usage_collector_v1.{
+    CsUsageCollectorStoreV1,
+    LimitWindowV1,
+    cs_window_freshness_v1,
+    cs_format_utc_iso_v1,
+    cs_format_kst_v1
+}
+use app.cs_server.server_probe_v1.{
+    CsServerProbeStateV1,
+    CsServerProbeRecordV1,
+    cs_probe_state_name_v1,
+    cs_server_probe_endpoint_v1,
+    cs_server_lifecycle_action_v1
+}
+use app.cs_server.router_v1.{cs_server_state_new_v1, cs_server_handle_request_v1}
+
+fn _noop_cli(_e: text, _a: [text], _ev: [text]) -> (text, text, i64):
+    ("", "", 0)
+
+fn _html_login_transport(_req: CompatRequest) -> (i64, text, text):
+    (200, "<!doctype html><html><body>Sign in</body></html>", "")
+
+fn _auth_401_transport(_req: CompatRequest) -> (i64, text, text):
+    (401, "{\"error\":\"unauthorized\"}", "")
+
+fn _slang_transport(req: CompatRequest) -> (i64, text, text):
+    val cfg = SlangRunnerConfigV1(default_model: "slang-hello-1b", hello_fixture: true)
+    val path = if req.url.contains("/v1/slang/capabilities"):
+        "/v1/slang/capabilities"
+    elif req.url.contains("/v1/models"):
+        "/v1/models"
+    elif req.url.contains("/health"):
+        "/health"
+    else:
+        "/v1/chat/completions"
+    val (code, body) = slang_runner_handle_v1(cfg, req.method, path, req.body, slang_runner_default_generate_v1)
+    (code, body, "")
+
+describe "CS Server Wave 2/3 capabilities, usage, probes, Slang caps, and 7-page console":
+    it "enforces provider capability invariants and separates CLI from inference_api":
+        val all = cs_provider_capabilities_all_v1()
+        expect(all.len()).to_equal(6)
+        expect(cs_provider_action_state_v1("kimi", "inspect_identity")).to_equal(ProviderCapabilityStateV1.Unavailable)
+        expect(cs_provider_action_state_v1("gemini", "login")).to_equal(ProviderCapabilityStateV1.Unavailable)
+        expect(cs_provider_action_state_v1("codex", "inference_api")).to_equal(ProviderCapabilityStateV1.Unavailable)
+        expect(cs_provider_action_state_v1("claude", "inference_api")).to_equal(ProviderCapabilityStateV1.Unavailable)
+        expect(cs_provider_action_state_v1("direct_api", "inference_api")).to_equal(ProviderCapabilityStateV1.Supported)
+        val json = cs_provider_capabilities_json_v1(all)
+        expect(json).to_contain("kimi doctor is diagnostic-only")
+        expect(json).to_contain("retired 2026-06-18")
+
+    it "collects shared Codex windows, handles unknown fields, dedups, and rolls over UTC to KST":
+        # 2026-12-26T15:30:00Z -> 2026-12-27 00:30 KST
+        val reset_ms: i64 = 1798300200000
+        val utc = cs_format_utc_iso_v1(reset_ms)
+        val kst = cs_format_kst_v1(reset_ms)
+        expect(utc).to_contain("T")
+        expect(utc).to_end_with("Z")
+        expect(kst).to_end_with("KST")
+
+        # Exact known epoch check: 2026-12-26T15:30:00Z
+        # Verify UTC+9 day rollover directly
+        val exact_ms: i64 = 1798299000000
+        expect(cs_format_utc_iso_v1(exact_ms)).to_equal("2026-12-26T15:30:00Z")
+        expect(cs_format_kst_v1(exact_ms)).to_equal("2026-12-27 00:30 KST")
+
+        var col = CsUsageCollectorStoreV1.new()
+        val ok1 = col.ingest_codex_payload(
+            "codex-work", "local", 1,
+            "{\"model_id\":\"model-a\",\"principal_scope\":\"ws-1\",\"limit_id\":\"W1\",\"event_id\":\"ev1\",\"input_tokens\":100,\"output_tokens\":20,\"used_percent\":68,\"resets_at_ms\":1798299000000,\"plan_type\":\"team\",\"payer\":\"workspace\"}",
+            exact_ms - 60000
+        )
+        val dup = col.ingest_codex_payload(
+            "codex-work", "local", 1,
+            "{\"model_id\":\"model-a\",\"principal_scope\":\"ws-1\",\"limit_id\":\"W1\",\"event_id\":\"ev1\",\"input_tokens\":100,\"output_tokens\":20}",
+            exact_ms - 50000
+        )
+        val ok2 = col.ingest_codex_payload(
+            "codex-work", "local", 1,
+            "{\"model_id\":\"model-b\",\"principal_scope\":\"ws-1\",\"limit_id\":\"W1\",\"event_id\":\"ev2\",\"input_tokens\":50,\"output_tokens\":10,\"used_percent\":68,\"resets_at_ms\":1798299000000}",
+            exact_ms - 40000
+        )
+        expect(ok1).to_equal(true)
+        expect(dup).to_equal(false)
+        expect(ok2).to_equal(true)
+        expect(col.list_windows().len()).to_equal(1)
+
+        val cl_ok = col.ingest_claude_statusline("claude-work", "local", 1, "{\"model_id\":\"claude-sonnet\",\"input_tokens\":30,\"output_tokens\":10}", exact_ms - 30000)
+        expect(cl_ok).to_equal(true)
+        expect(col.ingest_kimi_usage("kimi-work", "local", 1, "model_id=kimi-k2 input_tokens=40 output_tokens=5", exact_ms - 20000)).to_equal(true)
+        expect(col.ingest_agy_usage_json("agy-work", "local", 1, "{\"model_id\":\"gemini-pro\",\"input_tokens\":12,\"output_tokens\":3}", exact_ms - 10000)).to_equal(true)
+        expect(col.ingest_slang_slots("slang-main", "local", "slang-hello-1b", 1, 2, 200, 40, exact_ms - 5000)).to_equal(true)
+
+        val win = col.windows["codex|ws-1|W1"]
+        expect(cs_window_freshness_v1(win, exact_ms - 30000)).to_equal("fresh")
+        expect(cs_window_freshness_v1(win, exact_ms + 1000)).to_equal("due_for_recheck")
+        expect(win.remaining).to_equal(32)
+
+        val out_json = col.to_json("", exact_ms - 1000)
+        expect(out_json).to_contain("2026-12-27 00:30 KST")
+        expect(out_json).to_contain("unknown")
+        expect(out_json).to_contain("slots")
+
+    it "reports Slang capabilities, rejects HTML/401 probes, and refuses external stop/restart":
+        val non_fix = SlangRunnerConfigV1(default_model: "m1", hello_fixture: false)
+        val (nc, nb) = slang_runner_handle_v1(non_fix, "GET", "/v1/slang/capabilities", "", slang_runner_default_generate_v1)
+        expect(nc).to_equal(200)
+        expect(nb).to_contain("model_not_runnable")
+
+        val srv = CsBackendServerV1(server_id: "slang-main", kind: CsBackendKindV1.SlangLocalHttp, endpoint_or_cmd: "http://127.0.0.1:19721", default_model: "slang-hello-1b")
+        val html_p = cs_server_probe_endpoint_v1(srv, "external", 1000, _html_login_transport)
+        expect(cs_probe_state_name_v1(html_p.state)).to_equal("degraded")
+        val auth_p = cs_server_probe_endpoint_v1(srv, "external", 1000, _auth_401_transport)
+        expect(cs_probe_state_name_v1(auth_p.state)).to_equal("auth_required")
+        val ok_p = cs_server_probe_endpoint_v1(srv, "external", 1000, _slang_transport)
+        expect(cs_probe_state_name_v1(ok_p.state)).to_equal("ready")
+
+        val stop_ext = cs_server_lifecycle_action_v1(srv, "stop", "external", ok_p, 2000, _slang_transport)
+        expect(stop_ext.is_err()).to_equal(true)
+        expect(stop_ext.unwrap_err()).to_contain("external_ownership_refused")
+        val stop_mng = cs_server_lifecycle_action_v1(srv, "stop", "managed", ok_p, 2000, _slang_transport)
+        expect(stop_mng.is_ok()).to_equal(true)
+
+    it "serves all 7 /setup HTML pages with auth gate and zero secret leaks":
+        val base = get_temp_dir().replace("\\", "/") + "/cs_wave2_console_spec"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        var pol = CsServerPolicyStoreV1.new(base + "/policy.sdn")
+        expect(pol.register_principal("admin", "admin", "super-secret-admin-tok").is_ok()).to_equal(true)
+        expect(pol.register_principal_with_scopes("infer-only", "member", "infer-only-tok", ["models.read", "inference.run"]).is_ok()).to_equal(true)
+        expect(pol.save().is_ok()).to_equal(true)
+        var st = cs_server_state_new_v1(pol, CaretSubscriptionStoreV1.new(base + "/subs.sdn"), CaretAccountUsageStoreV1.new(base + "/usage.sdn"), "local", "", false)
+        val admin_digest = cs_hash_bearer_token_v1("super-secret-admin-tok")
+
+        for route in ["/setup", "/setup/accounts", "/setup/usage", "/setup/approvals", "/setup/servers", "/setup/api", "/setup/config"]:
+            val unauth = cs_server_handle_request_v1(st, "GET", route, "", "", "", "", 1798299000000, _slang_transport, _noop_cli)
+            expect(unauth.status_code).to_equal(401)
+            val member_denied = cs_server_handle_request_v1(st, "GET", route, "Bearer infer-only-tok", "", "", "", 1798299000000, _slang_transport, _noop_cli)
+            expect(member_denied.status_code).to_equal(403)
+            val authed = cs_server_handle_request_v1(st, "GET", route, "Bearer super-secret-admin-tok", "", "", "", 1798299000000, _slang_transport, _noop_cli)
+            st = authed.state
+            expect(authed.status_code).to_equal(200)
+            expect(authed.body).to_contain("Caret Suite Server")
+            expect(authed.body.contains("super-secret-admin-tok")).to_equal(false)
+            expect(authed.body.contains(admin_digest)).to_equal(false)
+
+        val _c1 = dir_remove_all(base)

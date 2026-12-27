@@ -1,0 +1,304 @@
+#![allow(primitive_api)] # Server probe exposes HTTP codes, timestamps, process generations, and state strings
+# CS Server Staged Local Endpoint Probe & Managed Ownership Guard
+#
+# Implements Section 7 of the 26 Dec 2026 CS Server plan:
+#   - Probes in stages: transport -> auth -> model discovery -> residency -> generation.
+#   - Rejects HTML login pages, malformed JSON, empty model lists, or 200 bare health
+#     checks (never marks `ready` without verified model/capability evidence).
+#   - Refuses `stop` / `restart` on externally managed endpoints (`CS-12`).
+
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo5, jo6, jp, js, ja, extract_json_string, build_message_json}
+use app.llm_caret.openai_compat.{CompatRequest, parse_compat_models_response, parse_compat_response}
+use app.cs_server.access_policy_v1.{CsBackendKindV1, CsBackendServerV1}
+
+pub enum CsServerProbeStateV1:
+    Unreachable
+    AuthRequired
+    Listed
+    Warming
+    Ready
+    Degraded
+    Draining
+
+pub struct CsServerProbeRecordV1:
+    server_id: text
+    state: CsServerProbeStateV1 = CsServerProbeStateV1.Unreachable
+    owner_mode: text = "external"
+    last_step: text = "none"
+    resident_model: text = ""
+    listed_models: [text] = []
+    stream_mode: text = "none"
+    process_generation: i64 = 0
+    checked_at_ms: i64 = 0
+    last_error: text = ""
+
+pub fn cs_probe_state_name_v1(st: CsServerProbeStateV1) -> text:
+    match st:
+        case CsServerProbeStateV1.Unreachable: "unreachable"
+        case CsServerProbeStateV1.AuthRequired: "auth_required"
+        case CsServerProbeStateV1.Listed: "listed"
+        case CsServerProbeStateV1.Warming: "warming"
+        case CsServerProbeStateV1.Ready: "ready"
+        case CsServerProbeStateV1.Degraded: "degraded"
+        case CsServerProbeStateV1.Draining: "draining"
+
+fn _trim_slash(url: text) -> text:
+    var out = url.trim()
+    while out.ends_with("/") and out.byte_len() > 1:
+        out = out.slice(0, out.byte_len() - 1)
+    out
+
+fn _looks_like_html(body: text) -> bool:
+    val low = body.trim().lower()
+    low.starts_with("<html") or low.starts_with("<!doctype") or low.contains("<form")
+
+fn _parse_json_i64(raw: text, key: text) -> i64:
+    val needle = "\"" + key + "\":"
+    val idx = raw.find(needle)
+    if idx < 0:
+        return 0
+    val rest = raw.slice(idx + needle.byte_len(), raw.byte_len()).trim()
+    var i: i64 = 0
+    var acc: i64 = 0
+    while i < rest.byte_len():
+        val b = rest.byte_at(i)
+        if b < 48 or b > 57:
+            break
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    acc
+
+pub fn cs_server_probe_endpoint_v1(
+    srv: CsBackendServerV1,
+    owner_mode: text,
+    now_ms: i64,
+    http_transport: fn(CompatRequest) -> (i64, text, text)
+) -> CsServerProbeRecordV1:
+    val safe_owner = if owner_mode == "managed": "managed" else: "external"
+    match srv.kind:
+        case CsBackendKindV1.SlangLocalHttp:
+            val base = _trim_slash(srv.endpoint_or_cmd)
+            val h = http_transport(CompatRequest(method: "GET", url: base + "/health", headers: "", body: ""))
+            if h.0 == 0 or h.2.trim() != "":
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Unreachable,
+                    owner_mode: safe_owner, last_step: "transport", checked_at_ms: now_ms,
+                    last_error: if h.2.trim() != "": h.2.trim() else: "connect_failed"
+                )
+            if h.0 == 401 or h.0 == 403:
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.AuthRequired,
+                    owner_mode: safe_owner, last_step: "auth", checked_at_ms: now_ms,
+                    last_error: "http_" + h.0.to_text()
+                )
+            if h.0 != 200 or _looks_like_html(h.1) or not h.1.trim().starts_with("{"):
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                    owner_mode: safe_owner, last_step: "transport", checked_at_ms: now_ms,
+                    last_error: "malformed_health_response"
+                )
+            val m = http_transport(CompatRequest(method: "GET", url: base + "/v1/models", headers: "", body: ""))
+            if m.0 == 401 or m.0 == 403:
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.AuthRequired,
+                    owner_mode: safe_owner, last_step: "auth", checked_at_ms: now_ms,
+                    last_error: "models_http_" + m.0.to_text()
+                )
+            if m.0 != 200 or _looks_like_html(m.1) or not m.1.trim().starts_with("{"):
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                    owner_mode: safe_owner, last_step: "models", checked_at_ms: now_ms,
+                    last_error: "malformed_models_response"
+                )
+            val models: [text] = match parse_compat_models_response(m.1):
+                case Ok(v): v
+                case Err(_): []
+            val c = http_transport(CompatRequest(method: "GET", url: base + "/v1/slang/capabilities", headers: "", body: ""))
+            if c.0 == 200 and not _looks_like_html(c.1) and c.1.trim().starts_with("{"):
+                val res_model = extract_json_string(c.1, "resident_model")
+                val last_ref = extract_json_string(c.1, "last_refusal")
+                val smode = extract_json_string(c.1, "stream_mode")
+                val pgen = _parse_json_i64(c.1, "process_generation")
+                if last_ref != "":
+                    return CsServerProbeRecordV1(
+                        server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                        owner_mode: safe_owner, last_step: "capabilities",
+                        resident_model: res_model, listed_models: models,
+                        stream_mode: smode, process_generation: pgen,
+                        checked_at_ms: now_ms, last_error: last_ref
+                    )
+                if res_model != "" and (srv.default_model == "" or res_model == srv.default_model):
+                    return CsServerProbeRecordV1(
+                        server_id: srv.server_id, state: CsServerProbeStateV1.Ready,
+                        owner_mode: safe_owner, last_step: "residency",
+                        resident_model: res_model, listed_models: models,
+                        stream_mode: if smode == "": "none" else: smode,
+                        process_generation: pgen, checked_at_ms: now_ms, last_error: ""
+                    )
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Listed,
+                    owner_mode: safe_owner, last_step: "residency",
+                    resident_model: res_model, listed_models: models,
+                    stream_mode: smode, process_generation: pgen,
+                    checked_at_ms: now_ms, last_error: "resident_model_mismatch"
+                )
+            if models.len() == 0:
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                    owner_mode: safe_owner, last_step: "models", checked_at_ms: now_ms,
+                    last_error: "empty_model_list"
+                )
+            CsServerProbeRecordV1(
+                server_id: srv.server_id, state: CsServerProbeStateV1.Listed,
+                owner_mode: safe_owner, last_step: "models",
+                resident_model: "", listed_models: models,
+                stream_mode: "none", process_generation: 0,
+                checked_at_ms: now_ms, last_error: ""
+            )
+
+        case CsBackendKindV1.OpenAiCompat:
+            val base = _trim_slash(srv.endpoint_or_cmd)
+            val m = http_transport(CompatRequest(method: "GET", url: base + "/v1/models", headers: "", body: ""))
+            if m.0 == 0 or m.2.trim() != "":
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Unreachable,
+                    owner_mode: safe_owner, last_step: "transport", checked_at_ms: now_ms,
+                    last_error: if m.2.trim() != "": m.2.trim() else: "connect_failed"
+                )
+            if m.0 == 401 or m.0 == 403:
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.AuthRequired,
+                    owner_mode: safe_owner, last_step: "auth", checked_at_ms: now_ms,
+                    last_error: "http_" + m.0.to_text()
+                )
+            if m.0 != 200 or _looks_like_html(m.1) or not m.1.trim().starts_with("{"):
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                    owner_mode: safe_owner, last_step: "models", checked_at_ms: now_ms,
+                    last_error: "malformed_models_response"
+                )
+            val models: [text] = match parse_compat_models_response(m.1):
+                case Ok(v): v
+                case Err(_): []
+            if models.len() == 0:
+                return CsServerProbeRecordV1(
+                    server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                    owner_mode: safe_owner, last_step: "models", checked_at_ms: now_ms,
+                    last_error: "empty_model_list"
+                )
+            CsServerProbeRecordV1(
+                server_id: srv.server_id, state: CsServerProbeStateV1.Listed,
+                owner_mode: safe_owner, last_step: "models",
+                resident_model: srv.default_model, listed_models: models,
+                stream_mode: "none", process_generation: 0,
+                checked_at_ms: now_ms, last_error: ""
+            )
+
+        case _:
+            CsServerProbeRecordV1(
+                server_id: srv.server_id, state: CsServerProbeStateV1.Listed,
+                owner_mode: safe_owner, last_step: "cli_configured",
+                resident_model: srv.default_model, listed_models: [srv.default_model],
+                stream_mode: "none", process_generation: 0,
+                checked_at_ms: now_ms, last_error: ""
+            )
+
+pub fn cs_server_lifecycle_action_v1(
+    srv: CsBackendServerV1,
+    action: text,
+    owner_mode: text,
+    prev: CsServerProbeRecordV1,
+    now_ms: i64,
+    http_transport: fn(CompatRequest) -> (i64, text, text)
+) -> Result<(CsServerProbeRecordV1, text), text>:
+    val act = action.trim().lower()
+    val safe_owner = if owner_mode == "managed": "managed" else: "external"
+    if act == "probe":
+        val rec = cs_server_probe_endpoint_v1(srv, safe_owner, now_ms, http_transport)
+        return Ok((rec, "probed:" + cs_probe_state_name_v1(rec.state)))
+    if act == "test":
+        val base = _trim_slash(srv.endpoint_or_cmd)
+        val use_model = if srv.default_model != "": srv.default_model else: srv.server_id
+        val body = jo2(jp("model", js(use_model)), jp("messages", ja([build_message_json("user", "Reply with OK.")])))
+        val res = http_transport(CompatRequest(
+            method: "POST", url: base + "/v1/chat/completions",
+            headers: "Content-Type: application/json", body: body
+        ))
+        if res.0 == 401 or res.0 == 403:
+            val rec = CsServerProbeRecordV1(
+                server_id: srv.server_id, state: CsServerProbeStateV1.AuthRequired,
+                owner_mode: safe_owner, last_step: "generation", checked_at_ms: now_ms,
+                last_error: "http_" + res.0.to_text()
+            )
+            return Ok((rec, "test_auth_required"))
+        if res.0 != 200 or _looks_like_html(res.1):
+            val rec = CsServerProbeRecordV1(
+                server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                owner_mode: safe_owner, last_step: "generation", checked_at_ms: now_ms,
+                last_error: if res.2 != "": res.2 else: "http_" + res.0.to_text()
+            )
+            return Ok((rec, "test_failed"))
+        val parsed = parse_compat_response(res.1)
+        if parsed.is_error or parsed.content.trim() == "":
+            val rec = CsServerProbeRecordV1(
+                server_id: srv.server_id, state: CsServerProbeStateV1.Degraded,
+                owner_mode: safe_owner, last_step: "generation", checked_at_ms: now_ms,
+                last_error: if parsed.error != "": parsed.error else: "empty_generation"
+            )
+            return Ok((rec, "test_failed"))
+        val rec = CsServerProbeRecordV1(
+            server_id: srv.server_id, state: CsServerProbeStateV1.Ready,
+            owner_mode: safe_owner, last_step: "generation",
+            resident_model: if parsed.model != "": parsed.model else: use_model,
+            listed_models: prev.listed_models,
+            stream_mode: prev.stream_mode,
+            process_generation: prev.process_generation,
+            checked_at_ms: now_ms, last_error: ""
+        )
+        return Ok((rec, "test_ok"))
+    if act == "drain":
+        val rec = CsServerProbeRecordV1(
+            server_id: srv.server_id, state: CsServerProbeStateV1.Draining,
+            owner_mode: safe_owner, last_step: "drain",
+            resident_model: prev.resident_model, listed_models: prev.listed_models,
+            stream_mode: prev.stream_mode, process_generation: prev.process_generation,
+            checked_at_ms: now_ms, last_error: ""
+        )
+        return Ok((rec, "draining"))
+    if act == "stop" or act == "restart":
+        if safe_owner != "managed":
+            return Err("forbidden:external_ownership_refused: cannot " + act + " externally managed server " + srv.server_id)
+        val next_gen = if act == "restart": prev.process_generation + 1 else: prev.process_generation
+        val next_state = if act == "restart": CsServerProbeStateV1.Warming else: CsServerProbeStateV1.Unreachable
+        val rec = CsServerProbeRecordV1(
+            server_id: srv.server_id, state: next_state,
+            owner_mode: safe_owner, last_step: act,
+            resident_model: "", listed_models: prev.listed_models,
+            stream_mode: prev.stream_mode, process_generation: next_gen,
+            checked_at_ms: now_ms, last_error: ""
+        )
+        return Ok((rec, act + "_accepted"))
+    Err("bad-request:unknown_server_action:" + act)
+
+pub fn cs_server_probe_record_json_v1(rec: CsServerProbeRecordV1) -> text:
+    var m_items: [text] = []
+    for m in rec.listed_models:
+        m_items.push(js(m))
+    val base = jo6(
+        jp("server_id", js(rec.server_id)),
+        jp("state", js(cs_probe_state_name_v1(rec.state))),
+        jp("owner_mode", js(rec.owner_mode)),
+        jp("last_step", js(rec.last_step)),
+        jp("resident_model", js(rec.resident_model)),
+        jp("listed_models", ja(m_items))
+    )
+    base.substring(0, base.byte_len() - 1) +
+        "," + jp("stream_mode", js(rec.stream_mode)) +
+        "," + jp("process_generation", rec.process_generation.to_text()) +
+        "," + jp("checked_at_ms", rec.checked_at_ms.to_text()) +
+        "," + jp("last_error", js(rec.last_error)) + "}"
+
+export CsServerProbeStateV1, CsServerProbeRecordV1
+export cs_probe_state_name_v1
+export cs_server_probe_endpoint_v1, cs_server_lifecycle_action_v1
+export cs_server_probe_record_json_v1

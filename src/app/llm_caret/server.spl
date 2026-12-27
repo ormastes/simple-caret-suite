@@ -121,6 +121,17 @@ fn build_models_response() -> text:
     r = r + _RB()
     r
 
+fn build_models_response_with_local_v1(slang_model: text, include_agy: bool) -> text:
+    var out = build_models_response()
+    if slang_model.trim() != "":
+        val sm = "{\"id\":\"" + _escape_json(slang_model.trim()) +
+            "\",\"provider\":\"slang\"}"
+        out = out.substring(0, out.byte_len() - 2) + "," + sm + "]}"
+    if include_agy:
+        val agy = "{\"id\":\"agy-cli\",\"provider\":\"agy_cli\"}"
+        out = out.substring(0, out.byte_len() - 2) + "," + agy + "]}"
+    out
+
 fn build_models_response_with_image_v1(profile_id: text, model_id: text,
         provider: text) -> text:
     val base = build_models_response()
@@ -421,11 +432,74 @@ fn parse_chat_request_system_text(body: text) -> text:
 # provider adapters receive the original content-part shape rather than a
 # lossy last-message text reconstruction.
 pub fn parse_chat_request_messages_json(body: text) -> text:
-    val root = json_parse(body)
-    if root.is_none() or json_get_type(root) != "object": return ""
-    val messages = json_object_get(root, "messages")
-    if messages.is_none() or json_get_type(messages) != "array": return ""
-    json_serialize(messages)
+    val n = body.byte_len()
+    var i: i64 = 0
+    var depth: i64 = 0
+    var in_str = false
+    var escaped = false
+    while i < n:
+        val ch = body.substring(i, i + 1)
+        if in_str:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+            i = i + 1
+            continue
+        if ch == "\"":
+            if depth == 1 and i + 10 <= n and body.slice(i, i + 10) == "\"messages\"":
+                var j: i64 = i + 10
+                while j < n:
+                    val ws = body.substring(j, j + 1)
+                    if ws == " " or ws == "\t" or ws == "\r" or ws == "\n":
+                        j = j + 1
+                    else:
+                        break
+                if j < n and body.substring(j, j + 1) == ":":
+                    j = j + 1
+                    while j < n:
+                        val ws2 = body.substring(j, j + 1)
+                        if ws2 == " " or ws2 == "\t" or ws2 == "\r" or ws2 == "\n":
+                            j = j + 1
+                        else:
+                            break
+                    if j < n and body.substring(j, j + 1) == "[":
+                        val arr_start: i64 = j
+                        var arr_depth: i64 = 0
+                        var arr_str = false
+                        var arr_esc = false
+                        while j < n:
+                            val ac = body.substring(j, j + 1)
+                            if arr_str:
+                                if arr_esc:
+                                    arr_esc = false
+                                elif ac == "\\":
+                                    arr_esc = true
+                                elif ac == "\"":
+                                    arr_str = false
+                            else:
+                                if ac == "\"":
+                                    arr_str = true
+                                elif ac == "[":
+                                    arr_depth = arr_depth + 1
+                                elif ac == "]":
+                                    arr_depth = arr_depth - 1
+                                    if arr_depth == 0:
+                                        return body.slice(arr_start, j + 1)
+                            j = j + 1
+                        return ""
+            in_str = true
+            i = i + 1
+            continue
+        if ch == "{":
+            depth = depth + 1
+        elif ch == "}":
+            if depth > 0:
+                depth = depth - 1
+        i = i + 1
+    ""
 
 pub fn multimodal_messages_have_image_v1(messages_json: text) -> bool:
     val messages = json_parse(messages_json)

@@ -53,6 +53,7 @@ use app.llm_caret.cs_dashboard.{
 }
 use app.llm_caret.cs_main.{
     cs_sub_reset_store,
+    cs_sub_set_allow_fixture_confirm_v1,
     cs_sub_store_snapshot,
     cs_login_agent_snapshot,
     cs_auth_a2ui_host_snapshot,
@@ -219,6 +220,10 @@ describe "Caret multi-subscription login and smux E2E":
         d = d_l_codex
         expect(out_l_codex).to_contain("device_code: WXYZ-9876")
         expect(out_l_codex).to_contain("login_argv: codex login --device-auth")
+        cs_sub_set_allow_fixture_confirm_v1(false)
+        val (_, out_cf_refused, _) = cs_sub_step(d, "/sub confirm codex-main --exit-code 0")
+        expect(out_cf_refused).to_contain("synthetic_confirmation_refused")
+        cs_sub_set_allow_fixture_confirm_v1(true)
         val (d_cf_fail, out_cf_fail, _) = cs_sub_step(d, "/sub confirm codex-main --exit-code 1")
         d = d_cf_fail
         expect(out_cf_fail).to_contain("state=failed")
@@ -235,6 +240,7 @@ describe "Caret multi-subscription login and smux E2E":
         val (d_cf_agy, out_cf_agy, _) = cs_sub_step(d, "/sub confirm agy-corp --exit-code 0")
         d = d_cf_agy
         expect(out_cf_agy).to_contain("state=authenticated")
+        cs_sub_set_allow_fixture_confirm_v1(false)
 
         step("open isolated browser or dedicated login tunnel without shell split")
         expect(browser_url_is_safe_v1(oauth_with_amp)).to_equal(true)
@@ -269,7 +275,8 @@ describe "Caret multi-subscription login and smux E2E":
         d = d_ui2
         expect(out_ui_html).to_contain("Caret Multi-Subscription Auth")
         expect(out_ui_html).to_contain("claude-work")
-        expect(out_ui_html).to_contain("http://localhost:1455/auth/callback")
+        expect(out_ui_html.contains("http://localhost:1455/auth/callback")).to_equal(false)
+        expect(out_ui_html).to_contain("[redacted")
         expect(out_ui_html).to_contain("ssh -N -L 127.0.0.1:1455:127.0.0.1:1455 ops@ml-node")
 
         val (d_ui3, out_draft, _) = cs_sub_step(d, "/sub a2ui draft K1M2-8B4C")

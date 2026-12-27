@@ -1,0 +1,242 @@
+# @cover src/app/cs_server/access_policy_v1.spl 80%
+# @cover src/app/cs_server/router_v1.spl 80%
+# @cover src/app/llm_caret/cs_client_v1.spl 80%
+"""
+## Purpose and audience
+Unit and integration verification for the standalone-extractable `cs_server`
+package:
+- Secret-free SHA-256 bearer-token storage in `policy.sdn` (raw token never on disk)
+- Backend server registry validation (loopback slang, LAN-gated remote compat, CLI backends)
+- Account CRUD + rollback via `/v1/accounts*`
+- Fail-closed ACL enforcement (`401` unauth, `403` non-admin, `403` unauthorized server/account, `403` after revoke)
+- Multi-backend chat routing (`slang_local_http`, `openai_compat`, `cli_agy`, `cli_claude`, `cli_codex`)
+- Honest `MeasuredLocal` usage tracking (`remaining=unknown`)
+Audience: Caret Suite and CS Server maintainers.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.llm_caret.auth.subscription_store_v1.{CaretSubscriptionStoreV1}
+use app.llm_caret.auth.account_usage_v1.{CaretAccountUsageStoreV1}
+use app.llm_caret.json_helpers.{jo1, jo2, jo3, jo4, jp, js, ja, build_message_json}
+use app.llm_caret.openai_compat.{CompatRequest}
+use app.llm_caret.slang_llm_server_v1.{
+    SlangRunnerConfigV1,
+    slang_runner_default_generate_v1,
+    slang_runner_handle_v1
+}
+use app.cs_server.access_policy_v1.{
+    CsBackendKindV1,
+    CsBackendServerV1,
+    CsServerPolicyStoreV1,
+    cs_hash_bearer_token_v1,
+    cs_validate_backend_server_v1
+}
+use app.cs_server.router_v1.{CsServerStateV1, cs_server_state_new_v1, cs_server_handle_request_v1}
+use app.llm_caret.cs_client_v1.{
+    CsClientConfigV1,
+    cs_client_add_account_v1,
+    cs_client_authenticate_account_v1,
+    cs_client_register_server_v1,
+    cs_client_add_principal_v1,
+    cs_client_grant_access_v1,
+    cs_client_revoke_access_v1,
+    cs_client_chat_via_server_v1,
+    cs_client_account_usage_v1
+}
+
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+
+var _SPEC_CS_STATE: CsServerStateV1 = cs_server_state_new_v1(
+    CsServerPolicyStoreV1.new(""),
+    CaretSubscriptionStoreV1.new(""),
+    CaretAccountUsageStoreV1.new(""),
+    "local",
+    "",
+    true
+)
+
+fn _spec_bridge(req: CompatRequest) -> (i64, text, text):
+    var auth = ""
+    var srv_h = ""
+    var acct_h = ""
+    for line in req.headers.split("\n"):
+        val t = line.trim()
+        if t.starts_with("Authorization:"):
+            auth = t.slice(14, t.byte_len()).trim()
+        elif t.starts_with("X-Caret-Server:"):
+            srv_h = t.slice(15, t.byte_len()).trim()
+        elif t.starts_with("X-Caret-Account:"):
+            acct_h = t.slice(16, t.byte_len()).trim()
+    val idx = req.url.find("/v1/")
+    val path = if idx >= 0: req.url.slice(idx, req.url.byte_len()) else: "/"
+    val out = cs_server_handle_request_v1(
+        _SPEC_CS_STATE, req.method, path, auth, srv_h, acct_h, req.body, 5000, _fake_http, _fake_cli
+    )
+    _SPEC_CS_STATE = out.state
+    (out.status_code, out.body, "")
+
+fn _fake_http(req: CompatRequest) -> (i64, text, text):
+    if req.url.starts_with("http://127.0.0.1:18721"):
+        val cfg = SlangRunnerConfigV1(default_model: "slang-local", hello_fixture: true)
+        val (c, b) = slang_runner_handle_v1(cfg, req.method, "/v1/chat/completions", req.body, slang_runner_default_generate_v1)
+        return (c, b, "")
+    if req.url.starts_with("http://127.0.0.1:18722"):
+        val msg = jo2(jp("role", js("assistant")), jp("content", js("hello world from remote-compat")))
+        val choice = jo3(jp("index", "0"), jp("message", msg), jp("finish_reason", js("stop")))
+        val body = jo3(jp("id", js("r1")), jp("model", js("remote-qwen")), jp("choices", ja([choice])))
+        return (200, body, "")
+    (404, "", "unknown upstream")
+
+fn _fake_cli(exe: text, args: [text], env_pairs: [text]) -> (text, text, i64):
+    val env_joined = env_pairs.join(";")
+    if exe.contains("agy"):
+        if not env_joined.contains("HOME=") or not env_joined.contains("CARET_SUBSCRIPTION_ID=agy-alice"):
+            return ("", "missing agy env", 2)
+        return ("hello world from agy", "", 0)
+    if exe.contains("claude"):
+        if not env_joined.contains("CLAUDE_CONFIG_DIR="):
+            return ("", "missing claude env", 2)
+        return ("hello world from claude", "", 0)
+    if exe.contains("codex"):
+        if not env_joined.contains("CODEX_HOME="):
+            return ("", "missing codex env", 2)
+        return ("hello world from codex", "", 0)
+    ("", "unknown cli " + exe, 1)
+
+describe "CS Server access policy, account management, and multi-backend routing":
+    it "validates backend server policy rules and never stores plaintext bearer tokens":
+        val bad_slang = CsBackendServerV1(
+            server_id: "slang-lan",
+            kind: CsBackendKindV1.SlangLocalHttp,
+            endpoint_or_cmd: "http://192.168.1.50:8721"
+        )
+        expect(cs_validate_backend_server_v1(bad_slang).is_err()).to_equal(true)
+
+        val bad_lan = CsBackendServerV1(
+            server_id: "remote-no-trust",
+            kind: CsBackendKindV1.OpenAiCompat,
+            endpoint_or_cmd: "https://llm.internal.home.arpa",
+            lan_permitted: true,
+            trust_ref: ""
+        )
+        expect(cs_validate_backend_server_v1(bad_lan).is_err()).to_equal(true)
+
+        val base = TMP_ROOT + "/skydive_cs_srv_policy_spec"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        var pol = CsServerPolicyStoreV1.new(base + "/policy.sdn")
+        val raw_tok = "super-secret-admin-token-xyz"
+        expect(pol.register_principal("admin", "admin", raw_tok).is_ok()).to_equal(true)
+        expect(pol.save().is_ok()).to_equal(true)
+        val raw_sdn = file_read_text(base + "/policy.sdn")
+        expect(raw_sdn.contains(raw_tok)).to_equal(false)
+        expect(raw_sdn).to_contain(cs_hash_bearer_token_v1(raw_tok))
+        val _c1 = dir_remove_all(base)
+
+    it "enforces fail-closed ACLs and routes across slang, remote compat, agy, claude, and codex":
+        val base = TMP_ROOT + "/skydive_cs_srv_router_spec"
+        val _c0 = dir_remove_all(base)
+        expect(dir_create_all(base)).to_equal(true)
+        var pol = CsServerPolicyStoreV1.new(base + "/policy.sdn")
+        expect(pol.register_principal("admin", "admin", "adm-tok").is_ok()).to_equal(true)
+        expect(pol.save().is_ok()).to_equal(true)
+        val subs = CaretSubscriptionStoreV1.new(base + "/subs.sdn")
+        val usage = CaretAccountUsageStoreV1.new(base + "/subs.sdn.usage.sdn")
+        _SPEC_CS_STATE = cs_server_state_new_v1(pol, subs, usage, "local", "", true)
+
+        val adm_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "adm-tok")
+        val alice_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "alice-tok")
+        val bob_cfg = CsClientConfigV1(cs_server_url: "http://127.0.0.1:8317", bearer_token: "bob-tok")
+
+        step("Register and authenticate accounts via CS server")
+        expect(cs_client_add_account_v1(adm_cfg, "agy-alice", "agy", base + "/iso/agy", "browser", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_authenticate_account_v1(adm_cfg, "agy-alice", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_add_account_v1(adm_cfg, "claude-team", "claude", base + "/iso/claude", "browser", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_authenticate_account_v1(adm_cfg, "claude-team", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_add_account_v1(adm_cfg, "codex-eng", "codex", base + "/iso/codex", "browser", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_authenticate_account_v1(adm_cfg, "codex-eng", _spec_bridge).is_ok()).to_equal(true)
+
+        step("Register local slang, remote compat, and CLI backends")
+        expect(cs_client_register_server_v1(adm_cfg, "slang-local", "slang_local_http", "http://127.0.0.1:18721", "slang-local", "", false, "", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_register_server_v1(adm_cfg, "remote-compat", "openai_compat", "http://127.0.0.1:18722", "remote-qwen", "", false, "", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_register_server_v1(adm_cfg, "agy-cli", "cli_agy", "/usr/bin/agy", "gemini-2.5", "agy-alice", false, "", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_register_server_v1(adm_cfg, "claude-cli", "cli_claude", "/usr/bin/claude", "sonnet", "claude-team", false, "", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_register_server_v1(adm_cfg, "codex-cli", "cli_codex", "/usr/bin/codex", "gpt-5", "codex-eng", false, "", _spec_bridge).is_ok()).to_equal(true)
+
+        step("Create principals and scoped grants")
+        expect(cs_client_add_principal_v1(adm_cfg, "alice", "member", "alice-tok", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_add_principal_v1(adm_cfg, "bob", "member", "bob-tok", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_grant_access_v1(adm_cfg, "g-alice-slang", "alice", "slang-local", "", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_grant_access_v1(adm_cfg, "g-alice-compat", "alice", "remote-compat", "", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_grant_access_v1(adm_cfg, "g-alice-agy", "alice", "agy-cli", "agy-alice", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_grant_access_v1(adm_cfg, "g-bob-claude", "bob", "claude-cli", "claude-team", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_grant_access_v1(adm_cfg, "g-bob-codex", "bob", "codex-cli", "codex-eng", _spec_bridge).is_ok()).to_equal(true)
+
+        step("Verify authorized routing and fail-closed denials")
+        expect(cs_client_chat_via_server_v1(alice_cfg, "slang-local", "", "slang-local", "Say hello world", _spec_bridge).content).to_contain("hello world")
+        expect(cs_client_chat_via_server_v1(alice_cfg, "remote-compat", "", "remote-qwen", "Say hello world", _spec_bridge).content).to_contain("remote-compat")
+        expect(cs_client_chat_via_server_v1(alice_cfg, "agy-cli", "agy-alice", "gemini-2.5", "Say hello world", _spec_bridge).content).to_contain("from agy")
+        expect(cs_client_chat_via_server_v1(bob_cfg, "claude-cli", "claude-team", "sonnet", "Say hello world", _spec_bridge).content).to_contain("from claude")
+        expect(cs_client_chat_via_server_v1(bob_cfg, "codex-cli", "codex-eng", "gpt-5", "Say hello world", _spec_bridge).content).to_contain("from codex")
+
+        expect(cs_client_chat_via_server_v1(alice_cfg, "claude-cli", "claude-team", "sonnet", "hi", _spec_bridge).status_code).to_equal(403)
+        expect(cs_client_chat_via_server_v1(bob_cfg, "slang-local", "", "slang-local", "hi", _spec_bridge).status_code).to_equal(403)
+        expect(cs_client_register_server_v1(alice_cfg, "evil", "cli_agy", "/bin/true", "", "", false, "", _spec_bridge).is_err()).to_equal(true)
+
+        step("Revoking grant immediately blocks access")
+        expect(cs_client_revoke_access_v1(adm_cfg, "g-alice-agy", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_chat_via_server_v1(alice_cfg, "agy-cli", "agy-alice", "gemini-2.5", "hi", _spec_bridge).status_code).to_equal(403)
+
+        step("Usage tracks measured requests and keeps allowance unknown")
+        val usage_agy = cs_client_account_usage_v1(adm_cfg, "agy-alice", _spec_bridge).unwrap()
+        expect(usage_agy).to_contain("measured_requests=1")
+        expect(usage_agy).to_contain("remaining=unknown")
+
+        step("Carbon P0 checks: empty account ACL bypass, host HOME escape, privilege escalation, fixture auth gate, and host verify")
+        # Member with account-scoped grant cannot bypass ACL by omitting account_id
+        expect(cs_client_grant_access_v1(adm_cfg, "g-alice-claude-only", "alice", "claude-cli", "claude-team", _spec_bridge).is_ok()).to_equal(true)
+        expect(cs_client_chat_via_server_v1(alice_cfg, "claude-cli", "", "sonnet", "hi", _spec_bridge).status_code).to_equal(403)
+        # Admin omitting account_id on cli_claude / cli_codex is rejected (400) rather than inheriting host $HOME
+        expect(cs_client_chat_via_server_v1(adm_cfg, "claude-cli", "", "sonnet", "hi", _spec_bridge).status_code).to_equal(400)
+        expect(cs_client_chat_via_server_v1(adm_cfg, "codex-cli", "", "gpt-5", "hi", _spec_bridge).status_code).to_equal(400)
+        # Non-admin with config.manage cannot create admin principal or wildcard scope
+        expect(cs_client_add_principal_v1(adm_cfg, "cfg-user", "member", "cfg-tok", _spec_bridge).is_ok()).to_equal(true)
+        val cfg_only = cs_server_handle_request_v1(
+            _SPEC_CS_STATE, "POST", "/v1/access", "Bearer adm-tok", "", "",
+            jo4(jp("kind", js("principal")), jp("principal_id", js("cfg-mgr")), jp("token", js("cfgm-tok")), jp("scopes", js("config.manage|accounts.manage"))),
+            5001, _fake_http, _fake_cli
+        )
+        _SPEC_CS_STATE = cfg_only.state
+        expect(cfg_only.status_code).to_equal(200)
+        val esc = cs_server_handle_request_v1(
+            _SPEC_CS_STATE, "POST", "/v1/access", "Bearer cfgm-tok", "", "",
+            jo4(jp("kind", js("principal")), jp("principal_id", js("evil-admin")), jp("role", js("admin")), jp("token", js("evil-tok"))),
+            5002, _fake_http, _fake_cli
+        )
+        expect(esc.status_code).to_equal(403)
+        # Unauthenticated GET /setup exposes zero counts/metadata
+        val unauth_setup = cs_server_handle_request_v1(
+            _SPEC_CS_STATE, "GET", "/setup", "", "", "", "", 5003, _fake_http, _fake_cli
+        )
+        expect(unauth_setup.status_code).to_equal(401)
+        expect(unauth_setup.body.contains("Servers:")).to_equal(false)
+        # allow_fixture_auth == false refuses /v1/accounts/authenticate (CS-03)
+        var prod_state = _SPEC_CS_STATE
+        prod_state.allow_fixture_auth = false
+        val denied_auth = cs_server_handle_request_v1(
+            prod_state, "POST", "/v1/accounts/authenticate", "Bearer adm-tok", "", "",
+            jo1(jp("sub_id", js("codex-eng"))), 5004, _fake_http, _fake_cli
+        )
+        expect(denied_auth.status_code).to_equal(403)
+        # Host-adapter verification via /cs/v1/accounts/<id>/verify works with cli_runner
+        val host_ver = cs_server_handle_request_v1(
+            prod_state, "POST", "/cs/v1/accounts/claude-team/verify", "Bearer adm-tok", "", "",
+            "{}", 5005, _fake_http, _fake_cli
+        )
+        expect(host_ver.status_code).to_equal(200)
+        expect(host_ver.body).to_contain("authenticated")
+
+        val _c1 = dir_remove_all(base)
