@@ -159,6 +159,11 @@ describe "loopback_http_v1 request-line and header anti-smuggling":
         expect(loopback_http_parse_request_line_v1("EVIL /v1/health HTTP/1.1").is_err()).to_equal(true)
         expect(loopback_http_parse_request_line_v1("GET http://example.com HTTP/1.1").is_err()).to_equal(true)
 
+        val ok_hdrs = loopback_http_parse_headers_v1(["Host: 127.0.0.1", "Content-Length: 12"])
+        expect(ok_hdrs.is_ok()).to_equal(true)
+        expect(ok_hdrs.unwrap().headers.len()).to_equal(2)
+        expect(ok_hdrs.unwrap().content_length).to_equal(12)
+
         val dup_cl = loopback_http_parse_headers_v1(["Content-Length: 5", "Content-Length: 5"])
         expect(dup_cl.is_err()).to_equal(true)
         expect(dup_cl.unwrap_err().0).to_equal(400)

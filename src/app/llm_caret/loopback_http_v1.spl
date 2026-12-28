@@ -42,6 +42,10 @@ pub struct LoopbackHttpRespV1:
     body: text
     extra_headers: [(text, text)]
 
+pub struct LoopbackParsedHeadersV1:
+    headers: [(text, text)]
+    content_length: i64
+
 pub fn loopback_parse_i64(raw: text) -> i64:
     val s = raw.trim()
     if s == "":
@@ -144,7 +148,7 @@ pub fn loopback_http_parse_request_line_v1(line: text) -> Result<(text, text), t
         return Err("malformed-request-line")
     Ok((method, path))
 
-pub fn loopback_http_parse_headers_v1(lines: [text]) -> Result<([(text, text)], i64), (i64, text)>:
+pub fn loopback_http_parse_headers_v1(lines: [text]) -> Result<LoopbackParsedHeadersV1, (i64, text)>:
     if lines.len() > 64:
         return Err((431, "too many headers"))
     var headers: [(text, text)] = []
@@ -176,7 +180,7 @@ pub fn loopback_http_parse_headers_v1(lines: [text]) -> Result<([(text, text)], 
             if content_length < 0 or content_length > 1048576:
                 return Err((413, "payload too large"))
         headers.push((hname, hval))
-    Ok((headers, content_length))
+    Ok(LoopbackParsedHeadersV1(headers: headers, content_length: content_length))
 
 pub fn loopback_http_read_request_v1(fd: i64) -> Result<LoopbackHttpReqV1, (i64, text)>:
     val req_line = tcp_fd_read_line_bounded_or_empty(fd, 4096)
@@ -196,7 +200,9 @@ pub fn loopback_http_read_request_v1(fd: i64) -> Result<LoopbackHttpReqV1, (i64,
         if header_lines.len() >= 64:
             return Err((431, "too many headers"))
         header_lines.push(line)
-    val (headers, content_length) = loopback_http_parse_headers_v1(header_lines)?
+    val parsed_headers = loopback_http_parse_headers_v1(header_lines)?
+    val headers = parsed_headers.headers
+    val content_length = parsed_headers.content_length
     val body = if content_length > 0:
         tcp_fd_read_text_or_empty(fd, content_length.to_i32())
     else:
@@ -246,6 +252,6 @@ pub fn loopback_http_serve_v1(
     val _cl = tcp_fd_close(listen_fd)
     Ok(())
 
-export LoopbackHttpReqV1, LoopbackHttpRespV1, loopback_parse_i64
+export LoopbackHttpReqV1, LoopbackHttpRespV1, LoopbackParsedHeadersV1, loopback_parse_i64
 export loopback_http_parse_request_line_v1, loopback_http_parse_headers_v1
 export loopback_http_read_request_v1, loopback_http_serve_v1
