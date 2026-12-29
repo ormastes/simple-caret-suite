@@ -17,7 +17,7 @@ for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/c
     mkdir -p "$(dirname "$to")"
     cp -RL "$from" "$to"
 done
-out=test/native_specs
+out=test/helpers/native_specs
 mkdir -p build
 
 build_and_run() { # <spec>...   sets rc and total, output in build/specs.out
