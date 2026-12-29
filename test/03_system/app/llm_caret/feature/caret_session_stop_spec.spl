@@ -1,0 +1,173 @@
+# @platform: windows
+"""
+# Caret GUI stop ends the child it owns
+
+## Purpose and audience
+The `caret.session.stop` GUI event ends the selected agent's child and confirms
+it, leaves a process this Caret does not own alone, and a stopped agent takes no
+further message. Audience: Caret Suite maintainers.
+
+## Host and evidence boundary
+Needs Windows with ConPTY, `cmd.exe`, `ping` and `tasklist`. Liveness is read
+from `tasklist`, not from the pane backend. Every process is started here. The
+`ping` the backend must not touch is ended by pid, and only while `tasklist`
+still lists that pid as `ping.exe`.
+"""
+# @manual_section: caret-session-stop
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run, sosix_spawn, sosix_kill}
+use std.common.ui.a2ui.types.{A2uiObjectEntry}
+use os.apps.smux.api.{smux_reset_for_test}
+use app.llm_caret.pane_backend.{Pane, PaneStopState, pane_spawn_at, pane_kill, pane_list,
+    pane_stop_child_with_port}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
+use app.llm_caret.cs_gui.{cs_dashboard_session_views, cs_handle_gui_a2ui_event}
+
+fn os_row(pid: i64) -> text:
+    val listed = sosix_run("tasklist", ["/FI", "PID eq " + pid.to_text(), "/FO", "CSV", "/NH"])
+    expect(listed.exit_code).to_equal(0)
+    if listed.stdout.contains("\"" + pid.to_text() + "\""): listed.stdout.to_lower() else: ""
+
+fn open_cmd(session: text) -> Pane:
+    val pane = pane_spawn_at(session, "cmd", "cmd.exe", ["/d", "/q"], 80, 20, "")
+    expect(pane.error).to_equal("")
+    expect(os_row(pane.pid)).to_contain("cmd.exe")
+    pane
+
+fn agent(name: text, pid: i64, pane_id: text, spec: text) -> CsAgent:
+    CsAgent(agent_id: name, spec: spec, status: "working", pid: pid,
+        pane_id: pane_id, cpu_pct: 1.0, rss_mb: 8, detail: "")
+
+fn dashboard(session: text, agents: [CsAgent], selected: i64) -> CsDashboard:
+    CsDashboard(session: session, manager_status: "ready", agents: agents,
+        selected: selected, input: "", log: [], screen: [], pins: [], mru: [])
+
+fn send_event(store: CaretA2uiSessionStore, d: CsDashboard, event: text, now_ms: i64) -> text:
+    match cs_handle_gui_a2ui_event(store, d, "a2ui-action", "main|" + event, now_ms):
+        case Ok(done): done.1
+        case Err(reason): "Err:" + reason
+
+fn _acks_everything(action_name: text, _args: [A2uiObjectEntry], _now_ms: i64) -> Result<text, text>:
+    Ok("acknowledged " + action_name)
+
+describe "Caret GUI session stop":
+    it "ends the selected agent's child and leaves its neighbour running":
+        smux_reset_for_test()
+        val session = "stop-selected"
+        val first = open_cmd(session)
+        val second = open_cmd(session)
+        val agents = [agent("agent-1", first.pid, first.pane_id, "cmd"),
+            agent("agent-2", second.pid, second.pane_id, "cmd")]
+        val store = CaretA2uiSessionStore.new()
+        val _r = send_event(store, dashboard(session, agents, 0), "caret.refresh|search=", 1000)
+        step("The selection moves in the dashboard, and the next event is the stop")
+        val out = send_event(store, dashboard(session, agents, 1), "caret.session.stop|", 1010)
+        expect(out).to_equal("Stopped agent-2: pid " + second.pid.to_text() + " ended")
+        expect(os_row(second.pid)).to_equal("")
+        expect(os_row(first.pid)).to_contain("cmd.exe")
+        expect(pane_list(session).len()).to_equal(1)
+        expect(pane_kill(session, first.pane_id)).to_equal(true)
+
+    it "ends the clicked agent, which is also the one messages go to":
+        smux_reset_for_test()
+        val session = "stop-clicked"
+        val first = open_cmd(session)
+        val second = open_cmd(session)
+        val agents = [agent("agent-1", first.pid, first.pane_id, "cmd"),
+            agent("agent-2", second.pid, second.pane_id, "cmd")]
+        val store = CaretA2uiSessionStore.new()
+        expect(send_event(store, dashboard(session, agents, 0), "caret.select|key=agent-1", 1000)).to_contain("Selected")
+        step("The terminal switches to agent-2, but the screen keeps the clicked agent")
+        val d = dashboard(session, agents, 1)
+        expect(send_event(store, d, "caret.send|body=hi", 1010)).to_start_with("Sent to agent-1")
+        expect(send_event(store, d, "caret.session.stop|", 1020)).to_equal("Stopped agent-1: pid " + first.pid.to_text() + " ended")
+        expect(os_row(first.pid)).to_equal("")
+        expect(os_row(second.pid)).to_contain("cmd.exe")
+        expect(pane_kill(session, second.pane_id)).to_equal(true)
+
+    it "finds the child of an agent that runs in its own smux session":
+        smux_reset_for_test()
+        val pane = open_cmd("stop-agent-session")
+        val store = CaretA2uiSessionStore.new()
+        val d = dashboard("stop-dashboard", [agent("agent-1", pane.pid, pane.pane_id, "cmd")], 0)
+        expect(send_event(store, d, "caret.session.stop|", 1000)).to_contain("ended")
+        expect(os_row(pane.pid)).to_equal("")
+
+    it "leaves a process it does not own running and says so":
+        smux_reset_for_test()
+        val session = "stop-foreign"
+        val pane = open_cmd(session)
+        val foreign = sosix_spawn("ping", ["-n", "60", "127.0.0.1"])
+        expect(os_row(foreign)).to_contain("ping.exe")
+        val store = CaretA2uiSessionStore.new()
+        step("The row names a real pane but a pid that pane did not start")
+        val out = send_event(store, dashboard(session, [agent("agent-1", foreign, pane.pane_id, "cmd")], 0), "caret.session.stop|", 1000)
+        val after = os_row(foreign)
+        if after.contains("ping.exe"):
+            val _ended = sosix_kill(foreign)
+        expect(after).to_contain("ping.exe")
+        expect(out).to_equal("Rejected: process_not_owned; no process was stopped")
+        expect(os_row(pane.pid)).to_contain("cmd.exe")
+        step("Neither does a row without a process, or no selection, stop anything")
+        expect(send_event(store, dashboard(session, [agent("agent-1", -1, "", "cmd")], 0), "caret.session.stop|", 1010)).to_contain("process_not_owned")
+        expect(send_event(store, dashboard(session, [], -1), "caret.session.stop|", 1020)).to_contain("no_agent_selected")
+        expect(os_row(pane.pid)).to_contain("cmd.exe")
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+
+    it "leaves a containerized agent to /kill, which also removes its container":
+        smux_reset_for_test()
+        val session = "stop-container"
+        val pane = open_cmd(session)
+        val store = CaretA2uiSessionStore.new()
+        val d = dashboard(session, [agent("agent-1", pane.pid, pane.pane_id, "caret:dummy --container busybox:1.36")], 0)
+        expect(send_event(store, d, "caret.session.stop|", 1000)).to_contain("container_agent_needs_kill")
+        expect(os_row(pane.pid)).to_contain("cmd.exe")
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+
+    it "takes no message for a stopped agent until it is relaunched":
+        smux_reset_for_test()
+        val session = "stop-send"
+        val pane = open_cmd(session)
+        val d = dashboard(session, [agent("agent-1", pane.pid, pane.pane_id, "cmd")], 0)
+        val store = CaretA2uiSessionStore.new()
+        expect(send_event(store, d, "caret.send|body=first", 1000)).to_start_with("Sent to agent-1")
+        expect(send_event(store, d, "caret.session.stop|", 1010)).to_contain("ended")
+        expect(send_event(store, d, "caret.send|body=second", 1020)).to_contain("Rejected: session_stopped")
+        step("A refreshed row has no pid any more")
+        val gone = dashboard(session, [agent("agent-1", -1, "", "cmd")], 0)
+        expect(send_event(store, gone, "caret.send|body=third", 1030)).to_contain("Rejected: session_stopped")
+        step("The relaunched child takes messages again")
+        val fresh = open_cmd(session)
+        val again = dashboard(session, [agent("agent-1", fresh.pid, fresh.pane_id, "cmd")], 0)
+        expect(send_event(store, again, "caret.send|body=fourth", 1040)).to_start_with("Sent to agent-1")
+        expect(pane_kill(session, fresh.pane_id)).to_equal(true)
+
+    it "is not acknowledged by a hot-swapped handler that stops nothing":
+        smux_reset_for_test()
+        val session = "stop-variant"
+        val pane = open_cmd(session)
+        val d = dashboard(session, [agent("agent-1", pane.pid, pane.pane_id, "cmd")], 0)
+        val store = CaretA2uiSessionStore.new()
+        val _r = send_event(store, d, "caret.refresh|search=", 1000)
+        val abi = "caret_handler_abi_v1"
+        expect(store.register_session_action_variant(session, "v2", abi, _acks_everything, 1001).is_ok()).to_equal(true)
+        expect(store.handle_slash(d, cs_dashboard_session_views(d), "/a2ui hotswap v2 " + abi, 1002).is_ok()).to_equal(true)
+        expect(send_event(store, d, "caret.refresh|search=", 1010)).to_contain("acknowledged caret.refresh")
+        expect(send_event(store, d, "caret.session.stop|", 1020)).to_contain("pid " + pane.pid.to_text() + " ended")
+        expect(os_row(pane.pid)).to_equal("")
+
+    it "reports a pane that will not close and a child that outlives its pane":
+        val closed = \_s, _p: true
+        val stuck = \_s, _p: false
+        val running = \_pid: true
+        val gone = \_pid: false
+        val refused = pane_stop_child_with_port(7, "%1", Some("s"), stuck, gone, 1)
+        expect(refused.state == PaneStopState.StillRunning).to_equal(true)
+        expect(refused.reason).to_equal("pane_close_failed")
+        val outlived = pane_stop_child_with_port(7, "%1", Some("s"), closed, running, 1)
+        expect(outlived.state == PaneStopState.StillRunning).to_equal(true)
+        expect(outlived.reason).to_equal("process_still_running")
+        expect(pane_stop_child_with_port(7, "%1", None, closed, gone, 1).state == PaneStopState.NotOwned).to_equal(true)
+        expect(pane_stop_child_with_port(7, "%1", Some("s"), closed, gone, 1).state == PaneStopState.Ended).to_equal(true)

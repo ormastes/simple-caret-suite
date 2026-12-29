@@ -14,7 +14,7 @@
 # its panes live as long as the dashboard process does.
 
 @allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
-use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_run, sosix_which}
+use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_run, sosix_which, sosix_is_running}
 use std.nogc_async_mut.sosix.pty.{sosix_pty_native_exec_argv}
 use os.apps.smux.api.{smux_create_session, smux_list_sessions,
     smux_list_windows, smux_list_panes, smux_split_pane, smux_focus_pane, smux_toggle_zoom, smux_zoomed_pane,
@@ -29,6 +29,16 @@ use std.nogc_sync_mut.package_sffi.{set_permissions}
 # Gap between typing a message and pressing Enter, so the TUI sees two input
 # events. Measured enough for codex and kimi on ConPTY.
 const PANE_SUBMIT_DELAY_MS: i64 = 150
+
+enum PaneStopState:
+    Ended
+    StillRunning
+    NotOwned
+
+struct PaneStopReceipt:
+    state: PaneStopState
+    # Why the child was not confirmed ended; "" when it was.
+    reason: text
 
 struct Pane:
     pane_id: text
@@ -716,6 +726,44 @@ fn pane_kill(session: text, pane_id: text) -> bool:
         return true
     _tmux_ok(pane_kill_argv(pane_id))
 
+# The session of the pane that this backend started `pid` in. An agent can run
+# in a smux session of its own, so smux is asked by pane, not by `session`.
+fn _pane_child_session(session: text, pane_id: text, pid: i64) -> text?:
+    if pane_id == "" or pid <= 0:
+        return None
+    if _use_tmux():
+        for pane in pane_list(session):
+            if pane.pane_id == pane_id and pane.pid == pid:
+                return Some(session)
+        return None
+    for info in _smux_info:
+        if info.pane_id == pane_id and info.pid == pid:
+            return Some(info.session)
+    None
+
+# Stops a child through the pane that owns it, never through the number `pid`:
+# a pid from elsewhere, or one the OS has given to another process, is refused.
+# `pid` is only read afterwards, so a reused one can delay `Ended`, not fake it.
+fn pane_stop_child_with_port(pid: i64, pane_id: text, owner: text?, kill_fn: fn(text, text) -> bool,
+        running_fn: fn(i64) -> bool, attempts: i64) -> PaneStopReceipt:
+    val session = owner ?? ""
+    if session == "":
+        return PaneStopReceipt(state: PaneStopState.NotOwned, reason: "process_not_owned")
+    if not kill_fn(session, pane_id):
+        return PaneStopReceipt(state: PaneStopState.StillRunning, reason: "pane_close_failed")
+    var left = attempts
+    while running_fn(pid):
+        if left <= 0:
+            return PaneStopReceipt(state: PaneStopState.StillRunning, reason: "process_still_running")
+        thread_sleep_ms(50)
+        left = left - 1
+    PaneStopReceipt(state: PaneStopState.Ended, reason: "")
+
+fn pane_stop_child(session: text, pane_id: text, pid: i64) -> PaneStopReceipt:
+    val kill_fn = \s, p: pane_kill(s, p)
+    val running_fn = \p: sosix_is_running(p)
+    pane_stop_child_with_port(pid, pane_id, _pane_child_session(session, pane_id, pid), kill_fn, running_fn, 60)
+
 # Sets a pane's terminal to `cols` x `rows`, so its child lays out for the
 # region the dashboard actually shows.
 fn pane_resize(session: text, pane_id: text, cols: i64, rows: i64) -> bool:
@@ -965,5 +1013,6 @@ export posix_quote_arg, posix_command_line, posix_exec_line, posix_pane_exec_env
 export env_pair_is_valid_key, posix_pane_launcher_create, posix_pane_launcher_create_env, posix_pane_launcher_remove, posix_pane_launcher_line
 export pane_hook_launch_dir, pane_backend_name
 export pane_list, pane_select, pane_zoom, pane_spawn, pane_spawn_at, pane_spawn_at_env, pane_resize
+export PaneStopState, PaneStopReceipt, pane_stop_child, pane_stop_child_with_port
 export pane_kill, pane_cleanup_session, pane_send, pane_send_raw, pane_capture, pane_capture_styled
 export pane_send_key, pane_key_bytes, pane_key_tmux_name

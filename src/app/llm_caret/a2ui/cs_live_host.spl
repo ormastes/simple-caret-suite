@@ -17,6 +17,8 @@ use app.llm_caret.workbench.session_contract.{
     new_session_id
 }
 use app.llm_caret.workbench.roster_order.{roster_order}
+use app.llm_caret.pane_backend.{PaneStopState, pane_stop_child}
+use app.llm_caret.cs_container.{cs_container_spec_is_container}
 use app.io.env_ops.{env_get}
 use std.nogc_sync_mut.io_runtime.{read_file_text, file_exists}
 use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
@@ -75,6 +77,12 @@ use app.llm_caret.a2ui.cs_app_interface.{
     caret_run_roster_query
 }
 
+# An agent whose child was stopped here, and the pane and pid that child had.
+struct CaretStoppedAgent:
+    agent_id: text
+    pane_id: text
+    pid: i64
+
 pub class CaretA2uiHost:
     session_name: text
     principal_id: text
@@ -91,6 +99,7 @@ pub class CaretA2uiHost:
     handler_variant_label: text
     action_variants: [IdeA2uiHandlerVariant]
     next_grant_seq: i64
+    stopped_agents: [CaretStoppedAgent]
 
     static fn create(
         session_name: text,
@@ -150,7 +159,8 @@ pub class CaretA2uiHost:
             last_outcome_summary: "Draft",
             handler_variant_label: "v1_standard",
             action_variants: [],
-            next_grant_seq: 1
+            next_grant_seq: 1,
+            stopped_agents: []
         ))
 
     # Project Caret dashboard + SessionViews through authorized QueryIR into a UITree.
@@ -271,6 +281,64 @@ pub class CaretA2uiHost:
                 return i
             i = i + 1
         -1
+
+    # Row of the agent the screen shows as selected and `caret.send` goes to: the
+    # clicked one, else the one the dashboard selects. -1 when there is none.
+    fn selected_agent_index(self, d: CsDashboard) -> i64:
+        val sel_id = self.selected_agent_id()
+        if sel_id == "":
+            return if d.selected < d.agents.len(): d.selected else: -1
+        var i = 0
+        while i < d.agents.len():
+            if d.agents[i].agent_id == sel_id:
+                return i
+            i = i + 1
+        -1
+
+    # Ends the selected agent's child, through the pane that owns it, and
+    # says so only once the process is gone. It does not go through a handler
+    # variant, which could acknowledge a stop that ended nothing.
+    me stop_selected_agent(d: CsDashboard, request_id: text) -> CommandOutcome:
+        val at = self.selected_agent_index(d)
+        if at < 0:
+            return self._stop_outcome(request_id, "no_agent_selected; no process was stopped", "no_agent_selected")
+        val agent = d.agents[at]
+        if cs_container_spec_is_container(agent.spec):
+            # Closing the pane ends only the engine client, not the container.
+            return self._stop_outcome(request_id, "container_agent_needs_kill; use /kill " + agent.agent_id, "container_agent_needs_kill")
+        val stop = pane_stop_child(d.session, agent.pane_id, agent.pid)
+        if stop.state == PaneStopState.NotOwned:
+            return self._stop_outcome(request_id, stop.reason + "; no process was stopped", stop.reason)
+        if stop.state == PaneStopState.StillRunning:
+            return self._stop_outcome(request_id, stop.reason + "; pid " + agent.pid.to_text(), stop.reason)
+        var kept: [CaretStoppedAgent] = []
+        for row in self.stopped_agents:
+            if row.agent_id != agent.agent_id:
+                kept.push(row)
+        kept.push(CaretStoppedAgent(agent_id: agent.agent_id, pane_id: agent.pane_id, pid: agent.pid))
+        self.stopped_agents = kept
+        self._stop_outcome(request_id, "Stopped " + agent.agent_id + ": pid " + agent.pid.to_text() + " ended", "")
+
+    me _stop_outcome(request_id: text, summary: text, error_code: text) -> CommandOutcome:
+        self.last_outcome_summary = if error_code == "": summary else: "Rejected: " + summary
+        CommandOutcome(
+            request_id: request_id, command_id: "caret.session.stop",
+            delivery: if error_code == "": CommandDeliveryState.Acknowledged else: CommandDeliveryState.Rejected,
+            summary: self.last_outcome_summary, error_code: error_code,
+            domain_revision: self.runtime.revisions.data_revision
+        )
+
+    # True while the selected agent is one that was stopped here. A relaunched
+    # agent has a new pane; a row without a process is still the stopped one.
+    fn selected_agent_stopped(self, d: CsDashboard) -> bool:
+        val at = self.selected_agent_index(d)
+        if at < 0:
+            return false
+        val agent = d.agents[at]
+        for row in self.stopped_agents:
+            if row.agent_id == agent.agent_id and (agent.pid <= 0 or (agent.pid == row.pid and agent.pane_id == row.pane_id)):
+                return true
+        false
 
     # Dispatch an action under a request-boundary `aspect_dynload_lifecycle_v1` lease.
     me dispatch_action(
