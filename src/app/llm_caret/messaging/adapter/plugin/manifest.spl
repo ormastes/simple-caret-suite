@@ -1,6 +1,7 @@
 # codex-impl
 """Typed decoder for the LLM Caret composite integration manifest."""
 
+use std.common.sdn.value.{SdnValue}
 use std.common.sdn.parser.{parse as sdn_parse}
 use std.common.sdn.schema.{SdnDecodeIssues, sdn_require_text, sdn_require_bool, sdn_get_text, sdn_get_bool, sdn_get_text_array}
 
@@ -40,7 +41,7 @@ fn _issue_text(issues: SdnDecodeIssues) -> [text]:
         out.push(issue.path + ": " + issue.message)
     out
 
-fn _agent(root, name: text, issues: SdnDecodeIssues) -> IntegrationAgentManifest:
+fn _agent(root: SdnValue, name: text, issues: SdnDecodeIssues) -> IntegrationAgentManifest:
     val prefix = "integration.agents." + name + "."
     val hook_path = sdn_get_text(root, prefix + "hooks", issues) ?? ""
     val settings_fragment = sdn_get_text(root, prefix + "settings_fragment", issues) ?? ""
