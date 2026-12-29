@@ -251,6 +251,21 @@ fn cs_a2ui_status_dashboard(d: CsDashboard) -> CsDashboard:
         pane_mode: d.pane_mode
     )
 
+# The selected agent's stop control as drawn on the terminal, "" when it has no
+# live child: "ctrl+g x: Stop a1", or what the last press said.
+fn cs_stop_hint(d: CsDashboard, now_ms: i64) -> text:
+    val hint = _cs_a2ui_store.session_stop_hint(d, now_ms)
+    if hint.starts_with("Stop ") or hint.starts_with("Press again"):
+        return workbench_leader() + " x: " + hint
+    hint
+
+# Presses that control: the same `caret.session.stop` event the A2UI button sends.
+fn cs_stop_press(d: CsDashboard, now_ms: i64) -> CsDashboard:
+    val agent_id = if d.selected >= 0 and d.selected < d.agents.len(): d.agents[d.selected].agent_id else: ""
+    match cs_handle_gui_a2ui_event(_cs_a2ui_store, d, "a2ui-action", "main|caret.session.stop|key=" + agent_id, now_ms):
+        case Ok(done): _logged_outcome(done.0, done.1)
+        case Err(reason): _logged_outcome(d, "stop error: " + reason)
+
 fn cs_a2ui_tick(d: CsDashboard, now_ms: i64) -> (CsDashboard, bool):
     if not _cs_a2ui_store_ready:
         return (d, false)
@@ -1159,6 +1174,10 @@ fn _cs_leader_apply_via(d: CsDashboard, route: KeyRoute,
     if route.action == LeaderAction.Help:
         val (next, outcome, _q) = exec_line(d, "/help")
         return _logged_outcome(next, outcome)
+    if route.action == LeaderAction.StopAgent:
+        if cs_orchestrator_pane_visible_v1(d.session):
+            return _logged_outcome(d, "a remote pane is shown; no process was stopped")
+        return cs_stop_press(d, time_now_monotonic_ms())
     if route.action == LeaderAction.NextAttention:
         val (next, outcome, _q) = exec_line(d, "/crashed")
         return _logged_outcome(next, outcome)
@@ -1647,7 +1666,7 @@ fn cs_run_live(session: text) -> CaretLoopResult:
             painted_remote = remote_rows.len() > 0
             val shown = _cs_show_focus(cs_a2ui_status_dashboard(d), focus)
             painted_status_w = cs_header_status_w(shown)
-            val base = cs_frame_rows(shown, cols, rows, clock, not modal_open, remote_rows)
+            val base = cs_frame_rows(shown, cols, rows, clock, not modal_open, remote_rows, cs_stop_hint(d, now))
             val frame = if modal_open: cs_launch_modal_overlay_v1(modal, base, cols, rows) else: base
             var cursor = 3 + text_cell_width(d.input)
             if cursor > cols:
@@ -2275,4 +2294,5 @@ fn main() -> i64:
         return 0
     1
 
+export cs_stop_hint, cs_stop_press
 export cs_terminal_keys_via, cs_native_keys_via, cs_native_keys_modal_via, CsNativeStep, cs_wants_help, cs_cli_help_text, cs_live_input_supported, cs_run, cs_run_live, cs_run_control_server, cs_live_paint, cs_show_focus, cs_session_from_args, cs_effective_size, cs_plain_io, CS_DEFAULT_SESSION, CsGuiFrame, cs_render_gui_html, cs_render_gui_frame, cs_resolve_ui_mode, cs_render_gui_a2ui_html, cs_handle_gui_a2ui_event, cs_a2ui_step, cs_a2ui_tick, cs_a2ui_status_dashboard, cs_a2ui_live_badge, cs_a2ui_reset_store, cs_sub_reset_store, cs_sub_set_allow_fixture_confirm_v1, cs_sub_store_snapshot, cs_sub_store_error_snapshot, cs_usage_store_snapshot, cs_login_agent_snapshot, cs_auth_a2ui_host_snapshot, cs_sub_step, cs_model_catalog_reset_store, cs_model_catalog_snapshot, cs_model_catalog_error_snapshot, cs_model_step

@@ -1,0 +1,212 @@
+# @platform: windows
+"""
+# The stop control on the Caret screens
+
+## Purpose and audience
+A user stops the session a screen shows with the control that screen offers:
+the button on the A2UI screen, Ctrl+G x on the terminal screen. The first press
+asks, a second one stops. Audience: Caret Suite maintainers.
+
+## Host and evidence boundary
+Needs Windows with ConPTY, `cmd.exe`, `ping` and `tasklist`, which is what liveness is
+read from. Every process is started here, and ends by itself or through its pane.
+"""
+# @manual_section: caret-stop-control
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_async_mut.sosix.host_facade.{sosix_run}
+use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
+use std.common.ui.a2ui.types.{A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
+use os.apps.smux.api.{smux_reset_for_test}
+use app.llm_caret.pane_backend.{Pane, pane_spawn_at, pane_kill}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.cs_dashboard.{cs_frame_rows}
+use app.llm_caret.a2ui.cs_session_store.{CaretA2uiSessionStore}
+use app.llm_caret.cs_gui.{cs_handle_gui_a2ui_event, cs_render_gui_a2ui_html}
+use app.llm_caret.cs_main.{cs_a2ui_reset_store, cs_native_keys_via, cs_stop_hint, cs_stop_press}
+use app.llm_caret.workbench.key_resolver.{KeyFocus}
+use app.llm_caret.workbench.key_chunker.{split_complete_keys}
+use app.llm_caret.workbench.leader_keys.{new_leader_state}
+
+fn os_row(pid: i64) -> text:
+    val listed = sosix_run("tasklist", ["/FI", "PID eq " + pid.to_text(), "/FO", "CSV", "/NH"])
+    expect(listed.exit_code).to_equal(0)
+    if listed.stdout.contains("\"" + pid.to_text() + "\""): listed.stdout.to_lower() else: ""
+
+fn open_cmd(session: text) -> Pane:
+    val pane = pane_spawn_at(session, "cmd", "cmd.exe", ["/d", "/q"], 80, 20, "")
+    expect(pane.error).to_equal("")
+    expect(os_row(pane.pid)).to_contain("cmd.exe")
+    pane
+
+fn agent(name: text, pane: Pane) -> CsAgent:
+    CsAgent(agent_id: name, spec: "cmd", status: "running", pid: pane.pid,
+        pane_id: pane.pane_id, cpu_pct: 1.0, rss_mb: 8, detail: "")
+
+fn dashboard(session: text, agents: [CsAgent], selected: i64) -> CsDashboard:
+    CsDashboard(session: session, manager_status: "ready", agents: agents,
+        selected: selected, input: "", log: [], screen: [], pins: [], mru: [])
+
+fn send_event(store: CaretA2uiSessionStore, d: CsDashboard, event: text, now_ms: i64) -> text:
+    match cs_handle_gui_a2ui_event(store, d, "a2ui-action", "main|" + event, now_ms):
+        case Ok(done): done.1
+        case Err(reason): "Err:" + reason
+
+fn html(store: CaretA2uiSessionStore, d: CsDashboard) -> text:
+    match store.session_host(d.session):
+        case Some(host):
+            match cs_render_gui_a2ui_html(host, d, 960, 600):
+                case Ok(page): page
+                case Err(reason): "Err:" + reason
+        case None: "Err:no_host"
+
+# The event of the stop button drawn on the page, "" when there is none. The
+# surface also keeps components that are no longer on the page.
+fn offered_stop(store: CaretA2uiSessionStore, session: text) -> text:
+    val page = html(store, dashboard(session, [], -1))
+    match store.session_host(session):
+        case Some(host):
+            match host.surface_registry.get_surface("caret_app:" + session, host.surface_id):
+                case Some(surface):
+                    for comp in surface.components:
+                        if comp.action.has_action and comp.action.name == "caret.session.stop" and page.contains("\"" + comp.id + "\""):
+                            val key = match a2ui_obj_get(comp.action.context, "key"):
+                                case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
+                                case A2uiArgPresence.Omitted: ""
+                            return comp.action.name + "|key=" + key
+                case None: pass
+        case None: pass
+    ""
+
+fn terminal(d: CsDashboard, now_ms: i64) -> text:
+    cs_frame_rows(d, 120, 30, "", false, [], cs_stop_hint(d, now_ms)).join("\n")
+
+fn no_command(d: CsDashboard, line: text) -> (CsDashboard, text, bool):
+    (d, "ran " + line, false)
+
+fn ctrl_g_x(d: CsDashboard) -> CsDashboard:
+    val (keys, _rest) = split_complete_keys([], "\x07x".bytes())
+    cs_native_keys_via(d, new_leader_state(), KeyFocus.NativeView, keys, false, no_command).dashboard
+
+describe "The stop button on the A2UI screen":
+    it "asks on the first press, stops on the second, and spares the other session":
+        smux_reset_for_test()
+        val session = "ctl-html"
+        val first = open_cmd(session)
+        val second = open_cmd(session)
+        val d = dashboard(session, [agent("agent-1", first), agent("agent-2", second)], 0)
+        val store = CaretA2uiSessionStore.new()
+        val _r = send_event(store, d, "caret.refresh|search=", 1000)
+        expect(html(store, d)).to_contain(">Stop agent-1<")
+        val press = offered_stop(store, session)
+        expect(press).to_start_with("caret.session.stop|key=")
+        step("One press only asks")
+        expect(send_event(store, d, press, 2000)).to_equal("Press again to stop agent-1 (pid " + first.pid.to_text() + ")")
+        expect(html(store, d)).to_contain(">Press again to stop agent-1<")
+        expect(os_row(first.pid)).to_contain("cmd.exe")
+        step("The other half of a double click asks again")
+        expect(send_event(store, d, offered_stop(store, session), 2100)).to_start_with("Press again")
+        expect(os_row(first.pid)).to_contain("cmd.exe")
+        step("The second press stops it, and the button goes with the child")
+        expect(send_event(store, d, offered_stop(store, session), 3000)).to_equal("Stopped agent-1: pid " + first.pid.to_text() + " ended")
+        expect(os_row(first.pid)).to_equal("")
+        expect(os_row(second.pid)).to_contain("cmd.exe")
+        expect(offered_stop(store, session)).to_equal("")
+        expect(html(store, d)).to_contain("Stopped agent-1")
+        expect(pane_kill(session, second.pane_id)).to_equal(true)
+
+    it "asks afresh when the answer comes late or for another session":
+        smux_reset_for_test()
+        val session = "ctl-late"
+        val first = open_cmd(session)
+        val second = open_cmd(session)
+        val agents = [agent("agent-1", first), agent("agent-2", second)]
+        val d = dashboard(session, agents, 0)
+        val store = CaretA2uiSessionStore.new()
+        val _r = send_event(store, d, "caret.refresh|search=", 1000)
+        expect(send_event(store, d, offered_stop(store, session), 2000)).to_start_with("Press again to stop agent-1")
+        val _s = send_event(store, d, "caret.select|key=agent-2", 2500)
+        expect(send_event(store, d, offered_stop(store, session), 3000)).to_start_with("Press again to stop agent-2")
+        expect(send_event(store, d, offered_stop(store, session), 20000)).to_start_with("Press again to stop agent-2")
+        expect(os_row(first.pid)).to_contain("cmd.exe")
+        expect(os_row(second.pid)).to_contain("cmd.exe")
+        expect(pane_kill(session, first.pane_id)).to_equal(true)
+        expect(pane_kill(session, second.pane_id)).to_equal(true)
+
+    it "says a child had already ended, and offers no button without a live child":
+        smux_reset_for_test()
+        val session = "ctl-ended"
+        val pane = pane_spawn_at(session, "ping", "ping.exe", ["-n", "10", "127.0.0.1"], 80, 20, "")
+        expect(os_row(pane.pid)).to_contain("ping.exe")
+        val d = dashboard(session, [agent("agent-1", pane)], 0)
+        val store = CaretA2uiSessionStore.new()
+        val _r = send_event(store, d, "caret.refresh|search=", 1000)
+        val press = offered_stop(store, session)
+        expect(send_event(store, d, press, 2000)).to_start_with("Press again")
+        step("The child ends by itself before the answer")
+        var waits = 0
+        while os_row(pane.pid) != "" and waits < 60:
+            thread_sleep_ms(500)
+            waits = waits + 1
+        expect(os_row(pane.pid)).to_equal("")
+        expect(send_event(store, d, press, 3000)).to_equal("agent-1 had already ended; no process was stopped")
+        expect(offered_stop(store, session)).to_equal("")
+        val none = CaretA2uiSessionStore.new()
+        val _n = send_event(none, dashboard("ctl-none", [], -1), "caret.refresh|search=", 1000)
+        expect(offered_stop(none, "ctl-none")).to_equal("")
+
+    it "shows why a container agent is not stopped":
+        smux_reset_for_test()
+        val session = "ctl-container"
+        val pane = open_cmd(session)
+        var row = agent("agent-1", pane)
+        row.spec = "caret:dummy --container busybox:1.36"
+        val d = dashboard(session, [row], 0)
+        val store = CaretA2uiSessionStore.new()
+        val _r = send_event(store, d, "caret.refresh|search=", 1000)
+        expect(send_event(store, d, offered_stop(store, session), 2000)).to_contain("Rejected: container_agent_needs_kill")
+        expect(os_row(pane.pid)).to_contain("cmd.exe")
+        expect(pane_kill(session, pane.pane_id)).to_equal(true)
+
+describe "Ctrl+G x on the terminal screen":
+    it "asks on the first press, stops on the second, and spares the other session":
+        smux_reset_for_test()
+        cs_a2ui_reset_store()
+        val session = "ctl-term"
+        val first = open_cmd(session)
+        val second = open_cmd(session)
+        val d = dashboard(session, [agent("agent-1", first), agent("agent-2", second)], 1)
+        expect(terminal(d, 1000)).to_contain("[ctrl+g x: Stop agent-2]")
+        val asked = ctrl_g_x(d)
+        expect(asked.log.join("\n")).to_contain("Press again to stop agent-2")
+        expect(os_row(second.pid)).to_contain("cmd.exe")
+        thread_sleep_ms(500)
+        val done = ctrl_g_x(asked)
+        expect(done.log.join("\n")).to_contain("Stopped agent-2: pid " + second.pid.to_text() + " ended")
+        expect(os_row(second.pid)).to_equal("")
+        expect(os_row(first.pid)).to_contain("cmd.exe")
+        expect(terminal(done, 1000).contains("ctrl+g x")).to_equal(false)
+        expect(pane_kill(session, first.pane_id)).to_equal(true)
+
+    it "shows the question and the result in every pane mode":
+        smux_reset_for_test()
+        cs_a2ui_reset_store()
+        val session = "ctl-modes"
+        val pane = open_cmd(session)
+        for mode in ["maximized", "minimized"]:
+            var d = dashboard(session, [agent("agent-1", pane)], 0)
+            d.pane_mode = mode
+            expect(terminal(d, 90000)).to_contain("ctrl+g x: Stop agent-1")
+        var big = dashboard(session, [agent("agent-1", pane)], 0)
+        big.pane_mode = "maximized"
+        val asked = cs_stop_press(big, 1000)
+        expect(terminal(asked, 1100)).to_contain("ctrl+g x: Press again to stop agent-1")
+        val done = cs_stop_press(asked, 2000)
+        expect(terminal(done, 2100)).to_contain("Stopped agent-1")
+        expect(os_row(pane.pid)).to_equal("")
+
+    it "says so when no agent is selected":
+        cs_a2ui_reset_store()
+        val d = dashboard("ctl-empty", [], -1)
+        expect(terminal(d, 1000).contains("ctrl+g x")).to_equal(false)
+        expect(ctrl_g_x(d).log.join("\n")).to_contain("no_agent_selected; no process was stopped")

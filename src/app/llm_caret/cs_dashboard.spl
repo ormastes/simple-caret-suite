@@ -224,6 +224,7 @@ fn cs_help_text() -> text:
         "/all <text>                broadcast a common comment to every live agent pane (/broadcast, /common)",
         "/monitor [--sdn|--json] [n|id|q]  inspect idle/activity, descendant subagents & term state",
         "/kill <n|id>     kill an agent's pane",
+        "Ctrl+G x         stop the selected agent's process (asks once: press it again to confirm)",
         "/agents          list agents",
         "/browser <show|use-tab|take-control|return-control|detach-view> <target>  coordinate shared browser tab/control",
         "/caret continue <target>  continue work in Caret for target session/tab",
@@ -839,12 +840,12 @@ fn cs_agent_area(cols: i64, rows: i64) -> (i64, i64):
 
 # Right-hand region: the selected agent's own terminal output, newest at the
 # bottom, so what the agent is doing right now is always visible.
-fn _screen_lines(d: CsDashboard, height: i64) -> [text]:
+fn _screen_lines(d: CsDashboard, height: i64, stop_hint: text = "") -> [text]:
     if d.selected < 0 or d.selected >= d.agents.len():
         return ["AGENT  (no agent selected)"]
     val a = d.agents[d.selected]
     var out: [text] = []
-    out.push("AGENT  " + a.agent_id + "  " + a.spec)
+    out.push("AGENT  " + (if stop_hint != "": "[" + stop_hint + "]  " else: "") + a.agent_id + "  " + a.spec)
     if d.screen.len() == 0:
         out.push("  (no output captured yet)")
         return out
@@ -946,7 +947,7 @@ fn _is_section(line: text) -> bool:
 # right. A body longer than its region is truncated; a shorter one is padded
 # with blank lines, which is what pins the input to the bottom.
 fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
-        styled_out: bool, remote_screen: [text] = []) -> [text]:
+        styled_out: bool, remote_screen: [text] = [], stop_hint: text = "") -> [text]:
     val header_style = make_style(COLOR_WHITE, COLOR_BLUE, true, false, false, false)
     val plain = make_style(COLOR_NONE, COLOR_NONE, false, false, false, false)
     val title = make_style(COLOR_CYAN, COLOR_NONE, true, false, false, false)
@@ -983,7 +984,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
         return single
     if d.pane_mode == "maximized":
         val mid_max = rows - CS_CHROME_ROWS
-        val screen_max = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid_max) else: _screen_lines(d, mid_max)
+        val screen_max = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid_max) else: _screen_lines(d, mid_max, stop_hint)
         var out_max: [text] = []
         out_max.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
         var mi = 0
@@ -998,7 +999,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
         return out_max
     if d.pane_mode == "minimized":
         val mid_min = rows - CS_CHROME_ROWS
-        val min_body = body + ["", "PANE  [MINIMIZED] (/restore or Ctrl+G r to restore split)"]
+        val min_body = body + ["", "PANE  [MINIMIZED] (/restore or Ctrl+G r to restore split)", stop_hint]
         var out_min: [text] = []
         out_min.push(_paint(_header_row(d, clock, cols), cols, header_style, styled_out))
         var ni = 0
@@ -1013,7 +1014,7 @@ fn cs_frame_rows(d: CsDashboard, cols: i64, rows: i64, clock: text,
     val left_w = _left_width(cols)
     val right_w = cols - left_w - 1
     val mid = rows - CS_CHROME_ROWS
-    val screen = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid) else: _screen_lines(d, mid)
+    val screen = if remote_screen.len() > 0: _remote_screen_lines(remote_screen, mid) else: _screen_lines(d, mid, stop_hint)
     val position = _selected_position(d)
     val selected_row = if position >= 0: 2 + position else: -1
     val divider = if styled_out: styled(CS_DIVIDER, muted) else: CS_DIVIDER

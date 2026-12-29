@@ -741,6 +741,15 @@ fn _pane_child_session(session: text, pane_id: text, pid: i64) -> text?:
             return Some(info.session)
     None
 
+# True while the process this backend started in the pane runs. It is asked on
+# every redraw, so tmux is not queried for the owner; a stop checks that itself.
+fn pane_child_live(session: text, pane_id: text, pid: i64) -> bool:
+    if pane_id == "" or pid <= 0:
+        return false
+    if not _use_tmux() and _pane_child_session(session, pane_id, pid).is_none():
+        return false
+    sosix_is_running(pid)
+
 # Stops a child through the pane that owns it, never through the number `pid`:
 # a pid from elsewhere, or one the OS has given to another process, is refused.
 # `pid` is only read afterwards, so a reused one can delay `Ended`, not fake it.
@@ -1013,6 +1022,6 @@ export posix_quote_arg, posix_command_line, posix_exec_line, posix_pane_exec_env
 export env_pair_is_valid_key, posix_pane_launcher_create, posix_pane_launcher_create_env, posix_pane_launcher_remove, posix_pane_launcher_line
 export pane_hook_launch_dir, pane_backend_name
 export pane_list, pane_select, pane_zoom, pane_spawn, pane_spawn_at, pane_spawn_at_env, pane_resize
-export PaneStopState, PaneStopReceipt, pane_stop_child, pane_stop_child_with_port
+export PaneStopState, PaneStopReceipt, pane_child_live, pane_stop_child, pane_stop_child_with_port
 export pane_kill, pane_cleanup_session, pane_send, pane_send_raw, pane_capture, pane_capture_styled
 export pane_send_key, pane_key_bytes, pane_key_tmux_name

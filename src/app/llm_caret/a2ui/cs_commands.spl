@@ -39,6 +39,10 @@ use std.common.app_interface.runtime.{AppInterfaceRuntime}
 pub fn caret_schema_select_args() -> [AppFieldSchema]:
     [AppFieldSchema(name: "key", type_name: "text", required: true, max_bytes: 128)]
 
+# `key` names the session whose stop control was pressed.
+pub fn caret_schema_stop_args() -> [AppFieldSchema]:
+    [AppFieldSchema(name: "key", type_name: "text", required: true, max_bytes: 128)]
+
 pub fn caret_schema_refresh_args() -> [AppFieldSchema]:
     [AppFieldSchema(name: "search", type_name: "text", required: false, max_bytes: 256)]
 

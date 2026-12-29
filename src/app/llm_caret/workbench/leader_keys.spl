@@ -30,6 +30,7 @@ enum LeaderAction:
     FocusMode
     StatusInspector
     CreateAgent
+    StopAgent
     Help
     # Leader pressed twice: send the literal leader key to the CLI.
     LiteralLeader
@@ -78,6 +79,8 @@ fn _chord(leader: text, key: text) -> LeaderOutcome:
         return _out(idle, LeaderAction.StatusInspector, key, 0)
     if key == "c":
         return _out(idle, LeaderAction.CreateAgent, key, 0)
+    if key == "x":
+        return _out(idle, LeaderAction.StopAgent, key, 0)
     if key == "?":
         return _out(idle, LeaderAction.Help, key, 0)
     val digits = "123456789"
