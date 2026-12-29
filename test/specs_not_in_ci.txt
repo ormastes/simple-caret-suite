@@ -90,6 +90,7 @@ test/01_unit/app/llm_caret/observer/provider_skill_report_spec.spl | cannot be i
 test/01_unit/app/llm_caret/openai_api_spec.spl | fails: line 273; passes under simple test, so interpreted and compiled code differ
 test/01_unit/app/llm_caret/outliving_process_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/pane_backend_env_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
+test/01_unit/app/llm_caret/pane_backend_spec.spl | needs something CI has not: ends real cmd.exe children, so it needs Windows, where the build had half of the modules after 44 minutes
 test/01_unit/app/llm_caret/pane_backend_windows_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/provider_spec.spl | fails on Windows, not yet judged on Linux: line 43
 test/01_unit/app/llm_caret/remote_pane_view_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
@@ -307,7 +308,9 @@ test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | does 
 test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/feature/caret_multi_subscription_login_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
+test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl | needs something CI has not: ends real cmd.exe children, so it needs Windows, where the build had half of the modules after 44 minutes
 test/03_system/app/llm_caret/feature/caret_smux_multi_launch_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
+test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl | needs something CI has not: ends real cmd.exe children, so it needs Windows, where the build had half of the modules after 44 minutes
 test/03_system/app/llm_caret/feature/caret_traceability_view_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
 test/03_system/app/llm_caret/feature/llm_caret_cli_cached_spec.spl | needs something CI has not: scripts/check/check-llm-caret-cli-cached.shs is only in ormastes/simple; line 73, 74, 75, 76, 77, 78, 79, 80, 82, 83, 94, 96
 test/03_system/app/llm_caret/feature/llm_caret_cli_hardening_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 243, 244
