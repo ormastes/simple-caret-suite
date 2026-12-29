@@ -5,6 +5,7 @@ test/01_unit/app/cs_server/cs_server_access_and_routing_spec.spl | fails: src/ap
 test/01_unit/app/cs_server/cs_server_wave2_console_usage_probe_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
 test/01_unit/app/cs_server/cs_server_wave2_lane_d_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
 test/01_unit/app/devhub/adapter_bitbucket_spec.spl | does not convert: std.spec prevent
+test/01_unit/app/devhub/adapter_outlook_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
 test/01_unit/app/devhub/cmd_api_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
 test/01_unit/app/devhub/cmd_bb_flag_helpers_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
 test/01_unit/app/devhub/cmd_bb_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
@@ -33,6 +34,7 @@ test/01_unit/app/devhub/itf_api_spec.spl | cannot be imported: src/app/ui is onl
 test/01_unit/app/devhub/itf_output_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
 test/01_unit/app/devhub/launcher_aarch64_linux_candidates_spec.spl | needs something CI has not: scripts/lib/simple-runtime-provenance.shs is only in ormastes/simple; line 29, 30
 test/01_unit/app/devhub/messenger_plugin_access_spec.spl | fails: an optional is passed as argument 1 of port_call_read, which takes a value
+test/01_unit/app/devhub/oauth_form_encoding_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
 test/01_unit/app/devhub/real_file_workflows_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
 test/01_unit/app/devhub/wa_src_lane8_retirement_spec.spl | cannot be imported: src/app/build is only in ormastes/simple
 test/01_unit/app/devhub/wiki_backend_routing_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple

@@ -34,7 +34,7 @@ use std.http_client.types.{
     url_encode,
 }
 use std.sffi.system.{sleep_secs}
-use std.nogc_sync_mut.oauth2.{oauth2_get_token, oauth2_parse_retry_after}
+use std.oauth2.{oauth2_get_token, oauth2_parse_retry_after}
 use app.devhub.outlook_pagination.{outlook_page_error, outlook_page_response_error}
 use std.common.json.value.{JsonValue, json_value_parse_opt, json_value_field, json_value_has, json_value_len, json_value_at, json_value_serialize, json_value_as_text}
 use std.common.text_advanced.{escape_json}
