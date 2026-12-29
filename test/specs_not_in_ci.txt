@@ -20,12 +20,16 @@ test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | starts Simple source,
 test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
 test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
 test/03_system/app/llm_caret/feature/llm_caret_messaging_plugin_runtime_spec.spl | needs something CI has not: plugins/llm_caret_messaging/.mcp.json is not in this repository; line 41, 42, 43, 44, 45, 46, 48, 49, 51, 52, 53, 54
+test/03_system/app/mcp/caret_tools_mcp_system_spec.spl | tests files of the Simple repository, which has this spec too: starts src/app/mcp/main.spl; line 81
 test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
 test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/windows_journal_store_native_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_JOURNAL_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 143
+test/03_system/app/release/feature/caret_view_and_backend_policy_spec.spl | tests files of the Simple repository, which has this spec too: its install guide, release policy and support tables; line 162, 163, 175, 178
 test/03_system/app/scv/feature/scv_config_command_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
 test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | starts Simple source, which the released compiler builds anew at each start: it starts src/app/scv/gateway_main.spl
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/plan_main.spl
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/review_main.spl
+test/03_system/tools/llm/llm_caret_claude_cli_full_parity_implementation_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-llm-caret-full-parity-*.shs, and the Claude source tree they compare with; line 160, 172, 188
+test/03_system/tools/llm/llm_caret_claude_cli_traceability_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-llm-caret-claude-cli-trace.shs; line 219
