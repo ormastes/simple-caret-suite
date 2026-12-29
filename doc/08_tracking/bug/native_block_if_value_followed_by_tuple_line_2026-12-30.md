@@ -43,7 +43,6 @@ starts with `(` is probably read as a continuation of the `if` value.
 ## Effect here
 
 `src/app/devhub/main.spl` imports this module through `adapter_outlook`, so the
-DevHub program and the specs that import its mail commands do not build either.
-`test/01_unit/app/devhub/adapter_outlook_spec.spl` and
-`test/01_unit/app/devhub/oauth_form_encoding_spec.spl` are listed in
-`test/specs_not_in_ci.txt`.
+DevHub program and the specs of its mail commands did not build. The library now
+says `return` there; the compiler still has the fault. No source or spec of this
+repository has such a line after an `if` value.
