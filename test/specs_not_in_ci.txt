@@ -4,6 +4,7 @@ test/01_unit/app/cli/argument_parsing/cs_unknown_option_spec.spl | FAILS in the 
 test/01_unit/app/cs_server/cs_server_access_and_routing_spec.spl | FAILS in the interpreter: TODO load: ["error: compile failed: parse: in C:\\Users\\ormas\\AppData\\Local\\Temp\\claude\\s\\855104156168\\scratchpad\\ncs\\run\\src\\app\\cs_server\\usage_collector_v1.spl: Syntax error at 162:59: res
 test/01_unit/app/cs_server/cs_server_wave2_console_usage_probe_spec.spl | FAILS in the interpreter: TODO load: ["error: compile failed: parse: in C:\\Users\\ormas\\AppData\\Local\\Temp\\claude\\s\\855104156168\\scratchpad\\ncs\\run\\src\\app\\cs_server\\usage_collector_v1.spl: Syntax error at 162:59: res
 test/01_unit/app/cs_server/cs_server_wave2_lane_d_spec.spl | FAILS in the interpreter: TODO load: ["error: compile failed: parse: in C:\\Users\\ormas\\AppData\\Local\\Temp\\claude\\s\\855104156168\\scratchpad\\ncs\\run\\src\\app\\cs_server\\usage_collector_v1.spl: Syntax error at 162:59: res
+test/01_unit/app/devhub/adapter_bitbucket_spec.spl | does not convert: starts the compiler through std.spec.engine_probe
 test/01_unit/app/devhub/cmd_api_dispatch_spec.spl | imports code only ormastes/simple has: src/app/ui
 test/01_unit/app/devhub/cmd_bb_flag_helpers_spec.spl | imports code only ormastes/simple has: src/app/ui
 test/01_unit/app/devhub/cmd_bb_spec.spl | imports code only ormastes/simple has: src/app/ui
@@ -47,12 +48,15 @@ test/01_unit/app/llm_caret/cs_monitor_and_broadcast_spec.spl | imports os.apps.s
 test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/cs_orchestrator_windows_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/cso_01_config_parity_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cu007_extension_deactivation_cleanup_spec.spl | imports code only ormastes/simple has: src/app/office
 test/01_unit/app/llm_caret/cu012_status_never_flatten_spec.spl | imports code only ormastes/simple has: src/app/traceability
 test/01_unit/app/llm_caret/gui_native_model_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/gui_trace_view_spec.spl | imports code only ormastes/simple has: src/app/editor
 test/01_unit/app/llm_caret/main_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/multimodal_proxy_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/observer/codex_skill_signal_spec.spl | imports code only ormastes/simple has: src/app/office
 test/01_unit/app/llm_caret/observer/observer_live_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/01_unit/app/llm_caret/observer/provider_skill_report_spec.spl | imports code only ormastes/simple has: src/app/office
 test/01_unit/app/llm_caret/outliving_process_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/pane_backend_env_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/pane_backend_windows_spec.spl | imports os.apps.smux from ormastes/simple-os
@@ -60,6 +64,7 @@ test/01_unit/app/llm_caret/remote_pane_view_v1_spec.spl | imports os.apps.smux f
 test/01_unit/app/llm_caret/smux_owner_argv_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/smux_owner_start_error_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/tui_trace_view_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/01_unit/app/llm_caret/workbench/capability_checklist_spec.spl | imports code only ormastes/simple has: src/app/office
 test/01_unit/app/llm_caret/workbench/gui_dpi_a11y_spec.spl | imports code only ormastes/simple has: src/app/editor
 test/01_unit/app/llm_caret/workbench/presentation_handoff_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/01_unit/app/llm_caret/workbench/roster_order_spec.spl | imports os.apps.smux from ormastes/simple-os
@@ -87,6 +92,7 @@ test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl | imports code only o
 test/01_unit/app/scv/settlement_paged_prepare_none_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
 test/01_unit/app/scv/settlement_queue_item_memo_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
 test/01_unit/app/scv/solver_commands_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/01_unit/lib/editor/extensions/caret_commands_context_spec.spl | imports code only ormastes/simple has: src/app/office
 test/02_integration/app/caret_a2ui_live_shell_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/02_integration/app/caret_ide_a2ui_hotswap_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/02_integration/app/caret_kimi_cli_alias_spec.spl | imports os.apps.smux from ormastes/simple-os
@@ -126,6 +132,7 @@ test/02_integration/app/scv_db_settlement_queue_it_spec.spl | imports code only 
 test/02_integration/app/scv_hir_fingerprint_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
 test/02_integration/app/scv_log_modes_spec.spl | imports a module that is nowhere in this repository: test.helpers.simple_cli_spawn_fixture
 test/02_integration/app/scv_merge_validation_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/02_integration/app/scv_tree_file_link_safety_spec.spl | does not convert: starts the compiler through std.spec.engine_probe
 test/02_integration/app/traceability/caret_evidence_parity_spec.spl | imports code only ormastes/simple has: src/app/editor
 test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | FAILS in the interpreter: line 148, 158
 test/03_system/app/devhub/feature/devhub_terminal_ui_spec.spl | imports code only ormastes/simple has: src/app/ui
@@ -140,6 +147,7 @@ test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl | imports os.apps.smux
 test/03_system/app/llm_caret/caret_workbench_generation_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/03_system/app/llm_caret/caret_workbench_prod_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/cs_container_launch_live_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/03_system/app/llm_caret/cs_hook_launch_delivery_spec.spl | imports os.apps.smux from ormastes/simple-os
 test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | does not convert: slow_it, which std.spec runs only on request
 test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl | imports os.apps.smux from ormastes/simple-os

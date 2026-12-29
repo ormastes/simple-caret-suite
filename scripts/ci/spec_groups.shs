@@ -36,8 +36,7 @@ groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/L /' "$list"; echo "$specs"
         exists[$2] = 1
         if ($2 in listed || $2 in windows) next
         area = "other"
-        if (match($2, /\/app\/[a-z_]+\//)) area = substr($2, RSTART + 5, RLENGTH - 6)
-        else if ($2 ~ /\/app\/scv_/) area = "scv"
+        if (match($2, /\/app\/(devhub|llm_caret|orchestrator|scv)[\/_]/)) area = substr($2, RSTART + 5, RLENGTH - 6)
         if (!(area in count)) count[area] = 0
         print area "-" int(count[area]++ / size) + 1, $2
     }
