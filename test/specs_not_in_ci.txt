@@ -112,6 +112,8 @@ test/01_unit/app/orchestrator/controller_agent_pane_author_v4_spec.spl | cannot 
 test/01_unit/app/orchestrator/controller_authority_host_action_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/controller_authority_issue_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/controller_gateway_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
+test/01_unit/app/orchestrator/fleet/fleet_contract_power_v1_spec.spl | does not build natively: std.nogc_sync_mut.terminal.power.host_power needs rt_udp_send, which no Simple runtime defines
+test/01_unit/app/orchestrator/fleet/fleet_lifecycle_v1_spec.spl | cannot be imported: src/app/buildrunner is only in ormastes/simple
 test/01_unit/app/orchestrator/host_action_command_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/host_identity_exchange_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/owned_reply_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
