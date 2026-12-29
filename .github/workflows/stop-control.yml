@@ -100,6 +100,38 @@ jobs:
           "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$root/$name.zip")" -C "$(cygpath -w "$root")"
           test -x "$root/$name/bin/clang.exe"
 
+      # The larger specs import over 1,400 modules; the page file of the runner is too
+      # small to compile them. Only this system call adds one without a restart.
+      - name: Add a page file
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PageFile {
+              [StructLayout(LayoutKind.Sequential)]
+              struct Name { public ushort Length; public ushort Max; public IntPtr Text; }
+              [DllImport("ntdll.dll")]
+              static extern int RtlAdjustPrivilege(int privilege, bool enable, bool thread, out bool before);
+              [DllImport("ntdll.dll")]
+              static extern int NtCreatePagingFile(ref Name path, ref long min, ref long max, uint priority);
+              public static int Add(string path, long bytes) {
+                  bool before;
+                  int status = RtlAdjustPrivilege(15, true, false, out before);
+                  if (status != 0) return status;
+                  Name name = new Name();
+                  name.Text = Marshal.StringToHGlobalUni(path);
+                  name.Length = (ushort)(path.Length * 2);
+                  name.Max = (ushort)(path.Length * 2 + 2);
+                  return NtCreatePagingFile(ref name, ref bytes, ref bytes, 0);
+              }
+          }
+          '@
+          $status = [PageFile]::Add('\??\C:\specs.sys', 32GB)
+          if ($status -ne 0) { throw ('NtCreatePagingFile: 0x{0:X8}' -f $status) }
+          Get-CimInstance Win32_OperatingSystem | Format-List TotalVirtualMemorySize, FreeVirtualMemory
+          Get-PSDrive C | Format-List Free
+
       - name: Build the spec natively and run it
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
