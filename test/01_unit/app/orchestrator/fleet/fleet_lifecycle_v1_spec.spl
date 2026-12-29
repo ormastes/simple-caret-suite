@@ -269,3 +269,22 @@ describe "Fleet seat lifecycle":
         file_atomic_write(root + "/objects/" + "0000000000000000000000000000000000000000000000000000000000000000", "orphan")
         expect(fleet(["fleet-image-gc", root])).to_contain("removed: \"1\"")
         done(root)
+
+    it "raises an alarm when the pool falls below its limit, and an invalid reading counts as low":
+        # @req REQ-FLEET-STORAGE-002
+        val root = setup_venue()
+        step("Enough space: exit 0")
+        expect(fleet(["fleet-pool-check", root])).to_start_with("0 ")
+        step("The site raises its limit above what the disk has: exit 1, naming the pool")
+        file_atomic_write(root + "/venue.sdn", read_v1(root + "/venue.sdn").replace("minFree: \"1Mi\"", "minFree: \"900000Gi\""))
+        expect(fleet(["fleet-apply", root, root + "/venue.sdn"])).to_contain("applied")
+        # @capture(protocol_json): the alarm
+        val alarm = fleet(["fleet-pool-check", root])
+        expect(alarm).to_start_with("1 ")
+        expect(alarm).to_contain("storage-pool-low")
+        step("The clone directory cannot be read: also an alarm")
+        file_atomic_write(root + "/venue.sdn", read_v1(root + "/venue.sdn").replace("900000Gi", "1Mi"))
+        expect(fleet(["fleet-apply", root, root + "/venue.sdn"])).to_contain("applied")
+        process_run("rm", ["-rf", "--", root + "/overlays"])
+        expect(fleet(["fleet-pool-check", root])).to_start_with("1 ")
+        done(root)

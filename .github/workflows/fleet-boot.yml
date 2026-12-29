@@ -1,0 +1,74 @@
+name: Fleet network boot
+
+# Boots emulated PCs from the network with real UEFI firmware, so it needs KVM
+# and about half an hour. It runs when the fleet code changes, and weekly.
+on:
+  push:
+    branches: [main]
+    paths: &fleet
+      - 'src/app/orchestrator/**'
+      - 'scripts/check/check-fleet-netboot-qemu.shs'
+      - 'scripts/check/fleet_lab/**'
+      - '.github/workflows/fleet-boot.yml'
+  pull_request:
+    paths: *fleet
+  schedule:
+    - cron: '30 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-boot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boot:
+    name: UEFI, PXE, iSCSI root, reset and local SSD
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: release/1.0.0
+          path: _simple_stdlib
+          sparse-checkout: src/lib
+          persist-credentials: false
+
+      - name: Install the lab
+        run: |
+          set -eu
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends qemu-system-x86 ovmf ipxe tgt busybox-static open-iscsi cpio zstd linux-image-generic
+          sudo chmod 666 /dev/kvm
+          sudo chmod a+r /boot/vmlinuz-*
+          sudo systemctl stop tgt open-iscsi iscsid.socket iscsid 2>/dev/null || true
+          echo "FLEET_LAB_KVER=$(ls /usr/lib/modules | grep -- -generic | sort -V | tail -n 1)" >> "$GITHUB_ENV"
+
+      - name: Build the fleet command natively
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq \
+            '[.[] | select(.tag_name | startswith("rc-1.0.0-rc.")) | select(any(.assets[].name; endswith("-linux-x86_64.spk")))][0].tag_name')
+          [ -n "$tag" ] && [ "$tag" != "null" ] || { echo "no matching simple rc release found" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/rc" "$RUNNER_TEMP/sdk" build
+          gh release download "$tag" -R ormastes/simple -D "$RUNNER_TEMP/rc" -p 'simple-bootstrap-*-linux-x86_64.spk' -p 'simple-bootstrap-*-linux-x86_64.spk.sha256'
+          (cd "$RUNNER_TEMP/rc" && sha256sum -c ./*.sha256)
+          tar -xzf "$RUNNER_TEMP"/rc/*.spk -C "$RUNNER_TEMP/sdk" --strip-components=1
+          simple=$(find "$RUNNER_TEMP/sdk" -maxdepth 3 -type f -name simple | head -n 1)
+          "$simple" --version
+          [ -e src/lib ] || cp -RL _simple_stdlib/src/lib src/lib
+          export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$simple"
+          timeout 2400 "$simple" compile src/app/orchestrator/fleet/main.spl --format=native -o build/fleet >build/fleet.log 2>&1 || {
+            if grep -aqE 'rror' build/fleet.log; then grep -aE 'rror' build/fleet.log | tail -n 40; else tail -n 40 build/fleet.log; fi
+            exit 1; }
+
+      - name: Boot, isolate, reset and repair two seats
+        run: FLEET_LAB_ROOT=/ FLEET="$PWD/build/fleet" sh scripts/check/check-fleet-netboot-qemu.shs

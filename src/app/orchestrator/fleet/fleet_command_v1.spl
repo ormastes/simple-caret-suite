@@ -8,6 +8,7 @@ use app.orchestrator.fleet.fleet_boot_v1.{fleet_render_dnsmasq_v1}
 use app.orchestrator.fleet.fleet_host_v1.{fleet_host_prepare_v1, fleet_host_drain_v1, fleet_host_reset_v1, fleet_host_observe_v1, fleet_agent_key_v1,
     fleet_restore_targets_v1, fleet_apply_conflict_v1, fleet_host_phase_v1, fleet_host_key_v1}
 use app.orchestrator.fleet.fleet_power_v1.{fleet_power_run_v1, fleet_power_request_v1}
+use app.orchestrator.fleet.fleet_volume_v1.{fleet_free_bytes_v1}
 use app.orchestrator.fleet.fleet_service_v1.fleet_serve_v1
 use std.common.contracts.orchestration.resource_v1.RejectionV1
 use std.common.sdn.value.SdnValue
@@ -16,7 +17,7 @@ use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write}
 use std.nogc_sync_mut.io_runtime.{file_read_result}
 use std.nogc_sync_mut.sosix.host.file_read_regular_no_follow_bounded
 
-pub const FLEET_USAGE_V1 = "usage: simple-orchestrator fleet-init|fleet-apply|fleet-image-import|fleet-image-promote|fleet-image-rollback|fleet-image-retire|fleet-image-verify|fleet-image-gc|fleet-render|fleet-prepare|fleet-drain|fleet-reset|fleet-observe|fleet-status|fleet-restore|fleet-power|fleet-serve <root> ..."
+pub const FLEET_USAGE_V1 = "usage: simple-orchestrator fleet-init|fleet-apply|fleet-image-import|fleet-image-promote|fleet-image-rollback|fleet-image-retire|fleet-image-verify|fleet-image-gc|fleet-render|fleet-prepare|fleet-drain|fleet-reset|fleet-observe|fleet-status|fleet-pool-check|fleet-restore|fleet-power|fleet-serve <root> ..."
 
 fn reply_v1(exit_code: i64, command: text, status: text, extra: Dict<text, text>) -> OrchestratorValidationReplyV1:
     var fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String(command), "status": SdnValue.String(status)}
@@ -108,6 +109,17 @@ fn status_v1(state: FleetStateV1, set: FleetSetV1) -> Result<OrchestratorValidat
         "hosts": SdnValue.Dict(hosts), "images": SdnValue.Dict(images)}
     Ok(OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict(fields))))
 
+# A private clone keeps growing after fleet-prepare checked the space. A timer
+# runs this; a failing exit is the alarm. Unreadable space counts as low.
+fn pool_check_v1(state: FleetStateV1, set: FleetSetV1) -> Result<OrchestratorValidationReplyV1, text>:
+    val free = fleet_free_bytes_v1(state.root + "/overlays")
+    var low: [text] = []
+    for pool in set.pools:
+        if free < pool.min_free_bytes: low.push(pool.name)
+    val failed = free < 0 or low.len() > 0
+    val status = if failed: "storage-pool-low" else: "ok"
+    Ok(reply_v1(if failed: 1 else: 0, "fleet-pool-check", status, {"free": free.to_text(), "low": low.join(",")}))
+
 fn host_reply_v1(command: text, state: FleetStateV1, host: text, phase: text) -> Result<OrchestratorValidationReplyV1, text>:
     var extra: Dict<text, text> = {"host": host}
     for field in ["lease", "generation", "epoch", "mode", "image", "notes", "reason", "boot_id"]: extra[field] = state.get(fleet_host_key_v1(host, field))
@@ -132,6 +144,7 @@ fn locked_v1(command: text, args: [text]) -> Result<OrchestratorValidationReplyV
     if command.starts_with("fleet-image-"): return image_v1(command, args, state)
     val set = fleet_set_load_v1(root)?
     if command == "fleet-status" and args.len() == 2: return status_v1(state, set)
+    if command == "fleet-pool-check" and args.len() == 2: return pool_check_v1(state, set)
     if command == "fleet-render" and args.len() == 4 and args[2] == "dnsmasq":
         if not args[3].starts_with("/") or args[3].contains("\n"): return Err("tftp-root-not-absolute")
         return Ok(OrchestratorValidationReplyV1(exit_code: 0, output: fleet_render_dnsmasq_v1(set, args[3])))

@@ -59,6 +59,9 @@ fleet-image-retire   $ROOT seat-os 1; fleet-image-gc $ROOT
 
 Running seats keep their revision until their next allocation.
 
+Run `fleet-pool-check $ROOT` from a timer. It ends with 1 when free space is
+below the pool's `minFree`: retire old images, or reset idle seats.
+
 ## Power
 
 `fleet-power $ROOT seat-01 observe|on|graceful_off|graceful_restart|boot_once_network|force_off`.
@@ -81,6 +84,7 @@ HMAC-SHA256 with the seat key over all earlier lines. `state` is `booted` or
 - Specs: `test/01_unit/app/orchestrator/fleet/`.
 - Lab: `FLEET_LAB_ROOT=<unpacked packages> sh scripts/check/check-fleet-netboot-qemu.shs`
   boots seats through OVMF, iPXE, HTTP and iSCSI.
+  CI repeats it in `.github/workflows/fleet-boot.yml` with the native command.
 
 Not verified: Windows seats, any physical board, AMT/DASH/Redfish/IPMI hardware,
 Secure Boot, dnsmasq on a real LAN (syntax only), reflink pools, more than one seat
