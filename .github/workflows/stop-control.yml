@@ -66,6 +66,7 @@ jobs:
             src/app/office
             src/app/traceability
             src/app/ui
+            scripts/setup
           persist-credentials: false
 
       - name: Checkout smux, which holds the panes
@@ -84,6 +85,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh scripts/ci/fetch_compiler.shs windows-x86_64
+
+      # The compiler links with llvm-mingw. Version and checksum are those of the Simple repository.
+      - name: Install llvm-mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          eval "$(grep -E '^LLVM_MINGW_PIN_(VERSION|SHA256)=' _simple_stdlib/scripts/setup/bootstrap-prereqs.shs)"
+          name="llvm-mingw-${LLVM_MINGW_PIN_VERSION}-ucrt-x86_64"
+          root="$HOME/.simple/toolchains"
+          mkdir -p "$root"
+          gh release download "$LLVM_MINGW_PIN_VERSION" --repo mstorsjo/llvm-mingw -p "$name.zip" -D "$root"
+          echo "${LLVM_MINGW_PIN_SHA256}  $root/$name.zip" | sha256sum -c -
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$root/$name.zip")" -C "$(cygpath -w "$root")"
+          test -x "$root/$name/bin/clang.exe"
 
       - name: Build the spec natively and run it
         env:
