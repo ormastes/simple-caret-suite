@@ -288,7 +288,7 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
             rebuild_message_hint: "overlay commit", tree_mode: "overlay"
         )
         val wire = scv_gateway_publish_request_encode_v2("prepare", req_overlay, "").unwrap()
-        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + tok), ("Content-Type", "application/sdn")],
             body: wire)
         val ok_read = \_p, rreq:

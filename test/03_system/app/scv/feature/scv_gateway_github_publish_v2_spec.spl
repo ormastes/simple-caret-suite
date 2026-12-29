@@ -667,11 +667,11 @@ describe "SCV GitHub gateway publication preparation v2":
         val forbidden_read = \p, r:
             val _ = file_write(seen, "provider read")
             Err("admission must not perform provider calls")
-        val wrong_auth = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val wrong_auth = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer wrong"), ("Content-Type", "application/sdn")], body: body)
         expect(scv_gateway_publish_handle_v2(gateway, policy, token, wrong_auth,
             forbidden_read, \: false).status).to_equal(HttpStatus.Unauthorized)
-        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + token), ("Content-Type", "application/sdn")], body: body)
         expect(scv_gateway_publish_handle_v2(gateway, fixture.policy, token, http,
             forbidden_read, \: false).status).to_equal(HttpStatus.Forbidden)

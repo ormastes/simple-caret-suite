@@ -233,10 +233,10 @@ describe "SCV CI boundary end-to-end (Sky Dive §5 / G03-G07)":
             fx.request, prepared.content_sha256).unwrap()
         val pub_body = scv_gateway_publish_request_encode_v2("publish",
             fx.request, prepared.content_sha256).unwrap()
-        val enq_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val enq_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/sdn")],
             body: enq_body)
-        val pub_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val pub_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/sdn")],
             body: pub_body)
         val forbidden_read = \p, r: Err("must not call provider")

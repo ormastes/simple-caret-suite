@@ -214,7 +214,7 @@ fn _topic_gw_landing_worker_v1(gh_port: text, packed: text) -> i64:
         candidate_oid: cand_oid, candidate_commit_bytes: file_read(cpath),
         files: files, rebuild_message_hint: "SCV topic", tree_mode: "complete")
     val req_body = scv_gateway_publish_request_encode_v2("landing-reconcile", req, csha).unwrap()
-    val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+    val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
         headers: [("Authorization", "Bearer " + tok),
             ("Content-Type", "application/sdn")], body: req_body)
     val bread = \p2, r2:
@@ -742,7 +742,7 @@ describe "SCV GitHub topic create transport v1":
             listen_port: 24321, bearer_token_env: "SCV_TEST_TOKEN", github: fixture.policy.github)
         val body = scv_gateway_publish_request_encode_v2("publish", fixture.request,
             fixture.content_sha256).unwrap()
-        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Content-Type", "application/sdn")], body: body)
         val read_log = fixture.root + "/unauth-read.log"
         val bare_read = \pol, rreq: _topic_bare_read_v1(fixture.remote, pol, rreq, read_log)
@@ -765,7 +765,7 @@ describe "SCV GitHub topic create transport v1":
         val token = "abcdefghijklmnopqrstuvwxyz012345"
         val body = scv_gateway_publish_request_encode_v2("publish", fixture.request,
             fixture.content_sha256).unwrap()
-        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + token),
                 ("Content-Type", "application/sdn")], body: body)
         val read_log = fixture.root + "/forbid-read.log"
