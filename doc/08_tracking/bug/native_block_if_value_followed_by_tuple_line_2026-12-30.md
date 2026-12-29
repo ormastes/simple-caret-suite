@@ -25,11 +25,25 @@ The lines are
     (true, tok, expires_at)
 ```
 
-The tuple in the last line is apparently read as the arguments of a call of the
-`if` value, so `expires_at` is used inside its own definition.
+The smallest program that fails (rc.89, Linux, `compile --format=native`):
+
+```simple
+fn f(e: i64, now: i64) -> (bool, i64):
+    val at = if e > 0:
+        now + e
+    else:
+        now + 3600
+    (true, at)
+```
+
+It builds and gives the right value with `return (true, at)`, with `match`
+instead of `if`, or when a `var` is assigned in a plain `if`. So the line that
+starts with `(` is probably read as a continuation of the `if` value.
 
 ## Effect here
 
+`src/app/devhub/main.spl` imports this module through `adapter_outlook`, so the
+DevHub program and the specs that import its mail commands do not build either.
 `test/01_unit/app/devhub/adapter_outlook_spec.spl` and
-`test/01_unit/app/devhub/oauth_form_encoding_spec.spl` import this module and do
-not build. They are listed in `test/specs_not_in_ci.txt`.
+`test/01_unit/app/devhub/oauth_form_encoding_spec.spl` are listed in
+`test/specs_not_in_ci.txt`.
