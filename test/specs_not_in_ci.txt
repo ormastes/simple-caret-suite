@@ -8,11 +8,9 @@ test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | starts Simp
 test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 49, 54, 58, 63, 72, 76, 81, 83, 87, 92
 test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | starts Simple source, which the released compiler builds anew at each start: its probe starts bridge_worker.spl with the interpreter
 test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
-test/01_unit/app/scv/github_issue_bridge_spec.spl | fails: line 154, 163, 173, 176, 177, 182, 185, 194, 196, 205, 211, 227
 test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 93
 test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
 test/02_integration/app/scv_build_retention_store_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 99, 100, 101
-test/02_integration/app/scv_db_bridge_store_it_spec.spl | fails: line 51
 test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 148, 158
 test/03_system/app/devhub/feature/devhub_owned_process_spec.spl | needs something CI has not: DEVHUB_OWNED_PROCESS_PROBE_BIN is unset
 test/03_system/app/devhub/feature/minio_binary_put_spec.spl | needs something CI has not: DEVHUB_MINIO_BINARY_BIN is unset

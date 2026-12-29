@@ -50,7 +50,7 @@ fn sample_publish_req_v2() -> ScvGatewayGithubPublishRequestV2:
         tree_mode: "complete"
     )
 
-fn sample_gateway_cfg_v1():
+fn sample_gateway_cfg_v1() -> Result<ScvGatewayConfigV1, text>:
     val fields: Dict<text, SdnValue> = {
         "version": SdnValue.Int(1), "repository": SdnValue.String("source"),
         "listen_host": SdnValue.String("127.0.0.1"), "listen_port": SdnValue.Int(8877),

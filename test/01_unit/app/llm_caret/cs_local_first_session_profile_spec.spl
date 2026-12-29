@@ -29,6 +29,7 @@ use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
 use std.common.contracts.provider_cli.subscription_profile_v1.{
     SubscriptionAuthModeV1,
     LoginHandoffStateV1,
+    SubscriptionProfileV1,
     subscription_profile_new
 }
 use app.llm_caret.auth.subscription_store_v1.{
@@ -94,7 +95,7 @@ use app.llm_caret.cs_profile_workflow_v1.{
 
 val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
 
-fn _mk_codex(sub_id: text, dir_path: text, mode: SubscriptionAuthModeV1):
+fn _mk_codex(sub_id: text, dir_path: text, mode: SubscriptionAuthModeV1) -> SubscriptionProfileV1:
     subscription_profile_new(sub_id, ProviderCliProviderV1.Codex, sub_id, dir_path, mode).unwrap()
 
 fn _transport_ok(req: CompatRequest) -> (i64, text, text):
