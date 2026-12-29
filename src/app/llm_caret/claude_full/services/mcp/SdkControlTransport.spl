@@ -36,7 +36,7 @@ impl SdkControlClientTransport:
         SdkControlClientTransport(serverName: serverName, callback: callback, isClosed: false, receivedMessages: [], closeCount: 0, error: "")
 
     me start() -> ():
-        pass
+        ()
 
     me send(message: text) -> bool:
         if me.isClosed:
@@ -65,7 +65,7 @@ impl SdkControlServerTransport:
         SdkControlServerTransport(isClosed: false, sentMessages: [], inboundMessages: [], closeCount: 0, error: "")
 
     me start() -> ():
-        pass
+        ()
 
     me receive(message: text) -> ():
         if not me.isClosed:
