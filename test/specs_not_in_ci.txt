@@ -23,7 +23,6 @@ test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | runs
 test/01_unit/app/llm_caret/openai_api_spec.spl | fails: line 273; passes under simple test, so interpreted and compiled code differ
 test/01_unit/app/llm_caret/text_units_non_ascii_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/tools_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/01_unit/app/orchestrator/fleet/fleet_contract_power_v1_spec.spl | does not build natively: std.nogc_sync_mut.terminal.power.host_power needs rt_udp_send, which no Simple runtime defines
 test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | runs Simple source, which no released compiler can: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
 test/01_unit/app/scv/gateway_client_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/gateway_draft_cli_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
