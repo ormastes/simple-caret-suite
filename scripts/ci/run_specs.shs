@@ -37,6 +37,14 @@ done
 (cd _simple_stdlib && find test scripts config -type f 2>/dev/null) | while IFS= read -r file; do
     [ -e "$file" ] || { mkdir -p "$(dirname "$file")"; cp -p "_simple_stdlib/$file" "$file"; }
 done
+# The runtime with the TLS client and the host services. `simple compile` has no
+# option for it, only this variable; `native-build` has, but takes several times
+# as long. Linux only: Windows has no TLS in it.
+if [ "$(uname -s)" = Linux ]; then
+    # The compiler links OpenSSL only if it finds the headers here.
+    [ -f /usr/include/openssl/ssl.h ] || { echo "ERROR: install libssl-dev" >&2; exit 2; }
+    export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
+fi
 out=test/helpers/native_specs
 
 sh scripts/native_specs.shs "$out" $specs
@@ -53,7 +61,7 @@ timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$out/main.spl" --format
 number=0; examples=0; bad=""
 for spec in $specs; do
     number=$((number + 1)); rc=0
-    # The released compiler cannot run a source file, so the specs must not find it.
+    # A spec that starts Simple source would build it at each start and time out.
     env -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB NATIVE_SPEC=$number \
         timeout 900 ./build/specs > build/spec.out 2>&1 || rc=$?
     cat build/spec.out
