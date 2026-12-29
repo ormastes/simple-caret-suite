@@ -1,0 +1,137 @@
+"""
+## Purpose and audience
+Shows a site administrator which fleet documents are refused before any seat
+is touched, what the generated DHCP configuration contains, and what a power
+request may claim. Read it before writing a fleet document.
+## Operator workflow
+simple-orchestrator fleet-apply, fleet-render dnsmasq, fleet-power.
+## Compatibility and limitations
+Power requests are built and judged here, never sent: no AMT, DASH, Redfish or
+IPMI controller was available. dnsmasq syntax is checked by dnsmasq itself
+when it is installed.
+## Verification guidance and troubleshooting
+Each refusal names the field path and line in the document.
+"""
+# @manual_section: fleet-documents-and-power
+use std.spec.{describe, it, expect, step}
+use app.orchestrator.fleet.fleet_contract_v1.{decode_fleet_set_v1, decode_fleet_image_v1, FleetSetV1, FleetHostV1, FleetPowerV1, fleet_find_host_v1}
+use app.orchestrator.fleet.fleet_boot_v1.fleet_render_dnsmasq_v1
+use app.orchestrator.fleet.fleet_service_v1.fleet_service_reply_v1
+use app.orchestrator.fleet.fleet_power_v1.{fleet_power_request_v1, fleet_power_observed_v1, fleet_power_outcome_v1}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{process_run, file_read_result}
+
+fn venue_text() -> text:
+    file_read_result("test/fixtures/fleet/venue.sdn").unwrap().replace("@ROOT@", "/srv/fleet")
+
+fn venue() -> FleetSetV1:
+    decode_fleet_set_v1(venue_text()).unwrap()
+
+fn refusal(old: text, new: text) -> text:
+    val source = venue_text()
+    if not source.contains(old): return "fixture-text-missing: " + old
+    val decoded = decode_fleet_set_v1(source.replace(old, new))
+    if decoded.is_ok(): return "accepted"
+    decoded.unwrap_err().kind
+
+fn powered(provider: text, actions: [text]) -> FleetHostV1:
+    val base = fleet_find_host_v1(venue(), "seat-01").unwrap()
+    val power = FleetPowerV1(provider: provider, endpoint: if provider == "ipmi": "10.77.9.1" else: "https://10.77.9.1/redfish/v1/Systems/1",
+        credential_ref: "file:/etc/simple/secret", actions: actions)
+    FleetHostV1(name: base.name, canary: false, asset_id: base.asset_id, macs: base.macs, address: base.address, profile: base.profile,
+        agent_key_file: base.agent_key_file, disks: [], power: [power])
+
+describe "Fleet documents and power":
+
+    it "rejects unsafe or ambiguous fleet documents by field":
+        # @req REQ-FLEET-DOC-001
+        # @capture(protocol_json): refusal kinds for each edited document
+        step("Accept the reference venue")
+        expect(venue().hosts.len()).to_equal(2)  # oracle: the fixture enrolls two seats
+        step("Refuse a cloned MAC, a disk letter as identity and an unknown field")
+        expect(refusal("52-54-00-77-00-02", "52:54:00:77:00:01")).to_equal("fleet_identity")
+        expect(refusal("nvme.SN-0002-LIB", "/dev/nvme0n1")).to_equal("fleet_disk_id")
+        expect(refusal("canary: true", "canry: true")).to_equal("unknown_field")
+        step("Refuse text that would add a directive to a generated file")
+        expect(refusal("interface: \"eth1\"", "interface: \"eth1 dhcp-script=/tmp/x\"")).to_equal("fleet_text")
+        expect(refusal("name: seat-01", "name: \"../seat\"")).to_equal("fleet_name")
+        step("Refuse storage rules that contradict the boot mode")
+        expect(refusal("mode: \"diskless\"\n", "mode: \"local_ssd\"\n")).to_equal("fleet_storage")
+        expect(refusal("fallbackProfileRef: \"rescue\"", "fallbackProfileRef: \"diskless\"")).to_equal("fleet_reference")
+        step("Refuse an inline secret and a power action the controller lacks")
+        expect(refusal("file:/etc/simple/amt.curl", "hunter2")).to_equal("fleet_credential")
+        expect(refusal("- provider: \"wol\"\n                    actions: [\"on\"]", "- provider: \"wol\"\n                    actions: [\"graceful_off\"]")).to_equal("fleet_power_action")
+
+    it "rejects an image release that could share a writable system disk":
+        # @req REQ-FLEET-DOC-002
+        val head = "apiVersion: orchestration.simple/v1alpha1\nkind: ImageRelease\nmetadata:\n    name: seat-os\nspec:\n    kind: \"os\"\n    write: \"private\"\n    source: \"x\"\n    licenseRef: \"x\"\n"
+        val parts = "    parts:\n        - role: \"disk\"\n          path: \"/srv/os.raw\"\n          sha256: \"" + "ab".repeat(32) + "\"\n"
+        step("Accept a private OS image")
+        expect(decode_fleet_image_v1(head + parts).is_ok()).to_equal(true)
+        # @capture(protocol_json): the refusal kinds
+        step("Refuse a shared writable root and a command line that fakes the lease identity")
+        expect(decode_fleet_image_v1(head.replace("private", "read_only") + parts).unwrap_err().kind).to_equal("fleet_image")
+        expect(decode_fleet_image_v1(head + "    cmdline: \"quiet simple.epoch=9\"\n" + parts).unwrap_err().kind).to_equal("fleet_image")
+
+    it "answers DHCP boot only for enrolled seats":
+        # @req REQ-FLEET-DHCP-001
+        step("Render the proxy DHCP configuration")
+        val text_out = fleet_render_dnsmasq_v1(venue(), "/srv/tftp")
+        expect(text_out).to_contain("dhcp-range=10.77.0.0,proxy\n")
+        expect(text_out).to_contain("dhcp-host=52:54:00:77:00:02,set:known\n")
+        expect(text_out).to_contain("dhcp-ignore=tag:!known\n")
+        # @capture(protocol_binary): the rendered configuration, checked by dnsmasq
+        step("Let dnsmasq parse it")
+        file_atomic_write("/dev/shm/fleet-dnsmasq-spec.conf", text_out)
+        val checked = process_run("dnsmasq", ["--test", "--conf-file=/dev/shm/fleet-dnsmasq-spec.conf"])
+        process_run("rm", ["-f", "/dev/shm/fleet-dnsmasq-spec.conf"])
+        if checked.2 != 127 and checked.2 != -1: expect(checked.1).to_contain("syntax check OK")
+
+    it "serves boot files by exact name and rejects path escapes":
+        # @req REQ-FLEET-HTTP-001
+        val refuse = \source: Err("receipt-unauthentic")
+        # @capture(protocol_binary): status codes per request
+        step("Put a file with a well-formed length outside the boot directory")
+        val root = process_run("mktemp", ["-d", "/dev/shm/fleet-http-XXXXXX"]).0.trim()
+        process_run("mkdir", ["-p", root + "/http/boot"])
+        file_atomic_write(root + "/secret-0001.ipxe", "secret")
+        file_atomic_write(root + "/http/boot/52-54-00-77-00-01.ipxe", "#!ipxe\n")
+        step("Serve the seat's script and nothing else")
+        expect(fleet_service_reply_v1(root, "GET", "/boot/52-54-00-77-00-01.ipxe", "", refuse).body).to_equal("#!ipxe\n")
+        expect(fleet_service_reply_v1(root, "GET", "/boot/../../secret-0001.ipxe", "", refuse).body).to_equal("unknown host\n")
+        expect(fleet_service_reply_v1(root, "GET", "/state.sdn", "", refuse).body).to_equal("not found\n")
+        process_run("rm", ["-rf", "--", root])
+        step("Post a receipt that fails authentication")
+        expect(fleet_service_reply_v1("/nonexistent", "POST", "/observe", "x", refuse).body).to_equal("receipt-unauthentic\n")
+
+    it "asks the operating system to stop and never escalates by itself":
+        # @req REQ-FLEET-POWER-001
+        step("Build graceful requests for each controller family")
+        val redfish = fleet_power_request_v1(powered("redfish", ["graceful_off"]), "graceful_off", false).unwrap()
+        expect(redfish.argv.join(" ")).to_contain("""{"ResetType":"GracefulShutdown"}""")
+        val amt = fleet_power_request_v1(powered("amt", ["graceful_off"]), "graceful_off", false).unwrap()
+        expect(amt.argv.join(" ")).to_contain("<p:PowerState>12</p:PowerState>")
+        val ipmi = fleet_power_request_v1(powered("ipmi", ["graceful_off"]), "graceful_off", false).unwrap()
+        expect(ipmi.argv.join(" ")).to_contain("chassis power soft")
+        val ssh = fleet_power_request_v1(fleet_find_host_v1(venue(), "seat-02").unwrap(), "graceful_off", false).unwrap()
+        expect(ssh.argv.join(" ")).to_contain("StrictHostKeyChecking=yes")
+        # @capture(protocol_json): refused escalations
+        step("Refuse forced power-off outside maintenance and an unqualified action")
+        expect(fleet_power_request_v1(powered("redfish", ["force_off"]), "force_off", false).unwrap_err()).to_equal("power-force-needs-maintenance")
+        expect(fleet_power_request_v1(powered("redfish", ["force_off"]), "graceful_off", false).unwrap_err()).to_contain("not-qualified")
+
+    it "reports off only when a controller saw it off":
+        # @req REQ-FLEET-POWER-002
+        # @capture(protocol_json): outcome table
+        step("Compare an accepted request with what was observed after it")
+        expect(fleet_power_outcome_v1("graceful_off", true, "unknown")).to_equal("OffUnconfirmed")
+        expect(fleet_power_outcome_v1("graceful_off", true, "on")).to_equal("Pending")
+        expect(fleet_power_outcome_v1("graceful_off", true, "off")).to_equal("VerifiedOff")
+        expect(fleet_power_outcome_v1("on", true, "unknown")).to_equal("Pending")
+        expect(fleet_power_outcome_v1("on", false, "on")).to_equal("Failed")
+        step("Read provider status replies")
+        expect(fleet_power_observed_v1("redfish", "{" + "\"PowerState\": \"Off\"" + "}")).to_equal("off")
+        expect(fleet_power_observed_v1("redfish", "{" + "\"PowerState\": \"PoweringOff\"" + "}")).to_equal("unknown")
+        expect(fleet_power_observed_v1("ipmi", "Chassis Power is on\n")).to_equal("on")
+        expect(fleet_power_observed_v1("amt", "<h:PowerState>8</h:PowerState>")).to_equal("off")
+        expect(fleet_power_observed_v1("ssh", "")).to_equal("unknown")

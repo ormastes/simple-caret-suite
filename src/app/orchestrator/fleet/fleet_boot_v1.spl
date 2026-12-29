@@ -1,0 +1,191 @@
+# Boot planning and rendering. Pure: given one host, its profile and the
+# selected image revisions, decide what is attached and what the firmware is
+# told. Nothing here touches a disk or a network.
+use app.orchestrator.fleet.fleet_contract_v1.{FleetSetV1, FleetHostV1, FleetBootProfileV1, FleetPoolV1,
+    FleetBootServiceV1, fleet_find_pool_v1, fleet_find_profile_v1, fleet_mode_needs_pool_v1}
+use app.orchestrator.fleet.fleet_state_v1.FleetStateV1
+use app.orchestrator.fleet.fleet_image_v1.{fleet_image_select_v1, fleet_rev_key_v1, fleet_object_path_v1}
+
+pub struct FleetLunV1:
+    lun: i64
+    image: text
+    digest: text
+    writable: bool
+    backing: text
+
+pub struct FleetBootPlanV1:
+    host: text
+    address: text
+    profile: text
+    mode: text
+    epoch: i64
+    generation: i64
+    nonce: text
+    pool: text
+    iqn: text
+    initiator: text
+    os_image: text
+    kernel: text
+    initrd: text
+    cmdline: text
+    luns: [FleetLunV1]
+    # Games served from the seat SSD: image@rev=digest, plus the disk that holds them.
+    local_games: [text]
+    local_disk: text
+    pins: [text]
+    notes: [text]
+
+# The disk that may hold managed game bytes: right role in the inventory, and
+# not reported absent by the last verified boot of this host.
+fn fleet_game_disk_v1(state: FleetStateV1, host: FleetHostV1) -> text:
+    val seen = state.get("host/" + host.name + "/disks_seen")
+    for disk in host.disks:
+        if disk.role == "managed_game_library":
+            if seen == "" or seen.split(",").contains(disk.stable_id): return disk.stable_id
+    ""
+
+fn fleet_has_role_v1(host: FleetHostV1, role: text) -> bool:
+    for disk in host.disks:
+        if disk.role == role: return true
+    false
+
+fn fleet_plan_profile_v1(state: FleetStateV1, set: FleetSetV1, host: FleetHostV1, profile: FleetBootProfileV1,
+        epoch: i64, generation: i64, nonce: text) -> Result<FleetBootPlanV1, text>:
+    val game_disk = fleet_game_disk_v1(state, host)
+    val local_os = ["local_ssd", "local_os_virtual_games"].contains(profile.mode)
+    if local_os and not fleet_has_role_v1(host, "local_os"): return Err("local-os-disk-missing")
+    var notes: [text] = []
+    # Where games come from is the whole point of "optional": use the seat SSD
+    # when it is there, serve the same revision over the network when it is not.
+    var games_local = profile.mode == "local_ssd"
+    if profile.mode == "diskless_local_games":
+        games_local = game_disk != ""
+        if not games_local and profile.local_storage == "required": return Err("local-game-disk-missing")
+        if not games_local: notes.push("local-game-disk-absent: games served from the pool")
+    if profile.mode == "local_ssd" and profile.game_images.len() > 0 and game_disk == "": return Err("local-game-disk-missing")
+    val os_rev = fleet_image_select_v1(state, profile.os_image, host.canary)?
+    val os_kind = state.get("image/" + profile.os_image + "/kind")
+    if (profile.mode == "recovery") != (os_kind == "recovery"): return Err("os-image-kind-mismatch")
+    val os_id = profile.os_image + "@" + os_rev.to_text()
+    var pins: [text] = [os_id]
+    var luns: [FleetLunV1] = []
+    var local_games: [text] = []
+    val overlay = state.root + "/overlays/" + host.name + ".e" + epoch.to_text() + "."
+    if ["diskless", "diskless_local_games"].contains(profile.mode):
+        luns.push(FleetLunV1(lun: 1, image: os_id, digest: state.get(fleet_rev_key_v1(profile.os_image, os_rev, "part.disk")),
+            writable: true, backing: overlay + profile.os_image))
+    if profile.mode != "recovery":
+        for game in profile.game_images:
+            val rev = fleet_image_select_v1(state, game, host.canary)?
+            if state.get("image/" + game + "/kind") != "game": return Err("game-image-kind-mismatch: " + game)
+            val digest = state.get(fleet_rev_key_v1(game, rev, "part.disk"))
+            pins.push(game + "@" + rev.to_text())
+            if games_local:
+                local_games.push(game + "@" + rev.to_text() + "=" + digest)
+            else:
+                val private = state.get("image/" + game + "/write") == "private"
+                val backing = if private: overlay + game else: fleet_object_path_v1(state.root, digest)
+                luns.push(FleetLunV1(lun: luns.len() + 1, image: game + "@" + rev.to_text(), digest: digest,
+                    writable: private, backing: backing))
+    var iqn = ""
+    var initiator = ""
+    if luns.len() > 0:
+        val pool = fleet_find_pool_v1(set, profile.pool)
+        if pool.is_none(): return Err("storage-pool-missing")
+        # The epoch is part of the target name: a client holding an old lease
+        # has no name for the new volume, and the old target no longer exists.
+        iqn = pool.unwrap().iqn_prefix + ":" + host.name + ".e" + epoch.to_text()
+        initiator = pool.unwrap().iqn_prefix + ":init." + host.name
+    Ok(FleetBootPlanV1(host: host.name, address: host.address, profile: profile.name, mode: profile.mode, epoch: epoch, generation: generation,
+        nonce: nonce, pool: if luns.len() > 0: profile.pool else: "", iqn: iqn, initiator: initiator, os_image: os_id,
+        kernel: if local_os: "" else: state.get(fleet_rev_key_v1(profile.os_image, os_rev, "part.kernel")),
+        initrd: if local_os: "" else: state.get(fleet_rev_key_v1(profile.os_image, os_rev, "part.initrd")),
+        cmdline: state.get(fleet_rev_key_v1(profile.os_image, os_rev, "cmdline")), luns: luns, local_games: local_games,
+        local_disk: if local_games.len() > 0: game_disk else: "", pins: pins, notes: notes))
+
+# One declared fallback, never a search. The reason the first choice was
+# refused stays in the plan so staff see why the seat runs differently.
+pub fn fleet_boot_plan_v1(state: FleetStateV1, set: FleetSetV1, host: FleetHostV1, profile_name: text,
+        epoch: i64, generation: i64, nonce: text) -> Result<FleetBootPlanV1, text>:
+    val found = fleet_find_profile_v1(set, profile_name)
+    if found.is_none(): return Err("profile-unknown")
+    val profile = found.unwrap()
+    val first = fleet_plan_profile_v1(state, set, host, profile, epoch, generation, nonce)
+    if first.is_ok() or profile.fallback == "": return first
+    val target = fleet_find_profile_v1(set, profile.fallback)
+    if target.is_none(): return first
+    var plan = fleet_plan_profile_v1(state, set, host, target.unwrap(), epoch, generation, nonce)?
+    plan.notes.push("fallback from " + profile.name + ": " + first.unwrap_err())
+    Ok(plan)
+
+fn fleet_iscsi_url_v1(pool: FleetPoolV1, lun: i64, iqn: text) -> text:
+    "iscsi:" + pool.portal_host + "::" + pool.portal_port.to_text() + ":" + lun.to_text() + ":" + iqn
+
+fn fleet_agent_words_v1(plan: FleetBootPlanV1, set: FleetSetV1) -> text:
+    var words = ("simple.host=" + plan.host + " simple.epoch=" + plan.epoch.to_text() + " simple.generation=" + plan.generation.to_text() +
+        " simple.nonce=" + plan.nonce + " simple.image=" + plan.os_image + " simple.report=" + set.boot.script_url + "/observe")
+    if plan.iqn != "":
+        val pool = fleet_find_pool_v1(set, plan.pool).unwrap()
+        words = (words + " simple.portal=" + pool.portal_host + ":" + pool.portal_port.to_text() + " simple.iqn=" + plan.iqn +
+            " simple.initiator=" + plan.initiator)
+    if plan.local_games.len() > 0:
+        words = words + " simple.localdisk=" + plan.local_disk + " simple.localgames=" + plan.local_games.join(",") + " simple.artifacts=" + set.boot.artifact_url
+    words
+
+# iPXE failure paths `exit` back to firmware, so the board tries its next boot
+# entry instead of parking a seat at a boot prompt.
+pub fn fleet_render_ipxe_v1(plan: FleetBootPlanV1, set: FleetSetV1) -> text:
+    var out = "#!ipxe\n# " + plan.host + " epoch " + plan.epoch.to_text() + " generation " + plan.generation.to_text() + " " + plan.os_image + "\n"
+    if plan.mode == "local_ssd" or plan.mode == "local_os_virtual_games":
+        return out + "echo simple-fleet: " + plan.host + " boots its local disk\nexit\n"
+    if plan.initiator != "": out = out + "set initiator-iqn " + plan.initiator + "\n"
+    if plan.kernel != "":
+        out = out + "kernel --name kernel " + set.boot.artifact_url + "/" + plan.kernel + " initrd=initrd " + plan.cmdline
+        if plan.cmdline != "": out = out + " "
+        out = out + fleet_agent_words_v1(plan, set) + " || goto failed\n"
+        out = out + "initrd --name initrd " + set.boot.artifact_url + "/" + plan.initrd + " || goto failed\nboot || goto failed\n"
+    else:
+        val pool = fleet_find_pool_v1(set, plan.pool).unwrap()
+        out = out + "sanboot --drive 0x80 " + fleet_iscsi_url_v1(pool, 1, plan.iqn) + " || goto failed\n"
+    out + ":failed\necho simple-fleet: network boot failed for " + plan.host + "\nsleep 5\nexit 1\n"
+
+# What the seat agent asks for after an OS boots without a kernel command line.
+pub fn fleet_render_agent_plan_v1(plan: FleetBootPlanV1, set: FleetSetV1) -> text:
+    var out = ""
+    for word in fleet_agent_words_v1(plan, set).split(" "):
+        out = out + word.replace("simple.", "") + "\n"
+    var index = 0
+    for lun in plan.luns:
+        out = out + "lun." + lun.lun.to_text() + "=" + lun.image + (if lun.writable: ",rw" else: ",ro") + "\n"
+        index = index + 1
+    out
+
+fn fleet_mac_dash_v1(mac: text) -> text:
+    mac.replace(":", "-")
+
+pub fn fleet_script_leaf_v1(mac: text) -> text:
+    fleet_mac_dash_v1(mac) + ".ipxe"
+
+# Only enrolled MACs get a boot answer; everything else is left to the site's
+# own DHCP server.
+pub fn fleet_render_dnsmasq_v1(set: FleetSetV1, tftp_root: text) -> text:
+    val boot: FleetBootServiceV1 = set.boot
+    var out = "# generated by simple-orchestrator fleet-render dnsmasq\nport=0\nlog-dhcp\ninterface=" + boot.interface_name + "\nbind-interfaces\n"
+    out = out + "enable-tftp\ntftp-root=" + tftp_root + "\n"
+    if boot.dhcp_mode == "proxy": out = out + "dhcp-range=" + boot.subnet + ",proxy\n"
+    else: out = out + "dhcp-range=" + boot.dhcp_range + "\n"
+    out = out + "dhcp-match=set:ipxe,175\n"
+    for host in set.hosts:
+        for mac in host.macs:
+            out = out + "dhcp-host=" + mac + ",set:known"
+            if boot.dhcp_mode == "authoritative": out = out + "," + host.address
+            out = out + "\n"
+    out = out + "dhcp-ignore=tag:!known\n"
+    val script = boot.script_url + "/boot/$" + "{" + "net0/mac:hexhyp" + "}" + ".ipxe"
+    out = out + "dhcp-boot=tag:ipxe," + script + "\n"
+    if boot.dhcp_mode == "proxy":
+        out = out + "pxe-service=tag:!ipxe,x86-64_EFI,\"Simple fleet\"," + boot.first_stage + "\n"
+        out = out + "pxe-service=tag:ipxe,x86-64_EFI,\"Simple fleet\"," + script + "\n"
+    else:
+        out = out + "dhcp-boot=tag:!ipxe," + boot.first_stage + "\n"
+    out

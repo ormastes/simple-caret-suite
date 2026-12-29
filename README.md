@@ -14,6 +14,7 @@ Part of the [Simple](https://github.com/ormastes/simple) ecosystem ([Simple lang
 | `simple-cs-server` — headless HTTP/TLS control & inference gateway (ACL, approval inbox, `/v1/*`) | `src/app/cs_server/` | `main.spl` |
 | SCV gateway - source control verification gateway | `src/app/scv/` | `main.spl` |
 | Orchestrator - multi-host / container / remote pane execution | `src/app/orchestrator/` | `main.spl` |
+| Orchestrator fleet - network boot, seat images, reset and power ([guide](doc/07_guide/app/orchestrator_fleet.md)) | `src/app/orchestrator/fleet/` | `main.spl` |
 | DevHub - developer hub, integration test framework, storage/wiki/mail adapters | `src/app/devhub/` | `main.spl` |
 | Dev Server - developer services and archive hosting | `src/app/dev_server/` | `main.spl` |
 

@@ -1,0 +1,196 @@
+# `simple-orchestrator fleet-*`: network boot, image maintenance, seat storage
+# and power for a site. Each command is one locked transition with one reply.
+use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.fleet.fleet_contract_v1.{FleetSetV1, decode_fleet_set_v1, decode_fleet_image_v1, fleet_find_host_v1}
+use app.orchestrator.fleet.fleet_state_v1.{FleetStateV1, fleet_state_init_v1, fleet_state_load_v1, fleet_state_save_v1, fleet_lock_v1, fleet_unlock_v1}
+use app.orchestrator.fleet.fleet_image_v1.{fleet_image_import_v1, fleet_image_promote_v1, fleet_image_rollback_v1, fleet_image_retire_v1, fleet_image_scan_v1, fleet_image_gc_v1}
+use app.orchestrator.fleet.fleet_boot_v1.{fleet_render_dnsmasq_v1}
+use app.orchestrator.fleet.fleet_host_v1.{fleet_host_prepare_v1, fleet_host_drain_v1, fleet_host_reset_v1, fleet_host_observe_v1, fleet_agent_key_v1,
+    fleet_restore_targets_v1, fleet_apply_conflict_v1, fleet_host_phase_v1, fleet_host_key_v1}
+use app.orchestrator.fleet.fleet_power_v1.{fleet_power_run_v1, fleet_power_request_v1}
+use app.orchestrator.fleet.fleet_service_v1.fleet_serve_v1
+use std.common.contracts.orchestration.resource_v1.RejectionV1
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{file_read_result}
+use std.nogc_sync_mut.sosix.host.file_read_regular_no_follow_bounded
+
+pub const FLEET_USAGE_V1 = "usage: simple-orchestrator fleet-init|fleet-apply|fleet-image-import|fleet-image-promote|fleet-image-rollback|fleet-image-retire|fleet-image-verify|fleet-image-gc|fleet-render|fleet-prepare|fleet-drain|fleet-reset|fleet-observe|fleet-status|fleet-restore|fleet-power|fleet-serve <root> ..."
+
+fn reply_v1(exit_code: i64, command: text, status: text, extra: Dict<text, text>) -> OrchestratorValidationReplyV1:
+    var fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String(command), "status": SdnValue.String(status)}
+    for key in extra.keys(): fields[key] = SdnValue.String(extra[key])
+    OrchestratorValidationReplyV1(exit_code: exit_code, output: sdn_encode_canonical(SdnValue.Dict(fields)))
+
+fn done_v1(command: text, status: text, extra: Dict<text, text>) -> Result<OrchestratorValidationReplyV1, text>:
+    Ok(reply_v1(0, command, status, extra))
+
+fn rejection_text_v1(reason: RejectionV1) -> text:
+    reason.kind + " at " + reason.path + " line " + reason.line.to_text() + ": " + reason.message
+
+fn source_v1(path: text) -> Result<text, text>:
+    val source = file_read_regular_no_follow_bounded(path, 1048576)
+    if source.is_err(): return Err("input-unavailable: " + path)
+    Ok(source.unwrap())
+
+fn set_from_v1(source: text) -> Result<FleetSetV1, text>:
+    val decoded = decode_fleet_set_v1(source)
+    if decoded.is_err(): return Err(rejection_text_v1(decoded.unwrap_err()))
+    Ok(decoded.unwrap())
+
+pub fn fleet_set_load_v1(root: text) -> Result<FleetSetV1, text>:
+    val source = file_read_result(root + "/fleet.sdn")
+    if source.is_err(): return Err("fleet-not-applied")
+    set_from_v1(source.unwrap())
+
+fn number_v1(value: text) -> Result<i64, text>:
+    if value.len() == 0 or value.len() > 15: return Err("number-invalid")
+    for ch in value:
+        if not "0123456789".contains(ch): return Err("number-invalid")
+    Ok((value.to_int() ?? 0))
+
+fn apply_v1(state: FleetStateV1, path: text) -> Result<OrchestratorValidationReplyV1, text>:
+    val source = source_v1(path)?
+    val set = set_from_v1(source)?
+    if file_exists(state.root + "/fleet.sdn"):
+        val conflict = fleet_apply_conflict_v1(state, fleet_set_load_v1(state.root)?, set)
+        if conflict != "": return Err(conflict)
+    if not file_atomic_write(state.root + "/fleet.sdn", source): return Err("fleet-write-failed")
+    done_v1("fleet-apply", "applied", {"hosts": set.hosts.len().to_text(), "profiles": set.profiles.len().to_text()})
+
+fn image_v1(command: text, args: [text], state: FleetStateV1) -> Result<OrchestratorValidationReplyV1, text>:
+    if command == "fleet-image-import" and args.len() == 3:
+        val source = source_v1(args[2])?
+        val decoded = decode_fleet_image_v1(source)
+        if decoded.is_err(): return Err(rejection_text_v1(decoded.unwrap_err()))
+        val rev = fleet_image_import_v1(state, decoded.unwrap())?
+        fleet_state_save_v1(state)?
+        return done_v1(command, "admitted", {"image": decoded.unwrap().name, "revision": rev.to_text()})
+    if command == "fleet-image-promote" and args.len() == 5:
+        fleet_image_promote_v1(state, args[2], number_v1(args[3])?, args[4])?
+        fleet_state_save_v1(state)?
+        return done_v1(command, args[4], {"image": args[2], "revision": args[3]})
+    if command == "fleet-image-rollback" and args.len() == 3:
+        val rev = fleet_image_rollback_v1(state, args[2])?
+        fleet_state_save_v1(state)?
+        return done_v1(command, "active", {"image": args[2], "revision": rev.to_text()})
+    if command == "fleet-image-retire" and args.len() == 4:
+        fleet_image_retire_v1(state, args[2], number_v1(args[3])?)?
+        fleet_state_save_v1(state)?
+        return done_v1(command, "retired", {"image": args[2], "revision": args[3]})
+    if command == "fleet-image-verify" and args.len() == 2:
+        val damaged = fleet_image_scan_v1(state)
+        fleet_state_save_v1(state)?
+        if damaged.len() > 0: return Ok(reply_v1(1, command, "corrupt", {"damaged": damaged.join(",")}))
+        return done_v1(command, "intact", {})
+    if command == "fleet-image-gc" and args.len() == 2:
+        val removed = fleet_image_gc_v1(state)?
+        return done_v1(command, "collected", {"removed": removed.len().to_text()})
+    Err("usage")
+
+fn status_v1(state: FleetStateV1, set: FleetSetV1) -> Result<OrchestratorValidationReplyV1, text>:
+    var hosts: Dict<text, SdnValue> = {}
+    for host in set.hosts:
+        var row: Dict<text, SdnValue> = {"phase": SdnValue.String(fleet_host_phase_v1(state, host.name))}
+        for field in ["lease", "generation", "epoch", "effective_profile", "mode", "image", "pins", "local_games", "notes", "reason", "boot_id", "disks_seen"]:
+            val value = state.get(fleet_host_key_v1(host.name, field))
+            if value != "": row[field] = SdnValue.String(value)
+        hosts[host.name] = SdnValue.Dict(row)
+    var images: Dict<text, SdnValue> = {}
+    for key in state.keys_under("image/"):
+        if key.ends_with("/kind"):
+            val name = key.split("/")[1]
+            var row: Dict<text, SdnValue> = {}
+            for field in ["kind", "latest", "active", "canary", "previous"]: row[field] = SdnValue.String(state.get("image/" + name + "/" + field))
+            images[name] = SdnValue.Dict(row)
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String("fleet-status"), "status": SdnValue.String("ok"),
+        "hosts": SdnValue.Dict(hosts), "images": SdnValue.Dict(images)}
+    Ok(OrchestratorValidationReplyV1(exit_code: 0, output: sdn_encode_canonical(SdnValue.Dict(fields))))
+
+fn host_reply_v1(command: text, state: FleetStateV1, host: text, phase: text) -> Result<OrchestratorValidationReplyV1, text>:
+    var extra: Dict<text, text> = {"host": host}
+    for field in ["lease", "generation", "epoch", "mode", "image", "notes", "reason", "boot_id"]: extra[field] = state.get(fleet_host_key_v1(host, field))
+    done_v1(command, phase, extra)
+
+pub fn fleet_observe_source_v1(root: text, source: text) -> Result<text, text>:
+    val lock = fleet_lock_v1(root)?
+    val outcome = observe_locked_v1(root, source)
+    fleet_unlock_v1(lock)
+    outcome
+
+fn observe_locked_v1(root: text, source: text) -> Result<text, text>:
+    val set = fleet_set_load_v1(root)?
+    val state = fleet_state_load_v1(root)?
+    val key = fleet_agent_key_v1(set, source)?
+    fleet_host_observe_v1(state, set, source, key)
+
+fn locked_v1(command: text, args: [text]) -> Result<OrchestratorValidationReplyV1, text>:
+    val root = args[1]
+    val state = fleet_state_load_v1(root)?
+    if command == "fleet-apply" and args.len() == 3: return apply_v1(state, args[2])
+    if command.starts_with("fleet-image-"): return image_v1(command, args, state)
+    val set = fleet_set_load_v1(root)?
+    if command == "fleet-status" and args.len() == 2: return status_v1(state, set)
+    if command == "fleet-render" and args.len() == 4 and args[2] == "dnsmasq":
+        if not args[3].starts_with("/") or args[3].contains("\n"): return Err("tftp-root-not-absolute")
+        return Ok(OrchestratorValidationReplyV1(exit_code: 0, output: fleet_render_dnsmasq_v1(set, args[3])))
+    if command == "fleet-prepare" and args.len() == 7:
+        val phase = fleet_host_prepare_v1(state, set, args[2], args[3], number_v1(args[4])?, args[5], args[6])?
+        return host_reply_v1(command, state, args[2], phase)
+    if command == "fleet-drain" and args.len() == 5:
+        val phase = fleet_host_drain_v1(state, set, args[2], args[3], number_v1(args[4])?)?
+        return host_reply_v1(command, state, args[2], phase)
+    if command == "fleet-reset" and (args.len() == 6 or (args.len() == 7 and args[6] == "--force-fence")):
+        val phase = fleet_host_reset_v1(state, set, args[2], args[3], number_v1(args[4])?, args.len() == 7, args[5])?
+        return host_reply_v1(command, state, args[2], phase)
+    if command == "fleet-observe" and args.len() == 3:
+        val source = source_v1(args[2])?
+        val phase = observe_locked_v1(root, source)?
+        return done_v1(command, phase, {})
+    if command == "fleet-restore" and args.len() == 2:
+        val hosts = fleet_restore_targets_v1(state, set)?
+        return done_v1(command, "restored", {"hosts": hosts.join(",")})
+    Err("usage")
+
+# Power talks to slow hardware, so it reads the document without holding the
+# lock. Turning a seat off or around is refused while a patron may be on it.
+fn power_v1(args: [text]) -> Result<OrchestratorValidationReplyV1, text>:
+    if args.len() < 4 or args.len() > 5: return Err("usage")
+    val flag = if args.len() == 5: args[4] else: ""
+    if flag != "" and flag != "--maintenance" and flag != "--dry-run": return Err("usage")
+    val set = fleet_set_load_v1(args[1])?
+    val state = fleet_state_load_v1(args[1])?
+    val host = fleet_find_host_v1(set, args[2])
+    if host.is_none(): return Err("host-unknown")
+    val phase = fleet_host_phase_v1(state, args[2])
+    if ["graceful_off", "graceful_restart", "force_off"].contains(args[3]) and ["ready", "draining"].contains(phase) and flag != "--maintenance":
+        return Err("host-in-use: " + phase)
+    if flag == "--dry-run":
+        val request = fleet_power_request_v1(host.unwrap(), args[3], false)?
+        return done_v1("fleet-power", "planned", {"host": args[2], "action": args[3], "provider": request.provider})
+    val ran = fleet_power_run_v1(host.unwrap(), args[3], flag == "--maintenance")?
+    val code = if ran.outcome == "Failed": 1 else: 0
+    Ok(reply_v1(code, "fleet-power", ran.outcome, {"host": args[2], "action": args[3], "provider": ran.provider, "observed": ran.observed, "detail": ran.detail}))
+
+fn run_v1(args: [text]) -> Result<OrchestratorValidationReplyV1, text>:
+    if args.len() < 2 or not args[1].starts_with("/"): return Err("usage")
+    if args[0] == "fleet-init" and args.len() == 2:
+        fleet_state_init_v1(args[1])?
+        return done_v1("fleet-init", "initialized", {"root": args[1]})
+    if args[0] == "fleet-power": return power_v1(args)
+    if args[0] == "fleet-serve" and args.len() == 5 and args[4] == "--plaintext-boot-network":
+        val port = number_v1(args[3])?
+        fleet_serve_v1(args[1], args[2], port, \source: fleet_observe_source_v1(args[1], source))?
+        return done_v1("fleet-serve", "stopped", {})
+    val lock = fleet_lock_v1(args[1])?
+    val outcome = locked_v1(args[0], args)
+    fleet_unlock_v1(lock)
+    outcome
+
+pub fn fleet_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+    val outcome = run_v1(args)
+    if outcome.is_ok(): return outcome.unwrap()
+    val reason = outcome.unwrap_err()
+    if reason == "usage": return reply_v1(2, args[0], "rejected", {"code": "usage", "message": FLEET_USAGE_V1})
+    reply_v1(1, args[0], "rejected", {"code": reason.split(":")[0], "message": reason})

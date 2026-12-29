@@ -1,0 +1,150 @@
+# Image maintenance: content-addressed import, canary, promotion, rollback,
+# integrity scan and garbage collection. A revision is immutable once admitted;
+# channels (canary, active, previous) are the only moving pointers.
+use app.orchestrator.fleet.fleet_contract_v1.{FleetImageReleaseV1}
+use app.orchestrator.fleet.fleet_state_v1.FleetStateV1
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io_runtime.{process_run, file_hash_sha256_or_empty, file_delete, file_rename, dir_list_or_empty}
+
+pub fn fleet_object_path_v1(root: text, digest: text) -> text:
+    root + "/objects/" + digest
+
+fn image_key_v1(name: text, field: text) -> text:
+    "image/" + name + "/" + field
+
+pub fn fleet_rev_key_v1(name: text, rev: i64, field: text) -> text:
+    "rev/" + name + "/" + rev.to_text() + "/" + field
+
+fn rev_usable_v1(state: FleetStateV1, name: text, rev: i64) -> bool:
+    rev > 0 and state.get(fleet_rev_key_v1(name, rev, "status")) == "admitted"
+
+# Same bytes and command line as the newest revision means the same revision:
+# re-running an import after a lost reply must not mint a second one.
+pub fn fleet_image_admit_v1(state: FleetStateV1, release: FleetImageReleaseV1) -> Result<i64, text>:
+    val known = state.get(image_key_v1(release.name, "kind"))
+    if known != "" and (known != release.kind or state.get(image_key_v1(release.name, "write")) != release.write):
+        return Err("image-kind-changed")
+    val latest = state.number(image_key_v1(release.name, "latest"))
+    if rev_usable_v1(state, release.name, latest):
+        var same = state.get(fleet_rev_key_v1(release.name, latest, "cmdline")) == release.cmdline
+        for part in release.parts:
+            if state.get(fleet_rev_key_v1(release.name, latest, "part." + part.role)) != part.sha256: same = false
+        if state.keys_under(fleet_rev_key_v1(release.name, latest, "part.")).len() != release.parts.len(): same = false
+        if same: return Ok(latest)
+    val rev = latest + 1
+    state.put(image_key_v1(release.name, "kind"), release.kind)
+    state.put(image_key_v1(release.name, "write"), release.write)
+    state.put(image_key_v1(release.name, "latest"), rev.to_text())
+    state.put(fleet_rev_key_v1(release.name, rev, "status"), "admitted")
+    state.put(fleet_rev_key_v1(release.name, rev, "cmdline"), release.cmdline)
+    state.put(fleet_rev_key_v1(release.name, rev, "source"), release.source)
+    state.put(fleet_rev_key_v1(release.name, rev, "license"), release.license_ref)
+    for part in release.parts: state.put(fleet_rev_key_v1(release.name, rev, "part." + part.role), part.sha256)
+    Ok(rev)
+
+# The digest is checked on the stored copy, not the source path: what was
+# hashed is exactly what will be served.
+pub fn fleet_image_import_v1(state: FleetStateV1, release: FleetImageReleaseV1) -> Result<i64, text>:
+    for part in release.parts:
+        val target = fleet_object_path_v1(state.root, part.sha256)
+        if file_exists(target) and file_hash_sha256_or_empty(target) == part.sha256: continue
+        val staging = target + ".incoming"
+        val copied = process_run("cp", ["--reflink=auto", "--sparse=always", "--", part.path, staging])
+        if copied.2 != 0:
+            file_delete(staging)
+            return Err("image-copy-failed: " + part.role)
+        if file_hash_sha256_or_empty(staging) != part.sha256:
+            file_delete(staging)
+            return Err("image-digest-mismatch: " + part.role)
+        val sealed = process_run("chmod", ["0444", staging])
+        val synced = process_run("sync", [staging])
+        if sealed.2 != 0 or synced.2 != 0 or not file_rename(staging, target):
+            file_delete(staging)
+            return Err("image-publish-failed: " + part.role)
+    fleet_image_admit_v1(state, release)
+
+pub fn fleet_image_promote_v1(state: FleetStateV1, name: text, rev: i64, channel: text) -> Result<(), text>:
+    if not rev_usable_v1(state, name, rev): return Err("image-revision-unusable")
+    if channel == "canary":
+        state.put(image_key_v1(name, "canary"), rev.to_text())
+        return Ok(())
+    if channel != "active": return Err("image-channel-unknown")
+    val active = state.number(image_key_v1(name, "active"))
+    if active == rev: return Ok(())
+    # The first revision has nothing to fall back to and no fleet to break.
+    if active > 0 and state.number(fleet_rev_key_v1(name, rev, "canary_ok")) == 0:
+        return Err("image-canary-evidence-missing")
+    if active > 0: state.put(image_key_v1(name, "previous"), active.to_text())
+    state.put(image_key_v1(name, "active"), rev.to_text())
+    if state.number(image_key_v1(name, "canary")) == rev: state.put(image_key_v1(name, "canary"), "0")
+    Ok(())
+
+pub fn fleet_image_rollback_v1(state: FleetStateV1, name: text) -> Result<i64, text>:
+    val previous = state.number(image_key_v1(name, "previous"))
+    if not rev_usable_v1(state, name, previous): return Err("image-rollback-unavailable")
+    val bad = state.number(image_key_v1(name, "active"))
+    state.put(image_key_v1(name, "active"), previous.to_text())
+    state.put(image_key_v1(name, "previous"), "0")
+    # A rolled back revision has to earn its canary evidence again.
+    state.put(fleet_rev_key_v1(name, bad, "canary_ok"), "0")
+    Ok(previous)
+
+pub fn fleet_image_select_v1(state: FleetStateV1, name: text, canary_host: bool) -> Result<i64, text>:
+    if canary_host:
+        val canary = state.number(image_key_v1(name, "canary"))
+        if rev_usable_v1(state, name, canary): return Ok(canary)
+    val active = state.number(image_key_v1(name, "active"))
+    if active == 0: return Err("image-not-active: " + name)
+    if not rev_usable_v1(state, name, active): return Err("image-active-unusable: " + name)
+    Ok(active)
+
+pub fn fleet_image_pinned_v1(state: FleetStateV1, name: text, rev: i64) -> bool:
+    val wanted = name + "@" + rev.to_text()
+    for key in state.keys_under("host/"):
+        if key.ends_with("/pins") and state.get(key).split(",").contains(wanted): return true
+    false
+
+pub fn fleet_image_retire_v1(state: FleetStateV1, name: text, rev: i64) -> Result<(), text>:
+    if state.get(fleet_rev_key_v1(name, rev, "status")) == "": return Err("image-revision-unknown")
+    for channel in ["active", "canary", "previous"]:
+        if state.number(image_key_v1(name, channel)) == rev: return Err("image-revision-in-channel: " + channel)
+    if fleet_image_pinned_v1(state, name, rev): return Err("image-revision-pinned")
+    state.put(fleet_rev_key_v1(name, rev, "status"), "retired")
+    Ok(())
+
+# Re-hash every live object. A damaged object takes its revisions out of
+# assignment; hosts already running keep their lease but get no new boot.
+pub fn fleet_image_scan_v1(state: FleetStateV1) -> [text]:
+    var damaged: [text] = []
+    var verdicts: Dict<text, bool> = {}
+    for key in state.keys_under("rev/"):
+        val fields = key.split("/")
+        if fields.len() != 4 or not fields[3].starts_with("part."): continue
+        val name = fields[1]
+        val rev = (fields[2].to_int() ?? 0)
+        if state.get(fleet_rev_key_v1(name, rev, "status")) == "retired": continue
+        val digest = state.get(key)
+        if not verdicts.contains_key(digest):
+            verdicts[digest] = file_hash_sha256_or_empty(fleet_object_path_v1(state.root, digest)) == digest
+        if not verdicts[digest]:
+            state.put(fleet_rev_key_v1(name, rev, "status"), "corrupt")
+            val id = name + "@" + rev.to_text()
+            if not damaged.contains(id): damaged.push(id)
+    damaged
+
+pub fn fleet_image_collectable_v1(state: FleetStateV1, present: [text]) -> [text]:
+    var live: [text] = []
+    for key in state.keys_under("rev/"):
+        val fields = key.split("/")
+        if fields.len() == 4 and fields[3].starts_with("part."):
+            if state.get("rev/" + fields[1] + "/" + fields[2] + "/status") != "retired": live.push(state.get(key))
+    var dead: [text] = []
+    for item in present:
+        if not live.contains(item): dead.push(item)
+    dead
+
+pub fn fleet_image_gc_v1(state: FleetStateV1) -> Result<[text], text>:
+    val dead = fleet_image_collectable_v1(state, dir_list_or_empty(state.root + "/objects"))
+    for item in dead:
+        if not file_delete(state.root + "/objects/" + item): return Err("image-delete-failed: " + item)
+    Ok(dead)

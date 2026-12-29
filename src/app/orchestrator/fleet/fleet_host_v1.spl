@@ -1,0 +1,290 @@
+# One host's life: prepare for a lease, drain, reset, and the signed boot
+# observation that is the only way back to `ready` or `clean`.
+#
+#   new/clean -> preparing -> ready -> draining -> resetting -> clean
+#                    \________\__________\____________\-> quarantined -> resetting
+#
+# State is saved before native effects, so a crash leaves a recorded epoch
+# whose target and overlays the next attempt fences and removes first.
+use app.orchestrator.fleet.fleet_contract_v1.{FleetSetV1, FleetHostV1, fleet_find_host_v1, fleet_find_pool_v1, fleet_name_valid_v1}
+use app.orchestrator.fleet.fleet_state_v1.{FleetStateV1, fleet_state_save_v1}
+use app.orchestrator.fleet.fleet_image_v1.{fleet_rev_key_v1}
+use app.orchestrator.fleet.fleet_boot_v1.{FleetBootPlanV1, FleetLunV1, fleet_boot_plan_v1, fleet_render_ipxe_v1, fleet_render_agent_plan_v1, fleet_script_leaf_v1}
+use app.orchestrator.fleet.fleet_volume_v1.{fleet_clone_luns_v1, fleet_export_v1, fleet_fence_v1, fleet_retire_overlays_v1, fleet_target_listing_v1, fleet_target_present_v1}
+use std.common.crypto.hmac.hmac_sha256
+use std.common.crypto.constant_time.constant_time_compare
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{process_run, file_read_result}
+
+pub fn fleet_host_key_v1(host: text, field: text) -> text:
+    "host/" + host + "/" + field
+
+pub fn fleet_host_phase_v1(state: FleetStateV1, host: text) -> text:
+    val phase = state.get(fleet_host_key_v1(host, "phase"))
+    if phase == "": return "new"
+    phase
+
+fn quarantine_v1(state: FleetStateV1, host: text, reason: text):
+    state.put(fleet_host_key_v1(host, "phase"), "quarantined")
+    state.put(fleet_host_key_v1(host, "reason"), reason)
+
+pub fn fleet_nonce_v1() -> Result<text, text>:
+    val ran = process_run("od", ["-An", "-v", "-N16", "-tx1", "/dev/urandom"])
+    val hex = ran.0.replace(" ", "").replace("\n", "")
+    if ran.2 != 0 or hex.len() != 32: return Err("entropy-unavailable")
+    Ok(hex)
+
+fn publish_v1(state: FleetStateV1, host: FleetHostV1, script: text, plan: text) -> Result<(), text>:
+    for mac in host.macs:
+        val leaf = state.root + "/http/boot/" + fleet_script_leaf_v1(mac)
+        if not file_atomic_write(leaf, script) or not file_atomic_write(leaf.replace(".ipxe", ".plan"), plan):
+            return Err("boot-script-publish-failed")
+    Ok(())
+
+# Served while a seat restarts ahead of its new volume: ask again, never boot.
+pub fn fleet_render_wait_v1(set: FleetSetV1, host: FleetHostV1) -> text:
+    ("#!ipxe\n:again\necho simple-fleet: " + host.name + " waits for its next volume\nsleep 5\nchain --replace --autofree " +
+        set.boot.script_url + "/boot/" + fleet_script_leaf_v1(host.macs[0]) + " || goto again\n")
+
+fn fence_current_v1(state: FleetStateV1, set: FleetSetV1, host: text) -> Result<(), text>:
+    val iqn = state.get(fleet_host_key_v1(host, "iqn"))
+    if iqn != "":
+        val pool = fleet_find_pool_v1(set, state.get(fleet_host_key_v1(host, "pool")))
+        if pool.is_none(): return Err("storage-pool-missing")
+        fleet_fence_v1(pool.unwrap(), iqn, state.number(fleet_host_key_v1(host, "tid")))?
+    fleet_retire_overlays_v1(state.root, host, state.number(fleet_host_key_v1(host, "epoch")))?
+    Ok(())
+
+fn record_plan_v1(state: FleetStateV1, plan: FleetBootPlanV1, tid: i64):
+    val host = plan.host
+    state.drop_prefix(fleet_host_key_v1(host, "lun."))
+    state.put(fleet_host_key_v1(host, "epoch"), plan.epoch.to_text())
+    state.put(fleet_host_key_v1(host, "nonce"), plan.nonce)
+    state.put(fleet_host_key_v1(host, "effective_profile"), plan.profile)
+    state.put(fleet_host_key_v1(host, "mode"), plan.mode)
+    state.put(fleet_host_key_v1(host, "image"), plan.os_image)
+    state.put(fleet_host_key_v1(host, "pins"), plan.pins.join(","))
+    state.put(fleet_host_key_v1(host, "local_games"), plan.local_games.join(","))
+    state.put(fleet_host_key_v1(host, "notes"), plan.notes.join("; "))
+    state.put(fleet_host_key_v1(host, "iqn"), plan.iqn)
+    state.put(fleet_host_key_v1(host, "initiator"), plan.initiator)
+    state.put(fleet_host_key_v1(host, "pool"), plan.pool)
+    state.put(fleet_host_key_v1(host, "tid"), tid.to_text())
+    for lun in plan.luns:
+        state.put(fleet_host_key_v1(host, "lun." + lun.lun.to_text()), lun.image + "|" + lun.digest + "|" + (if lun.writable: "rw" else: "ro") + "|" + lun.backing)
+
+# Replace whatever the host had with a fresh epoch and wait for its boot.
+fn allocate_v1(state: FleetStateV1, set: FleetSetV1, host: FleetHostV1, profile: text, generation: i64, next_phase: text) -> Result<(), text>:
+    val nonce = fleet_nonce_v1()?
+    val epoch = state.number(fleet_host_key_v1(host.name, "epoch")) + 1
+    val plan = fleet_boot_plan_v1(state, set, host, profile, epoch, generation, nonce)?
+    fence_current_v1(state, set, host.name)?
+    val tid = state.number("next_tid") + 1
+    state.put("next_tid", tid.to_text())
+    state.put(fleet_host_key_v1(host.name, "profile"), profile)
+    state.put(fleet_host_key_v1(host.name, "reason"), "")
+    record_plan_v1(state, plan, tid)
+    state.put(fleet_host_key_v1(host.name, "phase"), "allocating")
+    fleet_state_save_v1(state)?
+    if plan.luns.len() > 0:
+        val pool = fleet_find_pool_v1(set, plan.pool).unwrap()
+        fleet_clone_luns_v1(state.root, pool, plan)?
+        fleet_export_v1(pool, plan, tid)?
+    publish_v1(state, host, fleet_render_ipxe_v1(plan, set), fleet_render_agent_plan_v1(plan, set))?
+    state.put(fleet_host_key_v1(host.name, "phase"), next_phase)
+    fleet_state_save_v1(state)
+
+fn host_of_v1(set: FleetSetV1, name: text) -> Result<FleetHostV1, text>:
+    val host = fleet_find_host_v1(set, name)
+    if host.is_none(): return Err("host-unknown")
+    Ok(host.unwrap())
+
+# True when a clean standby already runs exactly what a new lease would get.
+fn standby_matches_v1(state: FleetStateV1, set: FleetSetV1, host: FleetHostV1, profile: text) -> bool:
+    if state.get(fleet_host_key_v1(host.name, "profile")) != profile: return false
+    val wanted = fleet_boot_plan_v1(state, set, host, profile, 0, 0, "")
+    if wanted.is_err(): return false
+    (wanted.unwrap().pins.join(",") == state.get(fleet_host_key_v1(host.name, "pins")) and
+        wanted.unwrap().local_games.join(",") == state.get(fleet_host_key_v1(host.name, "local_games")) and
+        wanted.unwrap().mode == state.get(fleet_host_key_v1(host.name, "mode")))
+
+pub fn fleet_host_prepare_v1(state: FleetStateV1, set: FleetSetV1, name: text, lease: text, generation: i64, profile_name: text, operation: text) -> Result<text, text>:
+    val host = host_of_v1(set, name)?
+    if not fleet_name_valid_v1(lease) or lease == "none": return Err("lease-invalid")
+    if not fleet_name_valid_v1(operation): return Err("operation-invalid")
+    val profile = if profile_name == "default": host.profile else: profile_name
+    val intent = "prepare " + lease + " " + generation.to_text() + " " + profile
+    val phase = fleet_host_phase_v1(state, name)
+    val retry = state.get(fleet_host_key_v1(name, "op")) == operation
+    if retry and state.get(fleet_host_key_v1(name, "intent")) != intent: return Err("operation-intent-changed")
+    if retry and phase != "allocating": return Ok(phase)
+    if not retry:
+        if phase != "new" and phase != "clean": return Err("host-not-available: " + phase)
+        if generation <= state.number(fleet_host_key_v1(name, "generation")): return Err("generation-stale")
+    val standby = phase == "clean" and standby_matches_v1(state, set, host, profile)
+    # Refuse before recording anything if this lease could never boot.
+    fleet_boot_plan_v1(state, set, host, profile, 0, generation, "")?
+    state.put(fleet_host_key_v1(name, "op"), operation)
+    state.put(fleet_host_key_v1(name, "intent"), intent)
+    state.put(fleet_host_key_v1(name, "lease"), lease)
+    state.put(fleet_host_key_v1(name, "generation"), generation.to_text())
+    if standby:
+        state.put(fleet_host_key_v1(name, "phase"), "ready")
+        fleet_state_save_v1(state)?
+        return Ok("ready")
+    allocate_v1(state, set, host, profile, generation, "preparing")?
+    Ok("preparing")
+
+fn same_lease_v1(state: FleetStateV1, name: text, lease: text, generation: i64) -> bool:
+    val held = state.get(fleet_host_key_v1(name, "lease"))
+    ((lease == held or (lease == "none" and held == "")) and generation == state.number(fleet_host_key_v1(name, "generation")))
+
+# Tell the seat to stop. Its volume stays attached until it says it has.
+pub fn fleet_host_drain_v1(state: FleetStateV1, set: FleetSetV1, name: text, lease: text, generation: i64) -> Result<text, text>:
+    val host = host_of_v1(set, name)?
+    if not same_lease_v1(state, name, lease, generation): return Err("lease-mismatch")
+    val phase = fleet_host_phase_v1(state, name)
+    if phase == "draining" or phase == "drained": return Ok(phase)
+    if phase != "ready" and phase != "clean": return Err("host-not-running: " + phase)
+    publish_v1(state, host, fleet_render_wait_v1(set, host), "action=restart\nnonce=" + state.get(fleet_host_key_v1(name, "nonce")) + "\n")?
+    state.put(fleet_host_key_v1(name, "phase"), "draining")
+    fleet_state_save_v1(state)?
+    Ok("draining")
+
+pub fn fleet_host_reset_v1(state: FleetStateV1, set: FleetSetV1, name: text, lease: text, generation: i64, force: bool, operation: text) -> Result<text, text>:
+    val host = host_of_v1(set, name)?
+    if not fleet_name_valid_v1(operation): return Err("operation-invalid")
+    val intent = "reset " + lease + " " + generation.to_text()
+    val phase = fleet_host_phase_v1(state, name)
+    val retry = state.get(fleet_host_key_v1(name, "op")) == operation
+    if retry and state.get(fleet_host_key_v1(name, "intent")) != intent: return Err("operation-intent-changed")
+    if retry and phase != "allocating": return Ok(phase)
+    if not retry:
+        if not same_lease_v1(state, name, lease, generation): return Err("lease-mismatch")
+        if phase == "new": return Err("host-never-prepared")
+        # A running OS on a fenced root crashes and may lose a cloud save.
+        if ["ready", "draining"].contains(phase) and not force: return Err("host-not-drained")
+    state.put(fleet_host_key_v1(name, "op"), operation)
+    state.put(fleet_host_key_v1(name, "intent"), intent)
+    allocate_v1(state, set, host, state.get(fleet_host_key_v1(name, "profile")), generation, "resetting")?
+    Ok("resetting")
+
+fn receipt_fields_v1(source: text) -> Result<Dict<text, text>, text>:
+    if source.byte_len() > 16384: return Err("receipt-too-large")
+    var fields: Dict<text, text> = {}
+    for line in source.trim().split("\n"):
+        val cut = line.index_of("=") ?? -1
+        if cut <= 0: return Err("receipt-malformed")
+        val key = line.substring(0, cut)
+        if fields.contains_key(key): return Err("receipt-duplicate-field")
+        fields[key] = line.substring(cut + 1, line.byte_len())
+    for key in ["host", "epoch", "generation", "nonce", "state", "boot_id", "image", "disks", "games", "residue", "hmac"]:
+        if not fields.contains_key(key): return Err("receipt-missing-" + key)
+    Ok(fields)
+
+# The bytes the seat signs: every line of the receipt before the hmac line.
+pub fn fleet_receipt_body_v1(source: text) -> text:
+    source.split("\nhmac=")[0] + "\n"
+
+fn credit_canary_v1(state: FleetStateV1, host: FleetHostV1):
+    if not host.canary: return
+    for pin in state.get(fleet_host_key_v1(host.name, "pins")).split(","):
+        val parts = pin.split("@")
+        if parts.len() == 2 and state.get("image/" + parts[0] + "/canary") == parts[1]:
+            val key = fleet_rev_key_v1(parts[0], (parts[1].to_int() ?? 0), "canary_ok")
+            state.put(key, (state.number(key) + 1).to_text())
+
+# Everything the seat claims that would make it unsafe to hand over.
+fn receipt_fault_v1(state: FleetStateV1, name: text, fields: Dict<text, text>) -> text:
+    if fields["image"] != state.get(fleet_host_key_v1(name, "image")): return "image-mismatch"
+    if fields["residue"] != "0": return "patron-residue"
+    val have = fields["games"].split(",")
+    for game in state.get(fleet_host_key_v1(name, "local_games")).split(","):
+        if game != "" and not have.contains(game): return "local-game-missing: " + game
+    if fields.contains_key("os_sha256"):
+        val lun = state.get(fleet_host_key_v1(name, "lun.1")).split("|")
+        if lun.len() != 4 or lun[1] != fields["os_sha256"]: return "os-volume-not-pristine"
+    ""
+
+# `key` is the enrolled agent key text. An unauthentic, stale or malformed
+# receipt changes nothing: a stranger must not be able to quarantine a seat.
+pub fn fleet_host_observe_v1(state: FleetStateV1, set: FleetSetV1, source: text, key: text) -> Result<text, text>:
+    val fields = receipt_fields_v1(source)?
+    val name = fields["host"]
+    val host = host_of_v1(set, name)?
+    if key.byte_len() < 32: return Err("agent-key-unusable")
+    if not constant_time_compare(hmac_sha256(key, fleet_receipt_body_v1(source)), fields["hmac"]): return Err("receipt-unauthentic")
+    if (fields["nonce"] != state.get(fleet_host_key_v1(name, "nonce")) or fields["epoch"] != state.get(fleet_host_key_v1(name, "epoch"))): return Err("receipt-stale")
+    val phase = fleet_host_phase_v1(state, name)
+    if fields["state"] == "stopping":
+        if phase == "drained": return Ok(phase)
+        if phase != "draining": return Err("receipt-unexpected: stopping in " + phase)
+        state.put(fleet_host_key_v1(name, "phase"), "drained")
+        fleet_state_save_v1(state)?
+        return Ok("drained")
+    if fields["state"] != "booted": return Err("receipt-state-unknown")
+    if not ["preparing", "resetting", "ready", "clean"].contains(phase): return Err("receipt-unexpected: booted in " + phase)
+    if fields["boot_id"].len() < 16: return Err("receipt-boot-id-invalid")
+    state.put(fleet_host_key_v1(name, "disks_seen"), fields["disks"])
+    val waiting = phase == "preparing" or phase == "resetting"
+    var next = phase
+    if waiting:
+        var fault = receipt_fault_v1(state, name, fields)
+        if fields["generation"] != state.get(fleet_host_key_v1(name, "generation")): fault = "generation-mismatch"
+        if fields["boot_id"] == state.get(fleet_host_key_v1(name, "boot_id")): fault = "seat-did-not-restart"
+        if fault != "":
+            quarantine_v1(state, name, fault)
+            fleet_state_save_v1(state)?
+            return Ok("quarantined")
+        next = if phase == "preparing": "ready" else: "clean"
+        if next == "clean":
+            state.put(fleet_host_key_v1(name, "lease"), "")
+        credit_canary_v1(state, host)
+    # A repeat in ready/clean is the same lease rebooting; only the boot id moves.
+    state.put(fleet_host_key_v1(name, "boot_id"), fields["boot_id"])
+    state.put(fleet_host_key_v1(name, "phase"), next)
+    fleet_state_save_v1(state)?
+    Ok(next)
+
+pub fn fleet_agent_key_v1(set: FleetSetV1, source: text) -> Result<text, text>:
+    val fields = receipt_fields_v1(source)?
+    val host = host_of_v1(set, fields["host"])?
+    val key = file_read_result(host.agent_key_file)
+    if key.is_err(): return Err("agent-key-unreadable")
+    Ok(key.unwrap().trim())
+
+# Put back targets lost with a target daemon restart, over the same volumes.
+pub fn fleet_restore_targets_v1(state: FleetStateV1, set: FleetSetV1) -> Result<[text], text>:
+    var restored: [text] = []
+    for host in set.hosts:
+        val iqn = state.get(fleet_host_key_v1(host.name, "iqn"))
+        if iqn == "" or fleet_host_phase_v1(state, host.name) == "allocating": continue
+        val pool = fleet_find_pool_v1(set, state.get(fleet_host_key_v1(host.name, "pool"))).unwrap()
+        val listing = fleet_target_listing_v1(pool)?
+        if fleet_target_present_v1(listing, iqn): continue
+        var luns: [FleetLunV1] = []
+        for key in state.keys_under(fleet_host_key_v1(host.name, "lun.")):
+            val row = state.get(key).split("|")
+            luns.push(FleetLunV1(lun: (key.split("lun.")[1].to_int() ?? 0), image: row[0], digest: row[1], writable: row[2] == "rw", backing: row[3]))
+        val plan = FleetBootPlanV1(host: host.name, address: host.address, profile: "", mode: "", epoch: 0, generation: 0, nonce: "", pool: pool.name,
+            iqn: iqn, initiator: state.get(fleet_host_key_v1(host.name, "initiator")), os_image: "", kernel: "", initrd: "", cmdline: "", luns: luns,
+            local_games: [], local_disk: "", pins: [], notes: [])
+        fleet_export_v1(pool, plan, state.number(fleet_host_key_v1(host.name, "tid")))?
+        restored.push(host.name)
+    Ok(restored)
+
+# A document change may not pull hardware or storage out from under a host
+# that still holds a volume.
+pub fn fleet_apply_conflict_v1(state: FleetStateV1, before: FleetSetV1, after: FleetSetV1) -> text:
+    for host in before.hosts:
+        if state.get(fleet_host_key_v1(host.name, "iqn")) == "": continue
+        val kept = fleet_find_host_v1(after, host.name)
+        if kept.is_none(): return "host-in-use: " + host.name
+        if kept.unwrap().address != host.address or kept.unwrap().macs.join(",") != host.macs.join(","): return "host-identity-in-use: " + host.name
+        val pool_name = state.get(fleet_host_key_v1(host.name, "pool"))
+        val old_pool = fleet_find_pool_v1(before, pool_name)
+        val new_pool = fleet_find_pool_v1(after, pool_name)
+        if new_pool.is_none(): return "pool-in-use: " + pool_name
+        if (old_pool.unwrap().portal_host != new_pool.unwrap().portal_host or old_pool.unwrap().portal_port != new_pool.unwrap().portal_port or
+                old_pool.unwrap().iqn_prefix != new_pool.unwrap().iqn_prefix): return "pool-in-use: " + pool_name
+    ""

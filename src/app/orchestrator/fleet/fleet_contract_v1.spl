@@ -1,0 +1,434 @@
+# Strict fleet documents: network boot profiles, hosts, iSCSI pools and image
+# releases. Administrative intent only: decoding enrolls no host, proves no
+# disk, and authorizes no write.
+use std.common.sdn.value.{SdnValue, SdnSpan}
+use std.common.contracts.orchestration.resource_v1.{ObjectMetaV1, RejectionV1,
+    ORCHESTRATION_API_VERSION_V1, parse_resource_document, decode_resource_envelope,
+    decode_meta, as_dict, as_array, as_int, as_text, require, only_known, reject, parse_memory_bytes}
+
+pub const FLEET_MODES_V1 = ["local_ssd", "local_os_virtual_games", "diskless", "diskless_local_games", "recovery"]
+pub const FLEET_LOCAL_STORAGE_V1 = ["forbidden", "optional", "required"]
+pub const FLEET_DISK_ROLES_V1 = ["unassigned", "local_os", "managed_game_library", "session_scratch", "disposable_content_cache"]
+pub const FLEET_POWER_PROVIDERS_V1 = ["amt", "dash", "redfish", "ipmi", "ssh", "wol", "manual"]
+pub const FLEET_POWER_ACTIONS_V1 = ["observe", "on", "graceful_off", "graceful_restart", "boot_once_network", "force_off"]
+
+pub struct FleetBootProfileV1:
+    name: text
+    mode: text
+    os_image: text
+    game_images: [text]
+    local_storage: text
+    pool: text
+    fallback: text
+
+pub struct FleetPoolV1:
+    name: text
+    portal_host: text
+    portal_port: i64
+    iqn_prefix: text
+    clone_mode: text
+    min_free_bytes: i64
+    admin_tool: text
+
+pub struct FleetDiskV1:
+    stable_id: text
+    capacity_bytes: i64
+    role: text
+
+pub struct FleetPowerV1:
+    provider: text
+    endpoint: text
+    credential_ref: text
+    actions: [text]
+
+pub struct FleetHostV1:
+    name: text
+    canary: bool
+    asset_id: text
+    macs: [text]
+    address: text
+    profile: text
+    agent_key_file: text
+    disks: [FleetDiskV1]
+    power: [FleetPowerV1]
+
+pub struct FleetBootServiceV1:
+    name: text
+    interface_name: text
+    subnet: text
+    dhcp_mode: text
+    dhcp_range: text
+    script_url: text
+    artifact_url: text
+    first_stage: text
+
+pub struct FleetSetV1:
+    boot: FleetBootServiceV1
+    pools: [FleetPoolV1]
+    profiles: [FleetBootProfileV1]
+    hosts: [FleetHostV1]
+
+pub struct FleetImagePartV1:
+    role: text
+    path: text
+    sha256: text
+
+pub struct FleetImageReleaseV1:
+    name: text
+    kind: text
+    write: text
+    source: text
+    license_ref: text
+    cmdline: text
+    parts: [FleetImagePartV1]
+
+fn fleet_chars_v1(value: text, allowed: text) -> bool:
+    for ch in value:
+        if not allowed.contains(ch): return false
+    true
+
+# Names become path components, iqn suffixes, URL segments and argv words, so
+# the alphabet is closed: no separator, no leading dot or dash.
+pub fn fleet_name_valid_v1(value: text) -> bool:
+    if value.len() == 0 or value.len() > 63: return false
+    if value.starts_with("-") or value.starts_with(".") or value.contains(".."): return false
+    fleet_chars_v1(value, "abcdefghijklmnopqrstuvwxyz0123456789-.")
+
+pub fn fleet_digest_valid_v1(value: text) -> bool:
+    value.len() == 64 and fleet_chars_v1(value, "0123456789abcdef")
+
+pub fn fleet_mac_normal_v1(value: text) -> Result<text, text>:
+    val lower = value.to_lower().replace("-", ":")
+    val parts = lower.split(":")
+    if parts.len() != 6: return Err("mac-invalid")
+    for part in parts:
+        if part.len() != 2 or not fleet_chars_v1(part, "0123456789abcdef"): return Err("mac-invalid")
+    Ok(lower)
+
+fn fleet_ipv4_v1(value: text) -> bool:
+    val parts = value.split(".")
+    if parts.len() != 4: return false
+    for part in parts:
+        if part.len() == 0 or part.len() > 3 or not fleet_chars_v1(part, "0123456789"): return false
+        if (part.to_int() ?? 0) > 255: return false
+    true
+
+# One printable word: no whitespace, quotes or control bytes. Such values reach
+# dnsmasq and iPXE scripts, where a newline or space would start a new directive.
+fn fleet_word_v1(value: text, maximum: i64) -> bool:
+    (value.len() > 0 and value.len() <= maximum and
+        fleet_chars_v1(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~:/@%+,="))
+
+fn fleet_text_v1(fields: Dict<text, SdnValue>, key: text, path: text, spans: Dict<text, SdnSpan>) -> Result<text, RejectionV1>:
+    val value = as_text(require(fields, key, path, spans)?, path + "." + key, spans)?
+    if not fleet_word_v1(value, 1024):
+        return Err(reject("fleet_text", path + "." + key, "expected one printable word", spans))
+    Ok(value)
+
+fn fleet_name_v1(fields: Dict<text, SdnValue>, key: text, path: text, spans: Dict<text, SdnSpan>) -> Result<text, RejectionV1>:
+    val value = fleet_text_v1(fields, key, path, spans)?
+    if not fleet_name_valid_v1(value):
+        return Err(reject("fleet_name", path + "." + key, "expected 1..63 of a-z 0-9 - .", spans))
+    Ok(value)
+
+fn fleet_choice_v1(fields: Dict<text, SdnValue>, key: text, path: text, choices: [text], spans: Dict<text, SdnSpan>) -> Result<text, RejectionV1>:
+    val value = fleet_text_v1(fields, key, path, spans)?
+    if not choices.contains(value):
+        return Err(reject("fleet_choice", path + "." + key, "expected one of " + choices.join(", "), spans))
+    Ok(value)
+
+fn fleet_words_v1(fields: Dict<text, SdnValue>, key: text, path: text, spans: Dict<text, SdnSpan>) -> Result<[text], RejectionV1>:
+    var out: [text] = []
+    if not fields.contains_key(key): return Ok(out)
+    val items = as_array(fields[key], path + "." + key, spans)?
+    for item in items:
+        val word = as_text(item, path + "." + key, spans)?
+        if not fleet_word_v1(word, 1024) or out.contains(word):
+            return Err(reject("fleet_text", path + "." + key, "expected distinct printable words", spans))
+        out.push(word)
+    Ok(out)
+
+fn fleet_port_v1(fields: Dict<text, SdnValue>, key: text, path: text, spans: Dict<text, SdnSpan>) -> Result<i64, RejectionV1>:
+    val port = as_int(require(fields, key, path, spans)?, path + "." + key, spans)?
+    if port < 1 or port > 65535: return Err(reject("fleet_port", path + "." + key, "expected 1..65535", spans))
+    Ok(port)
+
+fn fleet_absolute_v1(value: text, path: text, spans: Dict<text, SdnSpan>) -> Result<text, RejectionV1>:
+    if not value.starts_with("/") or value.contains("/../") or value.ends_with("/.."):
+        return Err(reject("fleet_path", path, "expected an absolute path without ..", spans))
+    Ok(value)
+
+fn fleet_boot_service_v1(meta: ObjectMetaV1, fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<FleetBootServiceV1, RejectionV1>:
+    only_known(fields, ["interface", "subnet", "dhcpMode", "dhcpRange", "scriptUrl", "artifactUrl", "firstStage"], path, spans)?
+    val mode = fleet_choice_v1(fields, "dhcpMode", path, ["proxy", "authoritative"], spans)?
+    val subnet = fleet_text_v1(fields, "subnet", path, spans)?
+    if not fleet_ipv4_v1(subnet): return Err(reject("fleet_address", path + ".subnet", "expected an IPv4 network address", spans))
+    var range = ""
+    if mode == "authoritative": range = fleet_text_v1(fields, "dhcpRange", path, spans)?
+    elif fields.contains_key("dhcpRange"):
+        return Err(reject("fleet_dhcp", path + ".dhcpRange", "proxy mode leases no addresses", spans))
+    val script = fleet_text_v1(fields, "scriptUrl", path, spans)?
+    val artifact = fleet_text_v1(fields, "artifactUrl", path, spans)?
+    for url in [script, artifact]:
+        if (not url.starts_with("http://") and not url.starts_with("https://")) or url.ends_with("/"):
+            return Err(reject("fleet_url", path, "expected an http(s) URL without a trailing slash", spans))
+    Ok(FleetBootServiceV1(name: meta.name, interface_name: fleet_text_v1(fields, "interface", path, spans)?,
+        subnet: subnet, dhcp_mode: mode, dhcp_range: range, script_url: script, artifact_url: artifact,
+        first_stage: fleet_text_v1(fields, "firstStage", path, spans)?))
+
+fn fleet_pool_v1(meta: ObjectMetaV1, fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<FleetPoolV1, RejectionV1>:
+    only_known(fields, ["backend", "portalHost", "portalPort", "iqnPrefix", "cloneMode", "minFree", "adminTool"], path, spans)?
+    fleet_choice_v1(fields, "backend", path, ["tgt"], spans)?
+    val host = fleet_text_v1(fields, "portalHost", path, spans)?
+    if not fleet_ipv4_v1(host): return Err(reject("fleet_address", path + ".portalHost", "expected an IPv4 address", spans))
+    val prefix = fleet_text_v1(fields, "iqnPrefix", path, spans)?
+    if not prefix.starts_with("iqn.") or prefix.contains(":") or not fleet_name_valid_v1(prefix):
+        return Err(reject("fleet_iqn", path + ".iqnPrefix", "expected iqn.YYYY-MM.reversed.domain", spans))
+    val free_text = fleet_text_v1(fields, "minFree", path, spans)?
+    val free = parse_memory_bytes(free_text)
+    if free < 0: return Err(reject("quantity", path + ".minFree", "expected a byte quantity", spans))
+    val tool = fleet_text_v1(fields, "adminTool", path, spans)?
+    Ok(FleetPoolV1(name: meta.name, portal_host: host, portal_port: fleet_port_v1(fields, "portalPort", path, spans)?,
+        iqn_prefix: prefix, clone_mode: fleet_choice_v1(fields, "cloneMode", path, ["reflink", "copy"], spans)?,
+        min_free_bytes: free, admin_tool: fleet_absolute_v1(tool, path + ".adminTool", spans)?))
+
+pub fn fleet_mode_needs_pool_v1(mode: text) -> bool:
+    ["local_os_virtual_games", "diskless", "diskless_local_games"].contains(mode)
+
+fn fleet_profile_v1(meta: ObjectMetaV1, fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<FleetBootProfileV1, RejectionV1>:
+    only_known(fields, ["mode", "osImageRef", "gameImageRefs", "localStorage", "storagePoolRef", "fallbackProfileRef"], path, spans)?
+    val mode = fleet_choice_v1(fields, "mode", path, FLEET_MODES_V1, spans)?
+    val storage = fleet_choice_v1(fields, "localStorage", path, FLEET_LOCAL_STORAGE_V1, spans)?
+    if mode == "diskless" and storage != "forbidden":
+        return Err(reject("fleet_storage", path + ".localStorage", "diskless forbids local storage; use diskless_local_games", spans))
+    if ["local_ssd", "local_os_virtual_games"].contains(mode) and storage != "required":
+        return Err(reject("fleet_storage", path + ".localStorage", "a local OS requires local storage", spans))
+    if mode == "diskless_local_games" and storage == "forbidden":
+        return Err(reject("fleet_storage", path + ".localStorage", "diskless_local_games needs optional or required", spans))
+    var pool = ""
+    if fields.contains_key("storagePoolRef"): pool = fleet_name_v1(fields, "storagePoolRef", path, spans)?
+    if fleet_mode_needs_pool_v1(mode) and pool == "":
+        return Err(reject("missing_field", path + ".storagePoolRef", mode + " needs a storage pool", spans))
+    var fallback = ""
+    if fields.contains_key("fallbackProfileRef"): fallback = fleet_name_v1(fields, "fallbackProfileRef", path, spans)?
+    Ok(FleetBootProfileV1(name: meta.name, mode: mode, os_image: fleet_name_v1(fields, "osImageRef", path, spans)?,
+        game_images: fleet_words_v1(fields, "gameImageRefs", path, spans)?, local_storage: storage, pool: pool, fallback: fallback))
+
+fn fleet_disks_v1(fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<[FleetDiskV1], RejectionV1>:
+    var disks: [FleetDiskV1] = []
+    if not fields.contains_key("disks"): return Ok(disks)
+    var seen: [text] = []
+    val items = as_array(fields["disks"], path + ".disks", spans)?
+    var index = 0
+    for item in items:
+        val at = path + ".disks." + index.to_text()
+        val disk = as_dict(item, at, spans)?
+        only_known(disk, ["stableId", "capacity", "role"], at, spans)?
+        val id = fleet_text_v1(disk, "stableId", at, spans)?
+        # Ordinals and drive letters move between boots; only a serial/WWN/NVMe id names a disk.
+        if id.len() < 6 or id.starts_with("/dev/") or id.ends_with(":"):
+            return Err(reject("fleet_disk_id", at + ".stableId", "expected a serial, WWN or NVMe id, not a device path or letter", spans))
+        if seen.contains(id): return Err(reject("fleet_disk_id", at + ".stableId", "duplicate disk id", spans))
+        seen.push(id)
+        val size_text = fleet_text_v1(disk, "capacity", at, spans)?
+        val size = parse_memory_bytes(size_text)
+        if size <= 0: return Err(reject("quantity", at + ".capacity", "expected a positive byte quantity", spans))
+        disks.push(FleetDiskV1(stable_id: id, capacity_bytes: size, role: fleet_choice_v1(disk, "role", at, FLEET_DISK_ROLES_V1, spans)?))
+        index = index + 1
+    Ok(disks)
+
+# What each kind of controller can do at all. A host still has to list the
+# actions qualified on its exact board and firmware.
+pub fn fleet_power_provider_actions_v1(provider: text) -> [text]:
+    if provider == "redfish": return FLEET_POWER_ACTIONS_V1
+    if provider == "amt" or provider == "dash": return ["observe", "on", "graceful_off", "graceful_restart", "force_off"]
+    if provider == "ipmi": return ["observe", "on", "graceful_off", "force_off", "boot_once_network"]
+    if provider == "ssh": return ["graceful_off"]
+    if provider == "wol": return ["on"]
+    []
+
+fn fleet_power_list_v1(fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<[FleetPowerV1], RejectionV1>:
+    var out: [FleetPowerV1] = []
+    if not fields.contains_key("power"): return Ok(out)
+    val items = as_array(fields["power"], path + ".power", spans)?
+    var index = 0
+    for item in items:
+        val at = path + ".power." + index.to_text()
+        val entry = as_dict(item, at, spans)?
+        only_known(entry, ["provider", "endpoint", "credentialRef", "actions"], at, spans)?
+        val provider = fleet_choice_v1(entry, "provider", at, FLEET_POWER_PROVIDERS_V1, spans)?
+        val actions = fleet_words_v1(entry, "actions", at, spans)?
+        for action in actions:
+            if not fleet_power_provider_actions_v1(provider).contains(action):
+                return Err(reject("fleet_power_action", at + ".actions", provider + " cannot " + action, spans))
+        var endpoint = ""
+        var credential = ""
+        if provider != "wol" and provider != "manual":
+            endpoint = fleet_text_v1(entry, "endpoint", at, spans)?
+            if endpoint.starts_with("-"): return Err(reject("fleet_text", at + ".endpoint", "endpoint may not start with -", spans))
+            if ["amt", "dash", "redfish"].contains(provider) and not endpoint.starts_with("https://"):
+                return Err(reject("fleet_url", at + ".endpoint", provider + " needs an https endpoint", spans))
+            credential = fleet_text_v1(entry, "credentialRef", at, spans)?
+            if not credential.starts_with("file:/"):
+                return Err(reject("fleet_credential", at + ".credentialRef", "expected file:/absolute/path, never a secret", spans))
+        out.push(FleetPowerV1(provider: provider, endpoint: endpoint, credential_ref: credential, actions: actions))
+        index = index + 1
+    Ok(out)
+
+fn fleet_host_v1(meta: ObjectMetaV1, fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<FleetHostV1, RejectionV1>:
+    only_known(fields, ["assetId", "macs", "address", "profileRef", "agentKeyFile", "canary", "disks", "power"], path, spans)?
+    var macs: [text] = []
+    val raw = fleet_words_v1(fields, "macs", path, spans)?
+    for item in raw:
+        val mac = fleet_mac_normal_v1(item)
+        if mac.is_err(): return Err(reject("fleet_mac", path + ".macs", "expected aa:bb:cc:dd:ee:ff", spans))
+        macs.push(mac.unwrap())
+    if macs.len() == 0: return Err(reject("missing_field", path + ".macs", "a network boot host needs a MAC", spans))
+    val address = fleet_text_v1(fields, "address", path, spans)?
+    if not fleet_ipv4_v1(address): return Err(reject("fleet_address", path + ".address", "expected an IPv4 address", spans))
+    var canary = false
+    if fields.contains_key("canary"):
+        match fields["canary"]:
+            case SdnValue.Bool(flag): canary = flag
+            case _: return Err(reject("type", path + ".canary", "expected a boolean", spans))
+    val key = fleet_text_v1(fields, "agentKeyFile", path, spans)?
+    Ok(FleetHostV1(name: meta.name, canary: canary, asset_id: fleet_text_v1(fields, "assetId", path, spans)?, macs: macs,
+        address: address, profile: fleet_name_v1(fields, "profileRef", path, spans)?,
+        agent_key_file: fleet_absolute_v1(key, path + ".agentKeyFile", spans)?,
+        disks: fleet_disks_v1(fields, path, spans)?, power: fleet_power_list_v1(fields, path, spans)?))
+
+fn fleet_error_v1(kind: text, message: text) -> RejectionV1:
+    RejectionV1(kind: kind, path: "spec.items", message: message, line: 0, col: 0)
+
+pub fn fleet_find_pool_v1(set: FleetSetV1, name: text) -> FleetPoolV1?:
+    for pool in set.pools:
+        if pool.name == name: return Some(pool)
+    None
+
+pub fn fleet_find_profile_v1(set: FleetSetV1, name: text) -> FleetBootProfileV1?:
+    for profile in set.profiles:
+        if profile.name == name: return Some(profile)
+    None
+
+pub fn fleet_find_host_v1(set: FleetSetV1, name: text) -> FleetHostV1?:
+    for host in set.hosts:
+        if host.name == name: return Some(host)
+    None
+
+# References and hardware identities are checked over the whole set, so a
+# typo or a cloned MAC is refused before any host can be prepared from it.
+fn fleet_check_references_v1(set: FleetSetV1) -> Result<(), RejectionV1>:
+    var names: [text] = []
+    for pool in set.pools: names.push("pool/" + pool.name)
+    for profile in set.profiles: names.push("profile/" + profile.name)
+    for host in set.hosts: names.push("host/" + host.name)
+    var seen: [text] = []
+    for name in names:
+        if seen.contains(name): return Err(fleet_error_v1("fleet_duplicate", "duplicate " + name))
+        seen.push(name)
+    for profile in set.profiles:
+        if profile.pool != "" and fleet_find_pool_v1(set, profile.pool).is_none():
+            return Err(fleet_error_v1("fleet_reference", "profile " + profile.name + " names unknown pool " + profile.pool))
+        if profile.fallback != "":
+            val target = fleet_find_profile_v1(set, profile.fallback)
+            if target.is_none() or profile.fallback == profile.name:
+                return Err(fleet_error_v1("fleet_reference", "profile " + profile.name + " names an unusable fallback"))
+            # One hop: a fallback is a prequalified profile, not a search path.
+            if target.unwrap().fallback != "":
+                return Err(fleet_error_v1("fleet_reference", "fallback " + profile.fallback + " may not have its own fallback"))
+    var identities: [text] = []
+    for host in set.hosts:
+        if fleet_find_profile_v1(set, host.profile).is_none():
+            return Err(fleet_error_v1("fleet_reference", "host " + host.name + " names unknown profile " + host.profile))
+        var own: [text] = ["asset " + host.asset_id, "address " + host.address, "agent key " + host.agent_key_file]
+        for mac in host.macs: own.push("mac " + mac)
+        for disk in host.disks: own.push("disk " + disk.stable_id)
+        for identity in own:
+            if identities.contains(identity): return Err(fleet_error_v1("fleet_identity", identity + " belongs to more than one host"))
+            identities.push(identity)
+    Ok(())
+
+pub fn decode_fleet_set_v1(source: text) -> Result<FleetSetV1, RejectionV1>:
+    if source.byte_len() > 1048576: return Err(fleet_error_v1("fleet_limit", "fleet document exceeds 1 MiB"))
+    val parsed = parse_resource_document(source)?
+    val spans = parsed.1
+    val top = decode_resource_envelope(parsed.0, spans, "", ORCHESTRATION_API_VERSION_V1)?
+    val kind = as_text(require(top, "kind", "document", spans)?, "kind", spans)?
+    if kind != "FleetSet": return Err(reject("unsupported_kind", "kind", "expected FleetSet", spans))
+    decode_meta(require(top, "metadata", "document", spans)?, "metadata", spans)?
+    val spec = as_dict(require(top, "spec", "document", spans)?, "spec", spans)?
+    only_known(spec, ["items"], "spec", spans)?
+    val items = as_array(require(spec, "items", "spec", spans)?, "spec.items", spans)?
+    if items.len() > 1024: return Err(fleet_error_v1("fleet_limit", "fleet holds more than 1024 items"))
+    var boots: [FleetBootServiceV1] = []
+    var pools: [FleetPoolV1] = []
+    var profiles: [FleetBootProfileV1] = []
+    var hosts: [FleetHostV1] = []
+    var index = 0
+    for item in items:
+        val at = "spec.items." + index.to_text()
+        val fields = as_dict(item, at, spans)?
+        only_known(fields, ["kind", "metadata", "spec"], at, spans)?
+        val item_kind = as_text(require(fields, "kind", at, spans)?, at + ".kind", spans)?
+        val meta = decode_meta(require(fields, "metadata", at, spans)?, at + ".metadata", spans)?
+        if not fleet_name_valid_v1(meta.name):
+            return Err(reject("fleet_name", at + ".metadata.name", "expected 1..63 of a-z 0-9 - .", spans))
+        val body = as_dict(require(fields, "spec", at, spans)?, at + ".spec", spans)?
+        if item_kind == "BootService": boots.push(fleet_boot_service_v1(meta, body, at + ".spec", spans)?)
+        elif item_kind == "StoragePool": pools.push(fleet_pool_v1(meta, body, at + ".spec", spans)?)
+        elif item_kind == "BootProfile": profiles.push(fleet_profile_v1(meta, body, at + ".spec", spans)?)
+        elif item_kind == "FleetHost": hosts.push(fleet_host_v1(meta, body, at + ".spec", spans)?)
+        else: return Err(reject("unsupported_kind", at + ".kind", "unsupported fleet kind '" + item_kind + "'", spans))
+        index = index + 1
+    if boots.len() != 1: return Err(fleet_error_v1("fleet_boot_service", "expected exactly one BootService"))
+    val set = FleetSetV1(boot: boots[0], pools: pools, profiles: profiles, hosts: hosts)
+    fleet_check_references_v1(set)?
+    Ok(set)
+
+pub fn decode_fleet_image_v1(source: text) -> Result<FleetImageReleaseV1, RejectionV1>:
+    val parsed = parse_resource_document(source)?
+    val spans = parsed.1
+    val top = decode_resource_envelope(parsed.0, spans, "", ORCHESTRATION_API_VERSION_V1)?
+    val kind = as_text(require(top, "kind", "document", spans)?, "kind", spans)?
+    if kind != "ImageRelease": return Err(reject("unsupported_kind", "kind", "expected ImageRelease", spans))
+    val meta = decode_meta(require(top, "metadata", "document", spans)?, "metadata", spans)?
+    if not fleet_name_valid_v1(meta.name) or meta.name.contains("."):
+        return Err(reject("fleet_name", "metadata.name", "expected 1..63 of a-z 0-9 -", spans))
+    val spec = as_dict(require(top, "spec", "document", spans)?, "spec", spans)?
+    only_known(spec, ["kind", "write", "source", "licenseRef", "cmdline", "parts"], "spec", spans)?
+    val image_kind = fleet_choice_v1(spec, "kind", "spec", ["os", "game", "recovery"], spans)?
+    val write = fleet_choice_v1(spec, "write", "spec", ["read_only", "private"], spans)?
+    if image_kind == "os" and write != "private":
+        return Err(reject("fleet_image", "spec.write", "an OS image is always cloned per host", spans))
+    var cmdline = ""
+    if spec.contains_key("cmdline"):
+        cmdline = as_text(spec["cmdline"], "spec.cmdline", spans)?
+        for word in cmdline.split(" "):
+            # simple.* carries the lease identity and is written by the planner only.
+            if not fleet_word_v1(word, 256) or word.starts_with("simple."):
+                return Err(reject("fleet_image", "spec.cmdline", "expected single-spaced kernel words outside simple.*", spans))
+    var parts: [FleetImagePartV1] = []
+    var roles: [text] = []
+    val items = as_array(require(spec, "parts", "spec", spans)?, "spec.parts", spans)?
+    for item in items:
+        val fields = as_dict(item, "spec.parts", spans)?
+        only_known(fields, ["role", "path", "sha256"], "spec.parts", spans)?
+        val role = fleet_choice_v1(fields, "role", "spec.parts", ["kernel", "initrd", "disk"], spans)?
+        val digest = fleet_text_v1(fields, "sha256", "spec.parts", spans)?
+        if not fleet_digest_valid_v1(digest): return Err(reject("fleet_digest", "spec.parts", "expected a lowercase sha256", spans))
+        if roles.contains(role): return Err(reject("fleet_image", "spec.parts", "duplicate " + role + " part", spans))
+        roles.push(role)
+        val file = fleet_text_v1(fields, "path", "spec.parts", spans)?
+        parts.push(FleetImagePartV1(role: role, path: fleet_absolute_v1(file, "spec.parts", spans)?, sha256: digest))
+    if roles.contains("kernel") != roles.contains("initrd"):
+        return Err(reject("fleet_image", "spec.parts", "kernel and initrd come together", spans))
+    if image_kind == "game" and (roles.len() != 1 or roles[0] != "disk"):
+        return Err(reject("fleet_image", "spec.parts", "a game image is one disk part", spans))
+    if image_kind == "recovery" and not roles.contains("kernel"):
+        return Err(reject("fleet_image", "spec.parts", "a recovery image boots from RAM and needs kernel and initrd", spans))
+    if image_kind == "os" and not roles.contains("disk"):
+        return Err(reject("fleet_image", "spec.parts", "an OS image needs a disk part", spans))
+    val origin = fleet_text_v1(spec, "source", "spec", spans)?
+    val license = fleet_text_v1(spec, "licenseRef", "spec", spans)?
+    Ok(FleetImageReleaseV1(name: meta.name, kind: image_kind, write: write, source: origin, license_ref: license,
+        cmdline: cmdline, parts: parts))

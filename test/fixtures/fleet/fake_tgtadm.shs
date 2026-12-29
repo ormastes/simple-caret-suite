@@ -1,0 +1,16 @@
+#!/bin/sh
+# Stand-in for tgtadm: keeps "Target <tid>: <iqn>" lines in a file beside it.
+# It proves call order and readback handling only, not iSCSI.
+db="$(dirname "$0")/targets"; touch "$db"; echo "$*" >> "$db.log"
+op= tid= name= mode=
+while [ $# -gt 0 ]; do
+  case "$1" in --op) op=$2; shift;; --tid) tid=$2; shift;; --targetname) name=$2; shift;; --mode) mode=$2; shift;; esac
+  shift
+done
+[ -e "$db.fail-$op" ] && { echo "tgtadm: induced $op failure" >&2; exit 1; }
+case "$op-$mode" in
+  new-target) grep -q "^Target $tid:" "$db" && exit 22; echo "Target $tid: $name" >> "$db";;
+  delete-target) [ -e "$db.stuck" ] || { grep -v "^Target $tid:" "$db" > "$db.n"; mv "$db.n" "$db"; };;
+  show-target) cat "$db";;
+esac
+exit 0

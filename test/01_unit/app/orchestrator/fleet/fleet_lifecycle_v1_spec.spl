@@ -1,0 +1,265 @@
+"""
+## Purpose and audience
+Shows a site operator how Simple Orchestrator network-boots a seat, maintains
+its images, uses or does without a local SSD, and proves a reset before the
+seat is sold again. Commands run as the real CLI would run them.
+## Operator workflow
+simple-orchestrator fleet-init, fleet-apply, fleet-image-import, fleet-image-promote,
+fleet-prepare, fleet-drain, fleet-reset, fleet-observe.
+## Compatibility and limitations
+The iSCSI daemon here is a stand-in that only records targets, so this proves
+order, identity and state, not block I/O. The QEMU lab check
+scripts/check/check-fleet-netboot-qemu.shs covers firmware, HTTP and iSCSI.
+## Verification guidance and troubleshooting
+A rejected command prints a stable `code`; fleet-status prints the phase and
+the reason a seat is quarantined.
+"""
+# @manual_section: fleet-seat-lifecycle
+use std.spec.{describe, it, expect, step}
+use app.orchestrator.command.orchestrator_command_v1
+use app.orchestrator.fleet.fleet_state_v1.fleet_state_load_v1
+use std.common.crypto.hmac.hmac_sha256
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write}
+use std.nogc_sync_mut.io_runtime.{process_run, file_read_result, file_hash_sha256_or_empty, dir_list_or_empty}
+
+val key_one = "seat-01-test-key-0123456789abcdef-0001"
+val key_two = "seat-02-test-key-0123456789abcdef-0002"
+
+fn read_v1(path: text) -> text:
+    file_read_result(path).unwrap()
+
+fn fleet(args: [text]) -> text:
+    val reply = orchestrator_command_v1(args)
+    reply.exit_code.to_text() + " " + reply.output
+
+fn image_doc(name: text, kind: text, write: text, cmdline: text, parts: [text]) -> text:
+    var out = "apiVersion: orchestration.simple/v1alpha1\nkind: ImageRelease\nmetadata:\n    name: " + name + "\nspec:\n    kind: \"" + kind + "\"\n    write: \"" + write + "\"\n"
+    out = out + "    source: \"lab-fixture\"\n    licenseRef: \"none-test-data\"\n"
+    if cmdline != "": out = out + "    cmdline: \"" + cmdline + "\"\n"
+    out = out + "    parts:\n"
+    for part in parts:
+        val fields = part.split("=")
+        out = out + "        - role: \"" + fields[0] + "\"\n          path: \"" + fields[1] + "\"\n          sha256: \"" + file_hash_sha256_or_empty(fields[1]) + "\"\n"
+    out
+
+fn import_image(root: text, name: text, kind: text, write: text, content: text) -> text:
+    file_atomic_write(root + "/in.kernel", "kernel")
+    file_atomic_write(root + "/in.initrd", "initrd")
+    file_atomic_write(root + "/in.disk", content)
+    var parts: [text] = []
+    if kind != "game": parts = ["kernel=" + root + "/in.kernel", "initrd=" + root + "/in.initrd"]
+    if kind != "recovery": parts.push("disk=" + root + "/in.disk")
+    file_atomic_write(root + "/in.sdn", image_doc(name, kind, write, if kind == "game": "" else: "console=ttyS0 panic=-1", parts))
+    fleet(["fleet-image-import", root, root + "/in.sdn"])
+
+# A venue with three images live and nothing booted yet.
+fn setup_venue() -> text:
+    val made = process_run("mktemp", ["-d", "/dev/shm/fleet-spec-XXXXXX"])
+    val root = made.0.trim()
+    process_run("cp", ["test/fixtures/fleet/fake_tgtadm.shs", root + "/tgtadm"])
+    process_run("chmod", ["0755", root + "/tgtadm"])
+    file_atomic_write(root + "/seat-01.key", key_one + "\n")
+    file_atomic_write(root + "/seat-02.key", key_two + "\n")
+    file_atomic_write(root + "/venue.sdn", read_v1("test/fixtures/fleet/venue.sdn").replace("@ROOT@", root))
+    expect(fleet(["fleet-init", root])).to_contain("0 ")
+    expect(fleet(["fleet-apply", root, root + "/venue.sdn"])).to_contain("applied")
+    expect(import_image(root, "seat-os", "os", "private", "os-one")).to_contain("admitted")
+    expect(import_image(root, "game-a", "game", "read_only", "game-one")).to_contain("admitted")
+    expect(import_image(root, "rescue-ram", "recovery", "read_only", "")).to_contain("admitted")
+    for name in ["seat-os", "game-a", "rescue-ram"]:
+        expect(fleet(["fleet-image-promote", root, name, "1", "active"])).to_contain("active")
+    root
+
+fn done(root: text):
+    process_run("rm", ["-rf", "--", root])
+
+fn field(root: text, host: text, name: text) -> text:
+    fleet_state_load_v1(root).unwrap().get("host/" + host + "/" + name)
+
+fn receipt(root: text, host: text, key: text, state: text, boot: text, disks: text, games: text, residue: text) -> text:
+    val body = ("host=" + host + "\nepoch=" + field(root, host, "epoch") + "\ngeneration=" + field(root, host, "generation") + "\nnonce=" + field(root, host, "nonce") +
+        "\nstate=" + state + "\nboot_id=" + boot + "\nimage=" + field(root, host, "image") + "\ndisks=" + disks + "\ngames=" + games + "\nresidue=" + residue + "\n")
+    body + "hmac=" + hmac_sha256(key, body) + "\n"
+
+fn observe(root: text, source: text) -> text:
+    file_atomic_write(root + "/receipt", source)
+    fleet(["fleet-observe", root, root + "/receipt"])
+
+val boot_a = "aaaaaaaa-0000-4000-8000-000000000001"
+val boot_b = "bbbbbbbb-0000-4000-8000-000000000002"
+val boot_c = "cccccccc-0000-4000-8000-000000000003"
+
+describe "Fleet seat lifecycle":
+
+    it "makes a diskless seat ready only after its own signed boot":
+        # @req REQ-FLEET-BOOT-001
+        val root = setup_venue()
+        step("Prepare seat-01 for lease s-100")
+        val prepared = fleet(["fleet-prepare", root, "seat-01", "s-100", "1", "default", "op-1"])
+        expect(prepared).to_contain("status: preparing,")
+        # @capture(protocol_binary): the rendered iPXE script for the seat MAC
+        step("Read the boot script its firmware will fetch")
+        val script = read_v1(root + "/http/boot/52-54-00-77-00-01.ipxe")
+        expect(script).to_start_with("#!ipxe\n")
+        expect(script).to_contain("simple.iqn=iqn.2026-12.kr.simple.pcbang:seat-01.e1")
+        expect(script).to_contain("|| goto failed")
+        step("Check the target was bound to this seat after its volumes were attached")
+        val log = read_v1(root + "/targets.log")
+        expect(log).to_contain("readonly=1")
+        expect(log).to_contain("--initiator-address 10.77.0.101")
+        expect(log.contains("--initiator-name")).to_equal(false)
+        expect(read_v1(root + "/overlays/seat-01.e1.seat-os")).to_equal("os-one")
+        step("Accept the signed boot receipt")
+        expect(observe(root, receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "0"))).to_contain("status: ready,")
+        done(root)
+
+    it "resets to a new private volume and gives the seat back clean":
+        # @req REQ-FLEET-RESET-001
+        val root = setup_venue()
+        fleet(["fleet-prepare", root, "seat-01", "s-100", "1", "default", "op-1"])
+        observe(root, receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "0"))
+        file_atomic_write(root + "/overlays/seat-01.e1.seat-os", "patron data")
+        step("Refuse to pull the volume from a running patron system")
+        expect(fleet(["fleet-reset", root, "seat-01", "s-100", "1", "op-2"])).to_contain("host-not-drained")
+        step("Drain the seat and take its signed stop notice")
+        expect(fleet(["fleet-drain", root, "seat-01", "s-100", "1"])).to_contain("draining")
+        expect(observe(root, receipt(root, "seat-01", key_one, "stopping", boot_a, "", "", "0"))).to_contain("drained")
+        step("Reset, then check the old target and patron bytes are gone")
+        expect(fleet(["fleet-reset", root, "seat-01", "s-100", "1", "op-2"])).to_contain("resetting")
+        expect(read_v1(root + "/targets").contains("seat-01.e1")).to_equal(false)
+        expect(dir_list_or_empty(root + "/overlays").join(",")).to_equal("seat-01.e2.seat-os")
+        expect(read_v1(root + "/overlays/seat-01.e2.seat-os")).to_equal("os-one")
+        # @capture(protocol_json): the clean verdict and the next lease on the same standby
+        step("Accept the fresh boot and lease the clean standby without another reboot")
+        expect(observe(root, receipt(root, "seat-01", key_one, "booted", boot_b, "", "", "0"))).to_contain("status: clean,")
+        expect(fleet(["fleet-prepare", root, "seat-01", "s-101", "2", "default", "op-3"])).to_contain("status: ready,")
+        done(root)
+
+    it "rejects forged and stale receipts and quarantines honest bad news":
+        # @req REQ-FLEET-RESET-002
+        val root = setup_venue()
+        fleet(["fleet-prepare", root, "seat-01", "s-100", "1", "default", "op-1"])
+        step("Try another seat's key and an edited receipt; nothing moves")
+        expect(observe(root, receipt(root, "seat-01", key_two, "booted", boot_a, "", "", "0"))).to_contain("receipt-unauthentic")
+        val honest = receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "3")
+        expect(observe(root, honest.replace("residue=3", "residue=0"))).to_contain("receipt-unauthentic")
+        expect(field(root, "seat-01", "phase")).to_equal("preparing")
+        # @capture(protocol_json): the quarantine reason staff will see
+        step("Accept the honest receipt that reports patron residue")
+        expect(observe(root, honest)).to_contain("quarantined")
+        expect(field(root, "seat-01", "reason")).to_equal("patron-residue")
+        step("Replay an old-epoch receipt after the repair reset")
+        expect(fleet(["fleet-reset", root, "seat-01", "s-100", "1", "op-2"])).to_contain("resetting")
+        expect(observe(root, honest)).to_contain("receipt-stale")
+        step("Refuse a clean verdict from a machine that never restarted")
+        observe(root, receipt(root, "seat-01", key_one, "booted", boot_b, "", "", "0"))
+        fleet(["fleet-reset", root, "seat-01", "none", "1", "op-3", "--force-fence"])
+        expect(observe(root, receipt(root, "seat-01", key_one, "booted", boot_b, "", "", "0"))).to_contain("quarantined")
+        expect(field(root, "seat-01", "reason")).to_equal("seat-did-not-restart")
+        done(root)
+
+    it "uses an optional local SSD and falls back to network games without it":
+        # @req REQ-FLEET-STORAGE-001
+        val root = setup_venue()
+        step("Prepare seat-02, whose inventory has a game SSD")
+        fleet(["fleet-prepare", root, "seat-02", "s-1", "1", "default", "op-1"])
+        val local = field(root, "seat-02", "local_games")
+        expect(local).to_start_with("game-a@1=")
+        expect(read_v1(root + "/targets.log").contains("readonly=1")).to_equal(false)
+        step("Quarantine the seat when its SSD copy of the game did not verify")
+        expect(observe(root, receipt(root, "seat-02", key_two, "booted", boot_a, "nvme.SN-0002-LIB", "", "0"))).to_contain("quarantined")
+        step("Reset it, and take a good boot")
+        fleet(["fleet-reset", root, "seat-02", "s-1", "1", "op-2"])
+        expect(observe(root, receipt(root, "seat-02", key_two, "booted", boot_b, "nvme.SN-0002-LIB", local, "0"))).to_contain("clean")
+        # @capture(protocol_json): the plan note that explains the slower game source
+        step("Lease it again after the seat reported no SSD: the same game comes from the pool")
+        observe(root, receipt(root, "seat-02", key_two, "booted", boot_c, "none", local, "0"))
+        expect(fleet(["fleet-prepare", root, "seat-02", "s-2", "2", "default", "op-3"])).to_contain("local-game-disk-absent")
+        expect(read_v1(root + "/targets.log")).to_contain("readonly=1")
+        step("Refuse the profile that requires the SSD")
+        fleet(["fleet-reset", root, "seat-02", "s-2", "2", "op-4"])
+        observe(root, receipt(root, "seat-02", key_two, "booted", boot_a, "none", "", "0"))
+        expect(fleet(["fleet-prepare", root, "seat-02", "s-3", "3", "hybrid-strict", "op-5"])).to_contain("local-game-disk-missing")
+        done(root)
+
+    it "keeps one volume writer when a fence cannot be proved":
+        # @req REQ-FLEET-FENCE-001
+        val root = setup_venue()
+        fleet(["fleet-prepare", root, "seat-01", "s-100", "1", "default", "op-1"])
+        observe(root, receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "0"))
+        step("Make the target daemon keep the old target despite a delete")
+        file_atomic_write(root + "/targets.stuck", "")
+        # @capture(protocol_json): the refusal, with the old volume intact
+        step("Check the reset stops before touching the old volume")
+        expect(fleet(["fleet-reset", root, "seat-01", "s-100", "1", "op-2", "--force-fence"])).to_contain("iscsi-fence-unproven")
+        expect(dir_list_or_empty(root + "/overlays").join(",")).to_equal("seat-01.e1.seat-os")
+        step("Retry the same operation once the daemon recovers")
+        process_run("rm", ["--", root + "/targets.stuck"])
+        expect(fleet(["fleet-reset", root, "seat-01", "s-100", "1", "op-2", "--force-fence"])).to_contain("resetting")
+        done(root)
+
+    it "resumes one operation after a crash and rejects a changed intent":
+        # @req REQ-FLEET-OP-001
+        val root = setup_venue()
+        step("Fail the target creation half way through a prepare")
+        file_atomic_write(root + "/targets.fail-bind", "")
+        expect(fleet(["fleet-prepare", root, "seat-01", "s-100", "1", "default", "op-1"])).to_contain("iscsi-target-command-failed")
+        expect(field(root, "seat-01", "phase")).to_equal("allocating")
+        process_run("rm", ["--", root + "/targets.fail-bind"])
+        # @capture(protocol_json): the resumed operation reply
+        step("Repeat the same operation id: the half-made target is fenced and replaced")
+        expect(fleet(["fleet-prepare", root, "seat-01", "s-100", "1", "default", "op-1"])).to_contain("preparing")
+        expect(read_v1(root + "/targets").trim().split("\n").len()).to_equal(1)  # oracle: one seat holds one target
+        expect(dir_list_or_empty(root + "/overlays").join(",")).to_equal("seat-01.e2.seat-os")
+        step("Reuse the id for a different lease, and an old generation")
+        expect(fleet(["fleet-prepare", root, "seat-01", "s-999", "1", "default", "op-1"])).to_contain("operation-intent-changed")
+        expect(fleet(["fleet-prepare", root, "seat-02", "s-1", "0", "default", "op-9"])).to_contain("generation-stale")
+        done(root)
+
+    it "promotes an image only after a canary seat booted it, and rolls back":
+        # @req REQ-FLEET-IMAGE-001
+        val root = setup_venue()
+        step("Import a second OS build; importing the same bytes twice adds nothing")
+        expect(import_image(root, "seat-os", "os", "private", "os-two")).to_contain("revision: \"2\"")
+        expect(import_image(root, "seat-os", "os", "private", "os-two")).to_contain("revision: \"2\"")
+        expect(fleet(["fleet-image-promote", root, "seat-os", "2", "active"])).to_contain("image-canary-evidence-missing")
+        step("Send it to the canary seat only")
+        fleet(["fleet-image-promote", root, "seat-os", "2", "canary"])
+        fleet(["fleet-prepare", root, "seat-01", "s-1", "1", "default", "op-1"])
+        fleet(["fleet-prepare", root, "seat-02", "s-2", "1", "default", "op-2"])
+        expect(field(root, "seat-01", "image")).to_equal("seat-os@2")
+        expect(field(root, "seat-02", "image")).to_equal("seat-os@1")
+        step("Promote after the canary's signed boot")
+        observe(root, receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "0"))
+        expect(fleet(["fleet-image-promote", root, "seat-os", "2", "active"])).to_contain("active")
+        # @capture(protocol_json): rollback reply and the protected revisions
+        step("Roll back, and refuse to retire a revision a seat still runs")
+        expect(fleet(["fleet-image-rollback", root, "seat-os"])).to_contain("revision: \"1\"")
+        expect(fleet(["fleet-image-retire", root, "seat-os", "2"])).to_contain("image-revision-pinned")
+        expect(fleet(["fleet-image-retire", root, "seat-os", "1"])).to_contain("image-revision-in-channel")
+        done(root)
+
+    it "takes a damaged image out of service and boots the declared fallback":
+        # @req REQ-FLEET-IMAGE-002
+        val root = setup_venue()
+        step("Refuse an import whose bytes differ from the release digest")
+        file_atomic_write(root + "/bad.disk", "expected")
+        val doc = image_doc("game-b", "game", "read_only", "", ["disk=" + root + "/bad.disk"])
+        file_atomic_write(root + "/bad.disk", "tampered")
+        file_atomic_write(root + "/bad.sdn", doc)
+        expect(fleet(["fleet-image-import", root, root + "/bad.sdn"])).to_contain("image-digest-mismatch")
+        step("Damage the stored OS object and scan")
+        file_atomic_write(root + "/probe", "os-one")
+        val live = root + "/objects/" + file_hash_sha256_or_empty(root + "/probe")
+        process_run("chmod", ["0644", live])
+        file_atomic_write(live, "bit rot")
+        expect(fleet(["fleet-image-verify", root])).to_contain("seat-os@1")
+        # @capture(protocol_json): the fallback note staff see
+        step("Prepare a seat: it gets the RAM recovery system and says why")
+        val reply = fleet(["fleet-prepare", root, "seat-01", "s-1", "1", "default", "op-1"])
+        expect(reply).to_contain("fallback from diskless")
+        expect(read_v1(root + "/http/boot/52-54-00-77-00-01.ipxe").contains("iscsi")).to_equal(false)
+        step("Collect unreferenced objects without touching live ones")
+        file_atomic_write(root + "/objects/" + "0000000000000000000000000000000000000000000000000000000000000000", "orphan")
+        expect(fleet(["fleet-image-gc", root])).to_contain("removed: \"1\"")
+        done(root)
