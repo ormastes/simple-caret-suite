@@ -28,7 +28,7 @@ build_and_run() { # <spec>...   sets rc and total, output in build/specs.out
     timeout 2700 "$SIMPLE_BIN" compile "$out/main.spl" --format=native -o build/specs > build/specs.log 2>&1 || {
         echo "::error::the specs of $group do not build"
         # Each error once, without the snapshot folder and the prefix that differ.
-        grep -E 'rror' build/specs.log | grep -vE 'bootstrap-error-count|\[WARN\]' |
+        grep -E 'rror' build/specs.log | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
             sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100
         tail -n 5 build/specs.log
         exit 1
