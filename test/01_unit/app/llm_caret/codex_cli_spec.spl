@@ -26,7 +26,7 @@ fn _RB() -> text:
 fn _Q() -> text:
     "\""
 
-fn _unwrap_idx(opt) -> i64:
+fn _unwrap_idx(opt: i64?) -> i64:
     match opt:
         Some(i): return i
         nil: return -1

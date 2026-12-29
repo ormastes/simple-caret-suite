@@ -67,7 +67,7 @@ fn with_u16(image: [u8], offset: i64, value: i64) -> [u8]:
     out
 
 fn damaged_view(image: [u8]) -> StorageReadView:
-    val v = dn_view.?
+    val v = dn_view.unwrap()
     StorageReadView(format: v.format, source_path: v.source_path, image: image,
         page_size: v.page_size, page_count: v.page_count, reserved_bytes: v.reserved_bytes,
         text_encoding: v.text_encoding)

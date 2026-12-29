@@ -33,9 +33,9 @@ val _secret_ready = dense_set_secret(truth_passphrase(truth))
 fn flip_verdicts(session_file: [u8], pages: [i64], offsets: [i64]) -> text:
     # Every (page, offset) flip must be rejected with the authentication code.
     val session = dense_session(session_file)
-    if session == nil:
+    if session.is_none():
         return "no-session"
-    val live = session.?
+    val live = session.unwrap()
     var rejected = ""
     var checked = 0
     for page_no in pages:
@@ -57,7 +57,7 @@ describe "positive controls on the pristine database":
         # @capture(protocol_binary): page 1 decrypted body, header fields at offsets 16..20 and 56..60
         val session = dense_session(file)
         step("Decrypt page 1 and read the header fields back")
-        val live = session.?
+        val live = session.unwrap()
         val body = decode_body(1, page_slice(file, 1), live)
         expect(body.len()).to_equal(tn(truth, "page_size") - tn(truth, "reserved_bytes"))
         expect(body[16].to_i64() * 256 + body[17].to_i64()).to_equal(tn(truth, "page_size"))
@@ -69,7 +69,7 @@ describe "positive controls on the pristine database":
         step("Decrypt the first overflow page named by the ground truth")
         # @capture(protocol_binary): first four plaintext bytes of the first overflow page, big-endian next-page link
         val session = dense_session(file)
-        val live = session.?
+        val live = session.unwrap()
         val overflow = json_value_field(truth, "overflow")
         val first = list_int(overflow, "overflow_chain", 0)
         val second = list_int(overflow, "overflow_chain", 1)
@@ -106,7 +106,7 @@ describe "pages are bound to their position and their database":
         step("Present page 3 as page 2, page 2 as page 3 and page 6 as page 5")
         # @capture(statistics): rejection code for each swapped presentation
         val session = dense_session(file)
-        val live = session.?
+        val live = session.unwrap()
         expect(decode_verdict(2, page_slice(file, 3), live)).to_equal(AUTH_CODE)
         expect(decode_verdict(3, page_slice(file, 2), live)).to_equal(AUTH_CODE)
         expect(decode_verdict(5, page_slice(file, 6), live)).to_equal(AUTH_CODE)
@@ -116,7 +116,7 @@ describe "pages are bound to their position and their database":
         step("Present page 2 of the older fixture database under this database's key session")
         # @capture(protocol_binary): page 2 of messenger.sqlcipher4 at the same page number
         val session = dense_session(file)
-        val live = session.?
+        val live = session.unwrap()
         val other = dense_file_bytes("messenger.sqlcipher4")
         expect(other.len() > 8192).to_equal(true)
         expect(decode_verdict(2, page_slice(other, 2), live)).to_equal(AUTH_CODE)
@@ -126,7 +126,7 @@ describe "pages are bound to their position and their database":
         step("Present an empty page, a 4095-byte page and a 4097-byte page")
         # @capture(statistics): rejection code for each malformed page length
         val session = dense_session(file)
-        val live = session.?
+        val live = session.unwrap()
         val whole = page_slice(file, 5)
         var short: [u8] = []
         var longer: [u8] = []
@@ -149,7 +149,7 @@ describe "pages are bound to their position and their database":
         expect(dense_file_sha256("dense_multipage_tamper_first.sqlcipher4")).to_equal(tf(json_value_field(files, "dense_multipage_tamper_first.sqlcipher4"), "sha256"))
         expect(dense_file_sha256("dense_multipage_tamper_later.sqlcipher4")).to_equal(tf(json_value_field(files, "dense_multipage_tamper_later.sqlcipher4"), "sha256"))
         val session = dense_session(file)
-        val live = session.?
+        val live = session.unwrap()
         val tampered_first = dense_file_bytes("dense_multipage_tamper_first.sqlcipher4")
         val tampered_later = dense_file_bytes("dense_multipage_tamper_later.sqlcipher4")
         expect(decode_verdict(1, page_slice(tampered_first, 1), live)).to_equal(AUTH_CODE)

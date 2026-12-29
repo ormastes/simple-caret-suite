@@ -162,7 +162,7 @@ fn check_send(target: MessengerTarget, room: text, body: text, confirm: SendConf
         return PermissionVerdict.deny(
             POLICY_CONFIRMATION_REQUIRED,
             "sending requires explicit user confirmation (--confirm with a fresh SendConfirmReceipt)")
-    val receipt = confirm.?
+    val receipt = confirm.unwrap()
     if receipt.receipt_id.trim() == "" or receipt.confirmed_by.trim() == "" or receipt.policy_code != POLICY_OK:
         return PermissionVerdict.deny(POLICY_CONFIRMATION_REQUIRED, "confirmation receipt identity or policy is invalid")
     if receipt.target != target.name or receipt.room != room:

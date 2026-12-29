@@ -84,7 +84,7 @@ fn _Q() -> text:
     "\""
 
 # Legacy inline copies (from the pre-merge unit suite) used by the legacy scenarios below
-fn _unwrap_idx(opt) -> i64:
+fn _unwrap_idx(opt: i64?) -> i64:
     match opt:
         Some(i): return i
         nil: return -1

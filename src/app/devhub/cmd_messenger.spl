@@ -123,7 +123,7 @@ pub fn messenger_doctor_json(target: MessengerTarget, source: text, extra_warnin
         adapter_detail = "no adapter available for read_provider '{target.read_provider}'"
         warnings = warnings + ["no adapter registered for read_provider '{target.read_provider}'"]
     else:
-        val port = adapter.?
+        val port = adapter.unwrap()
         if port.unavailable_reason != "":
             adapter_status = MESSENGER_PORT_CAPABILITY_UNAVAILABLE
             adapter_detail = port.unavailable_reason
@@ -133,7 +133,7 @@ pub fn messenger_doctor_json(target: MessengerTarget, source: text, extra_warnin
 
     var schema_fp = ""
     if target.schema.is_some():
-        val profile = target.schema.?
+        val profile = target.schema.unwrap()
         schema_fp = schema_profile_fingerprint(profile)
 
     _lb() + "\"target\":\"{_json_escape(target.name)}\"," +
@@ -301,7 +301,7 @@ fn _doctor_human_lines(target: MessengerTarget, source: text) -> [text]:
     lines = lines + ["  read_provider: {target.read_provider}"]
     lines = lines + ["  read_only: {_bool_json(target_is_read_only(target))}"]
     if target.schema.is_some():
-        val profile = target.schema.?
+        val profile = target.schema.unwrap()
         lines = lines + ["  schema fingerprint: {schema_profile_fingerprint(profile)}"]
     lines + ["  (machine record below)"]
 
@@ -319,9 +319,9 @@ fn _cmd_read(verb: text, args: [text]) -> i64:
 pub fn messenger_read_record(verb: text, args: [text]) -> (i64, text):
     """rooms/messages verb body: (exit code, printed JSON record)."""
     val resolved = resolve_messenger_target(args)
-    if resolved.0 == nil:
+    if resolved.0.is_none():
         return (2, messenger_error_json_for(_extract_flag(args, "--target", ""), verb, 2, resolved.2))
-    val target = resolved.0.?
+    val target = resolved.0.unwrap()
     val result = if verb == "messages":
         val room = _extract_flag(args, "--room", "")
         if room == "":

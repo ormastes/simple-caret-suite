@@ -129,7 +129,7 @@ fn lifecycle_dry_run_json(root: text, domain: text, entity_id: text) -> (text, i
         return ('{"output_version":"devhub/v1","status":"rejected","code":"LIFECYCLE_STORE_INTEGRITY","message":"' + _lifecycle_json(stored.error) + '"}', 1)
     if stored.status != "found":
         return ('{"output_version":"devhub/v1","status":"rejected","code":"DRY_RUN_RECORD_ABSENT","domain":"' + _lifecycle_json(domain) + '","entity_id":"' + _lifecycle_json(entity_id) + '"}', 2)
-    val record = stored.record.?
+    val record = stored.record.unwrap()
     ('{"output_version":"devhub/v1","status":"planned","domain":"' + _lifecycle_json(domain) + '","entity_id":"' + _lifecycle_json(entity_id) + '","record_digest":"' + record.digest + '","field_count":' + record.fields.len().to_text() + ',"mutation":"none","plan":"observe-only projection of the local envelope; no remote binding is applied"}', 0)
 
 fn _lifecycle_flag(args: [text], name: text, fallback: text) -> text:

@@ -118,7 +118,7 @@ enum DbReadOutcome:
 fn _read_table(target: MessengerTarget, format_name: text, table: text) -> DbReadOutcome:
     if target.db.is_none():
         return DbReadOutcome.Failed(MessengerPortResult.config_error("target '{target.name}' has no db block"))
-    val db: MessengerDbConfig = target.db.?
+    val db: MessengerDbConfig = target.db.unwrap()
     if not is_valid_sqlite_identifier(table):
         return DbReadOutcome.Failed(MessengerPortResult.config_error("table name '{table}' rejected by the identifier gate"))
     val secret = if format_name == "sqlcipher4": db.secret_ref else: ""

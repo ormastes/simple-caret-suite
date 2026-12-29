@@ -134,7 +134,7 @@ use std.io_runtime.{env_get, env_set, process_run}
 # JSON helpers (inlined)
 # ============================================================================
 
-fn _unwrap_idx(opt) -> i64:
+fn _unwrap_idx(opt: i64?) -> i64:
     match opt:
         Some(i): return i
         nil: return -1

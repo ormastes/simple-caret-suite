@@ -144,7 +144,7 @@ fn registry_capabilities(ports: [MessengerReadPortV1], provider_kind: text) -> [
     val found = registry_find(ports, provider_kind)
     if found.is_none():
         return []
-    val port = found.?
+    val port = found.unwrap()
     port.capabilities
 
 
