@@ -610,9 +610,20 @@ fn cs_handle_gui_a2ui_event(
         store.sessions[idx] = host
         return Ok((next_d, out.summary))
 
+    if action_name == "caret.session.stop":
+        val out = host.stop_selected_agent(d, "gui_stop_" + now_ms.to_string())
+        # Kept before the redraw, which can fail: the child is already gone.
+        store.sessions[idx] = host
+        val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        store.sessions[idx] = host
+        return Ok((d, out.summary))
+
     if action_name == "caret.send":
         if host.key_bindings.len() == 0:
             val _t0 = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        if host.selected_agent_stopped(d):
+            # The draft is kept, so it can go to the agent once it is relaunched.
+            return Ok((d, "Rejected: session_stopped"))
         val body = if payload != "": _cs_gui_extract_arg(payload, "body") else: host.draft_text("/draft/body")
         val send_ctx = _cs_gui_build_send_context(d, host, now_ms)
         val send_args: [A2uiObjectEntry] = [
