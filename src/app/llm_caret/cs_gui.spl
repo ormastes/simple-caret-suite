@@ -611,7 +611,11 @@ fn cs_handle_gui_a2ui_event(
         return Ok((next_d, out.summary))
 
     if action_name == "caret.session.stop":
-        val out = host.stop_selected_agent(d, "gui_stop_" + now_ms.to_string())
+        # Every stop asks once. Without a payload it means the selected session.
+        if host.key_bindings.len() == 0:
+            val _t0 = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?
+        val stop_key = if payload == "": host.selected_stop_key(d) else: _cs_gui_extract_arg(payload, "key").trim()
+        val out = host.press_stop(d, stop_key, "gui_stop_" + now_ms.to_string(), now_ms)
         # Kept before the redraw, which can fail: the child is already gone.
         store.sessions[idx] = host
         val _tree = host.sync_dashboard(d, views, d.selected >= 0, now_ms)?

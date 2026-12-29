@@ -42,11 +42,13 @@ use std.common.app_interface.query_ir.{
 use std.common.app_interface.runtime.{AppInterfaceRuntime}
 use app.llm_caret.a2ui.cs_commands.{
     caret_schema_select_args,
+    caret_schema_stop_args,
     caret_schema_refresh_args,
     caret_schema_send_args
 }
 
-# Exact 18-row flat SDN screen table from Section 13.5.
+# Flat SDN screen table from Section 13.5, plus the stop control. `/view/stop`
+# has one row while the selected session has a live child, else none.
 pub fn caret_screen_sdn_v1() -> text:
     var lines: [text] = [
         "|id, parent, slot, order, region, repeat, key, expression|",
@@ -67,7 +69,9 @@ pub fn caret_screen_sdn_v1() -> text:
         "composer, root, children, 6, composer, null, null, \"TextField(label=$/draft/target_label, value=$/draft/body, variant=\\\"longText\\\")\"",
         "send, root, children, 7, composer, null, null, \"Button(action=Event(\\\"caret.send\\\", context={draftId: $/draft/id, draftRevision: $/draft/revision, body: $/draft/body}))\"",
         "send_label, send, child, 0, composer, null, null, \"Text(text=\\\"Send\\\")\"",
-        "outcome, root, children, 8, composer, null, null, \"Text(text=$/view/outcome/summary)\""
+        "outcome, root, children, 8, composer, null, null, \"Text(text=$/view/outcome/summary)\"",
+        "stop, root, children, 9, composer, \"/view/stop\", key, \"Button(action=Event(\\\"caret.session.stop\\\", context={key: $key}))\"",
+        "stop_label, stop, child, 0, composer, null, null, \"Text(text=$/view/stop/label)\""
     ]
     lines.join("\n")
 
@@ -179,6 +183,14 @@ pub fn caret_default_authority_policy() -> Result<AuthorityPolicy, text>:
                 payload_release: ReleaseAudience.HumanSurface
             ),
             OperationPolicyRule(
+                operation_id: "caret.session.stop",
+                operations: [AppOpKind.Invoke],
+                regions: ["composer"],
+                requires_activation: true,
+                input_mode: "",
+                payload_release: ReleaseAudience.HumanSurface
+            ),
+            OperationPolicyRule(
                 operation_id: "caret.send",
                 operations: [AppOpKind.Invoke],
                 regions: ["composer"],
@@ -255,6 +267,14 @@ pub fn caret_register_app_interface() -> Result<AppInterfaceRegistry, text>:
         region: "roster",
         arg_fields: caret_schema_refresh_args(),
         requires_user_activation: false,
+        payload_release: ReleaseAudience.HumanSurface
+    ))?
+    reg.register_command(CommandDescriptor(
+        id: "caret.session.stop",
+        op_kind: AppOpKind.Invoke,
+        region: "composer",
+        arg_fields: caret_schema_stop_args(),
+        requires_user_activation: true,
         payload_release: ReleaseAudience.HumanSurface
     ))?
     reg.register_command(CommandDescriptor(

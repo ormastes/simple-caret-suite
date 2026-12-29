@@ -17,7 +17,8 @@ use app.llm_caret.workbench.session_contract.{
     new_session_id
 }
 use app.llm_caret.workbench.roster_order.{roster_order}
-use app.llm_caret.pane_backend.{PaneStopState, pane_stop_child}
+use app.llm_caret.pane_backend.{PaneStopState, pane_child_live, pane_stop_child}
+use std.nogc_async_mut.sosix.host_facade.{sosix_is_running}
 use app.llm_caret.cs_container.{cs_container_spec_is_container}
 use app.io.env_ops.{env_get}
 use std.nogc_sync_mut.io_runtime.{read_file_text, file_exists}
@@ -35,7 +36,7 @@ use std.common.ui.a2ui.types.{
     a2ui_value_as_text
 }
 use std.common.ui.a2ui.catalog.{a2ui_basic_catalog}
-use std.common.ui.a2ui.screen_table.{KeyedCollectionView}
+use std.common.ui.a2ui.screen_table.{KeyedCollectionView, KeyedRowRecord}
 use std.common.ui.a2ui.surface_state.{
     A2uiSurfaceRegistry,
     a2ui_surface_to_ui_tree,
@@ -83,6 +84,20 @@ struct CaretStoppedAgent:
     pane_id: text
     pid: i64
 
+# A second press inside this window confirms a stop. The lower bound keeps a
+# double click from confirming a question the user has not seen.
+const CARET_STOP_CONFIRM_MIN_MS: i64 = 400
+const CARET_STOP_CONFIRM_MAX_MS: i64 = 10000
+
+# The last press of a stop control, and what it told the user.
+struct CaretStopPress:
+    agent_id: text
+    pane_id: text
+    pid: i64
+    at_ms: i64
+    asked: bool
+    notice: text
+
 pub class CaretA2uiHost:
     session_name: text
     principal_id: text
@@ -100,6 +115,7 @@ pub class CaretA2uiHost:
     action_variants: [IdeA2uiHandlerVariant]
     next_grant_seq: i64
     stopped_agents: [CaretStoppedAgent]
+    stop_press: CaretStopPress
 
     static fn create(
         session_name: text,
@@ -160,7 +176,8 @@ pub class CaretA2uiHost:
             handler_variant_label: "v1_standard",
             action_variants: [],
             next_grant_seq: 1,
-            stopped_agents: []
+            stopped_agents: [],
+            stop_press: CaretStopPress(agent_id: "", pane_id: "", pid: 0, at_ms: 0, asked: false, notice: "")
         ))
 
     # Project Caret dashboard + SessionViews through authorized QueryIR into a UITree.
@@ -187,8 +204,16 @@ pub class CaretA2uiHost:
         if not qres.ok:
             return Err("caret_roster_query_failed:" + qres.error_message)
 
-        self.last_collections = [qres.collection]
-        val comps = self.runtime.expand_active_screen([qres.collection], 64)?
+        val stop_at = self.selected_agent_index(d)
+        val stop_label = self.stop_control_label(d, stop_at, now_ms)
+        var stop_view = KeyedCollectionView(path: "/view/stop", order: [], rows: [])
+        if stop_label != "":
+            for kb in self.key_bindings:
+                if kb.session.value == d.agents[stop_at].agent_id:
+                    stop_view = KeyedCollectionView(path: "/view/stop", order: [kb.opaque_key],
+                        rows: [KeyedRowRecord(key: kb.opaque_key, fields: [])])
+        self.last_collections = [qres.collection, stop_view]
+        val comps = self.runtime.expand_active_screen(self.last_collections, 64)?
         self.surface_registry.apply_op(owner, A2uiSurfaceOp.UpdateComponents(
             surface_id: self.surface_id,
             components: comps
@@ -228,6 +253,12 @@ pub class CaretA2uiHost:
         self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/selected/output", A2uiValue.Text(value: preview_txt))?
         self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/outcome/summary", A2uiValue.Text(value: self.last_outcome_summary))?
 
+        self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/stop/label", A2uiValue.Text(value: stop_label))?
+
+        self.surface_registry.apply_op(owner, A2uiSurfaceOp.UpdateDataModel(
+            surface_id: self.surface_id, path: "/view/stop/label",
+            value: A2uiArgPresence.Present(value: A2uiValue.Text(value: stop_label))
+        ))?
         self.surface_registry.apply_op(owner, A2uiSurfaceOp.UpdateDataModel(
             surface_id: self.surface_id, path: "/view/status/summary",
             value: A2uiArgPresence.Present(value: A2uiValue.Text(value: status_txt))
@@ -295,11 +326,15 @@ pub class CaretA2uiHost:
             i = i + 1
         -1
 
-    # Ends the selected agent's child, through the pane that owns it, and
+    # The agent id a stop without a key means, "" when none is selected.
+    fn selected_stop_key(self, d: CsDashboard) -> text:
+        val at = self.selected_agent_index(d)
+        if at >= 0 and at < d.agents.len(): d.agents[at].agent_id else: ""
+
+    # Ends the agent of row `at`'s child, through the pane that owns it, and
     # says so only once the process is gone. It does not go through a handler
     # variant, which could acknowledge a stop that ended nothing.
-    me stop_selected_agent(d: CsDashboard, request_id: text) -> CommandOutcome:
-        val at = self.selected_agent_index(d)
+    me _stop_agent(d: CsDashboard, at: i64, request_id: text) -> CommandOutcome:
         if at < 0:
             return self._stop_outcome(request_id, "no_agent_selected; no process was stopped", "no_agent_selected")
         val agent = d.agents[at]
@@ -319,11 +354,61 @@ pub class CaretA2uiHost:
         self.stopped_agents = kept
         self._stop_outcome(request_id, "Stopped " + agent.agent_id + ": pid " + agent.pid.to_text() + " ended", "")
 
+    # What the stop control of row `at` says; "" hides it, because the session
+    # has no live child to stop.
+    fn stop_control_label(self, d: CsDashboard, at: i64, now_ms: i64) -> text:
+        if at < 0 or at >= d.agents.len():
+            return ""
+        val agent = d.agents[at]
+        if not pane_child_live(d.session, agent.pane_id, agent.pid):
+            return ""
+        if self._stop_asked(agent, now_ms):
+            return "Press again to stop " + agent.agent_id
+        "Stop " + agent.agent_id
+
+    fn _stop_asked(self, agent: CsAgent, now_ms: i64) -> bool:
+        val press = self.stop_press
+        press.asked and press.agent_id == agent.agent_id and press.pane_id == agent.pane_id and
+            press.pid == agent.pid and now_ms >= press.at_ms and now_ms - press.at_ms <= CARET_STOP_CONFIRM_MAX_MS
+
+    # One press of the stop control drawn for `key` (a roster key or an agent
+    # id). The first asks, a second one for the same child stops it.
+    me press_stop(d: CsDashboard, key: text, request_id: text, now_ms: i64) -> CommandOutcome:
+        var agent_id = key
+        for kb in self.key_bindings:
+            if kb.opaque_key == key:
+                agent_id = kb.session.value
+        var at = -1
+        var i = 0
+        while i < d.agents.len():
+            if agent_id != "" and d.agents[i].agent_id == agent_id:
+                at = i
+            i = i + 1
+        if at < 0:
+            return self._stop_agent(d, at, request_id)
+        val agent = d.agents[at]
+        var asked = false
+        var out = self._stop_notice(request_id, agent.agent_id + " is not running, as far as this host can see; no process was stopped", CommandDeliveryState.Acknowledged, "")
+        if agent.pid <= 0 or sosix_is_running(agent.pid):
+            val can_ask = pane_child_live(d.session, agent.pane_id, agent.pid) and not cs_container_spec_is_container(agent.spec)
+            val confirmed = self._stop_asked(agent, now_ms) and now_ms - self.stop_press.at_ms >= CARET_STOP_CONFIRM_MIN_MS
+            asked = can_ask and not confirmed
+            out = if asked: self._stop_notice(request_id, "Press again to stop " + agent.agent_id + " (pid " + agent.pid.to_text() + ")", CommandDeliveryState.Queued, "")
+                else: self._stop_agent(d, at, request_id)
+        self.stop_press = CaretStopPress(agent_id: agent.agent_id, pane_id: agent.pane_id, pid: agent.pid,
+            at_ms: now_ms, asked: asked, notice: out.summary)
+        out
+
     me _stop_outcome(request_id: text, summary: text, error_code: text) -> CommandOutcome:
-        self.last_outcome_summary = if error_code == "": summary else: "Rejected: " + summary
+        if error_code == "":
+            return self._stop_notice(request_id, summary, CommandDeliveryState.Acknowledged, "")
+        self._stop_notice(request_id, "Rejected: " + summary, CommandDeliveryState.Rejected, error_code)
+
+    me _stop_notice(request_id: text, summary: text, delivery: CommandDeliveryState, error_code: text) -> CommandOutcome:
+        self.last_outcome_summary = summary
         CommandOutcome(
             request_id: request_id, command_id: "caret.session.stop",
-            delivery: if error_code == "": CommandDeliveryState.Acknowledged else: CommandDeliveryState.Rejected,
+            delivery: delivery,
             summary: self.last_outcome_summary, error_code: error_code,
             domain_revision: self.runtime.revisions.data_revision
         )
@@ -759,4 +844,4 @@ pub fn caret_extension_mount_into_ide_a2ui_host(
 ) -> Result<i64, text>:
     _caret_mount_ide_surface(Some(ext_host), ide_host, view_id, principal_id, issuer_secret, read_only, now_ms)
 
-export CaretA2uiHost, cs_gui_roster_indices, cs_agent_to_session_view, cs_dashboard_session_views, cs_resolve_ui_mode, caret_ide_default_action_handler, caret_mount_into_ide_a2ui_host, caret_extension_mount_into_ide_a2ui_host
+export CaretA2uiHost, CaretStopPress, CARET_STOP_CONFIRM_MAX_MS, cs_gui_roster_indices, cs_agent_to_session_view, cs_dashboard_session_views, cs_resolve_ui_mode, caret_ide_default_action_handler, caret_mount_into_ide_a2ui_host, caret_extension_mount_into_ide_a2ui_host

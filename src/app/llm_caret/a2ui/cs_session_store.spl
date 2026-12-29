@@ -6,7 +6,8 @@
 
 use app.llm_caret.cs_dashboard_model.{CsDashboard}
 use app.llm_caret.workbench.session_contract.{SessionView}
-use app.llm_caret.a2ui.cs_live_host.{CaretA2uiHost}
+use app.llm_caret.a2ui.cs_live_host.{CaretA2uiHost, CARET_STOP_CONFIRM_MAX_MS}
+use app.llm_caret.pane_backend.{pane_child_live}
 use app.llm_caret.a2ui.cs_app_interface.{caret_screen_sdn_v1, caret_readonly_screen_sdn_v1}
 use std.common.app_interface.contracts.{CommandDeliveryState, CommandOutcome}
 use app.llm_caret.a2ui.cs_commands.{CaretTransportDelivery}
@@ -89,6 +90,22 @@ pub class CaretA2uiSessionStore:
         if idx < 0:
             return None
         Some(self.sessions[idx])
+
+    # The stop control of the agent `d` selects as one line for a terminal: what
+    # the last press said while that is fresh, else the control, else "".
+    pub fn session_stop_hint(self, d: CsDashboard, now_ms: i64) -> text:
+        if d.selected < 0 or d.selected >= d.agents.len():
+            return ""
+        val agent = d.agents[d.selected]
+        match self.session_host(d.session):
+            case Some(host):
+                val press = host.stop_press
+                if press.notice != "" and press.agent_id == agent.agent_id and press.pid == agent.pid and
+                        now_ms >= press.at_ms and now_ms - press.at_ms <= CARET_STOP_CONFIRM_MAX_MS:
+                    return press.notice
+                host.stop_control_label(d, d.selected, now_ms)
+            case None:
+                if pane_child_live(d.session, agent.pane_id, agent.pid): "Stop " + agent.agent_id else: ""
 
     pub fn session_live_enabled(self, session_name: text) -> bool:
         val widx = self._find_watch_index(session_name)
