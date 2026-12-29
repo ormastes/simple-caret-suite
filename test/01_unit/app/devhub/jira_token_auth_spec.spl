@@ -10,7 +10,7 @@ use app.devhub.atlassian_site.{AtlassianSite, jira_rest_root, jira_search_url}
 
 
 fn client_for(deployment: text) -> JiraClient:
-    JiraClient(base_url: "https://jira.corp:8443/jira", email: "", api_token: "pat", curl_path: "curl", deployment: deployment, auth_scheme: "bearer")
+    JiraClient(base_url: "https://jira.corp:8443/jira", email: "", api_token: "pat", curl_path: "curl", deployment: deployment, auth_scheme: "bearer", gateway_url: "", headers: [])
 
 
 describe "jira token auth":

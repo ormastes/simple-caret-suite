@@ -27,7 +27,9 @@ build_and_run() { # <spec>...   sets rc and total, output in build/specs.out
     [ -n "$total" ] || { echo "ERROR: the conversion did not say how many examples it wrote" >&2; exit 1; }
     timeout 2700 "$SIMPLE_BIN" compile "$out/main.spl" --format=native -o build/specs > build/specs.log 2>&1 || {
         echo "::error::the specs of $group do not build"
-        grep -E 'rror' build/specs.log | grep -vE 'bootstrap-error-count|\[WARN\]' | tail -n 40
+        # Each error once, without the snapshot folder and the prefix that differ.
+        grep -E 'rror' build/specs.log | grep -vE 'bootstrap-error-count|\[WARN\]' |
+            sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100
         tail -n 5 build/specs.log
         exit 1
     }

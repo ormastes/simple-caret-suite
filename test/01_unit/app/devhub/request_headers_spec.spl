@@ -9,7 +9,7 @@ use app.devhub.request_headers.{configured_target_headers, validate_configured_h
 describe "configured DevHub target headers":
 
     it "selects Jira and Bitbucket provider header lists":
-        val config = ItfConfig(jira_headers: ["X-Jira: one"], bb_headers: ["X-Bb: two"])
+        val config = ItfConfig(jira_headers: ["X-Jira: one"], bb_headers: ["X-Bb: two"], confluence_url: "", confluence_user: "", confluence_default_space: "", confluence_target: "", confluence_gateway_url: "", confluence_headers: [], jira_url: "", jira_gateway_url: "", jira_acli_path: "", jira_email: "", default_output: "", color_mode: "", editor_override: "", pager_override: "", token_cmds: [], wiki_default_backend: "", tasks_default_backend: "", tasks_jira_done_status: "", git_default_backend: "", bb_workspace: "", bb_repo: "", token_envs: [], jira_deployment: "", jira_auth: "", confluence_deployment: "", confluence_auth: "", bb_url: "", bb_gateway_url: "", bb_deployment: "", bb_project: "", bb_auth: "", bb_user: "")
         match configured_target_headers(config, "jira"):
             Err(message): expect(message).to_equal("")
             Ok(headers): expect(headers[0]).to_equal("X-Jira: one")

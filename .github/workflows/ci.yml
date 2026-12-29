@@ -337,8 +337,10 @@ jobs:
             src/app/cli
             src/app/io
             src/app/mail_server
+            src/app/office
             src/app/release
             src/app/sj
+            src/app/spipe_knowledge_provider
             src/app/ui.electron
             src/app/ui.render
             src/compiler/80.driver/scv
@@ -384,6 +386,7 @@ jobs:
             src/lib
             src/app/editor
             src/app/io
+            src/app/office
             src/app/traceability
             src/app/ui
           persist-credentials: false

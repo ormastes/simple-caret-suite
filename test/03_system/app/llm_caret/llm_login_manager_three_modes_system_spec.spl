@@ -124,6 +124,7 @@ describe "LLM Login Manager — Three Execution & Server Modes":
             status: ObservationStatusV1.Observed,
             observed_at_utc_ms: 1000,
             source: "agy_usage_json",
-            groups: [QuotaGroupV1(name: "g", buckets: [QuotaBucketV1(id: "g-5h", name: "5h", window: "5h", remaining_pct: 55, has_remaining: true, unlimited: false, reset_time_utc: "")])]
+            groups: [QuotaGroupV1(name: "g", buckets: [QuotaBucketV1(id: "g-5h", name: "5h", window: "5h", remaining_pct: 55, has_remaining: true, unlimited: false, reset_time_utc: "")])],
+            unavailable_reason: ""
         )
         expect(usage_observation_allowance_summary_v1(u_obs)).to_equal("g-5h=55%")
