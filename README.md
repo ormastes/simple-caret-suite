@@ -58,15 +58,32 @@ src/app/    llm_caret, scv, orchestrator, devhub, dev_server
 packages/   per-component package manifests
 bin/        launchers
 config/     container and interface configs, examples
-test/       unit, integration, system and smoke specs
+test/       unit, integration, system and smoke specs, and specs_not_in_ci.txt
 tests/      standalone suite check
 doc/        research, plans, specs
 ```
 
 ## Testing
 
+The released compiler has no `test` command and does not build `std.spec`.
+`scripts/native_specs.shs` therefore turns specs into plain modules: each `it`
+becomes a function and each matcher the comparison it stands for. An assertion
+it does not know stops the conversion. CI builds the result with the released
+compiler and runs it.
+
+- Every spec runs unless `test/specs_not_in_ci.txt` lists it with the reason. Many
+  are listed, most of them because they import code this repository does not hold.
+- A job needs exit code 0 and a verdict line that counts every example. CI also
+  builds one spec with a wrong expectation and requires it to fail.
+- The specs of the stop control run on Windows, all others on Linux.
+- An example that calls `pending` or `skip` is printed as `SKIPPED` and counted
+  separately, not as a pass.
+
+With a Simple build that has the `test` command (the interpreter from an
+[ormastes/simple](https://github.com/ormastes/simple) checkout), one spec runs with:
+
 ```bash
-simple test test/01_unit
+simple test test/01_unit/app/dev_server/policy_and_swa_host_spec.spl
 ```
 
 ## Screenshots

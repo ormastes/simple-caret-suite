@@ -6,7 +6,10 @@
 # comparison it stands for. Anything this script does not know stops the
 # conversion: no assertion is ever left out.
 #
-# usage: sh scripts/native_specs.shs <new directory under src> <spec>...
+# Give it a new directory under test/: only there may a module use the private
+# functions a spec tests.
+#
+# usage: sh scripts/native_specs.shs <new directory> <spec>...
 #        sh scripts/native_specs.shs --check <spec>...   only say what converts
 set -eu
 LC_ALL=C; export LC_ALL
@@ -232,9 +235,10 @@ fi
 
 out=$1; shift
 [ $# -gt 0 ] || { echo "ERROR: no specs given" >&2; exit 2; }
-[ ! -e "src/$out" ] || { echo "ERROR: src/$out exists" >&2; exit 2; }
-mkdir -p "src/$out"
-cat > "src/$out/harness.spl" <<'SPL'
+[ ! -e "$out" ] || { echo "ERROR: $out exists" >&2; exit 2; }
+mkdir -p "$out"
+module=$(echo "$out" | tr / .)
+cat > "$out/harness.spl" <<'SPL'
 var examples = 0
 var checks = 0
 var failed = 0
@@ -284,22 +288,22 @@ pub fn native_verdict(expected: i64) -> i64:
 SPL
 calls=""; uses=""; total=0
 for spec in "$@"; do
-    name=$(echo "${spec%.spl}" | tr "/.-" "___")
-    [ ! -e "src/$out/$name.spl" ] || { echo "ERROR: two specs map to $name" >&2; exit 2; }
-    convert "$out" "run_$name" "$spec" > "src/$out/$name.spl"
+    name=$(echo "${spec%_spec.spl}" | tr "/.-" "___")
+    [ ! -e "$out/$name.spl" ] || { echo "ERROR: two specs map to $name" >&2; exit 2; }
+    convert "$module" "run_$name" "$spec" > "$out/$name.spl"
     # Counted in the spec itself, not in what the conversion made of it.
     n=$(grep -cE '^ +(it|slow_it)[ (]' "$spec") || { echo "ERROR: no examples in $spec" >&2; exit 2; }
     total=$((total + n))
     uses="$uses
-use $out.$name.{run_$name}"
+use $module.$name.{run_$name}"
     calls="$calls
     print \"$spec\"
     run_$name()"
 done
-cat > "src/$out/main.spl" <<SPL
-use $out.harness.{native_verdict}$uses
+cat > "$out/main.spl" <<SPL
+use $module.harness.{native_verdict}$uses
 
 fn main() -> i64:$calls
     native_verdict($total)
 SPL
-echo "src/$out/main.spl: $# specs, $total examples"
+echo "$out/main.spl: $# specs, $total examples"

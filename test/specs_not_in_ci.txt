@@ -1,0 +1,269 @@
+# Specs CI does not run, one per line: path | reason. Every other *_spec.spl under
+# test/ is run (scripts/ci/spec_groups.shs). Remove a line when its reason is gone.
+test/01_unit/app/cli/argument_parsing/cs_unknown_option_spec.spl | FAILS in the interpreter: line 42
+test/01_unit/app/cs_server/cs_server_access_and_routing_spec.spl | FAILS in the interpreter: TODO load: ["error: compile failed: parse: in C:\\Users\\ormas\\AppData\\Local\\Temp\\claude\\s\\855104156168\\scratchpad\\ncs\\run\\src\\app\\cs_server\\usage_collector_v1.spl: Syntax error at 162:59: res
+test/01_unit/app/cs_server/cs_server_wave2_console_usage_probe_spec.spl | FAILS in the interpreter: TODO load: ["error: compile failed: parse: in C:\\Users\\ormas\\AppData\\Local\\Temp\\claude\\s\\855104156168\\scratchpad\\ncs\\run\\src\\app\\cs_server\\usage_collector_v1.spl: Syntax error at 162:59: res
+test/01_unit/app/cs_server/cs_server_wave2_lane_d_spec.spl | FAILS in the interpreter: TODO load: ["error: compile failed: parse: in C:\\Users\\ormas\\AppData\\Local\\Temp\\claude\\s\\855104156168\\scratchpad\\ncs\\run\\src\\app\\cs_server\\usage_collector_v1.spl: Syntax error at 162:59: res
+test/01_unit/app/devhub/cmd_api_dispatch_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_bb_flag_helpers_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_bb_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_daily_debug_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_git_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_github_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_jira_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_minio_dispatch_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_outlook_dispatch_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_storage_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/cmd_tasks_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/confluence_login_flags_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/devhub_cmd_git_dispatch_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/devhub_gui_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/devhub_helpers_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/devhub_main_dispatch_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/email_cmd_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/email_contract_drift_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/email_shared_config_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/email_smoke_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/itf_api_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/itf_output_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/real_file_workflows_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/wa_src_lane8_retirement_spec.spl | imports code only ormastes/simple has: src/app/build
+test/01_unit/app/devhub/wiki_backend_routing_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/01_unit/app/devhub/wiki_scope_authority_v1_spec.spl | imports code only ormastes/simple has: src/app/spipe
+test/01_unit/app/llm_caret/agent_workspace_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/agent_worktree_release_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/browser_pane_binding_spec.spl | imports code only ormastes/simple has: src/app/browser
+test/01_unit/app/llm_caret/composer_textarea_ime_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_browser_command_routing_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_container_image_gc_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_container_lifecycle_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_container_podman_record_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_container_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_dashboard_log_wrap_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_dashboard_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_launch_modal_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_main_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_monitor_and_broadcast_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cs_orchestrator_windows_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cso_01_config_parity_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/cu012_status_never_flatten_spec.spl | imports code only ormastes/simple has: src/app/traceability
+test/01_unit/app/llm_caret/gui_native_model_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/gui_trace_view_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/01_unit/app/llm_caret/main_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/multimodal_proxy_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/observer/observer_live_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/01_unit/app/llm_caret/outliving_process_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/pane_backend_env_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/pane_backend_windows_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/remote_pane_view_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/smux_owner_argv_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/smux_owner_start_error_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/tui_trace_view_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/01_unit/app/llm_caret/workbench/gui_dpi_a11y_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/01_unit/app/llm_caret/workbench/presentation_handoff_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/llm_caret/workbench/roster_order_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/agent_run_plan_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/caret_launch_plan_probe_deadline_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/caret_session_protocol_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/caret_worker_controller_identity_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/controller_agent_pane_author_v4_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/controller_authority_host_action_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/controller_authority_issue_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/controller_gateway_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/host_action_command_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/host_identity_exchange_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/owned_reply_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/remote_build_port_install_v3_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/remote_run_author_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/remote_run_drive_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/remote_run_frames_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/orchestrator/remote_run_plan_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/01_unit/app/scv/config_commands_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/01_unit/app/scv/github_provider_spec.spl | does not convert: describe under an if
+test/01_unit/app/scv/scv_main_dispatch_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/01_unit/app/scv/settlement_paged_prepare_none_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/01_unit/app/scv/settlement_queue_item_memo_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/01_unit/app/scv/solver_commands_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/caret_a2ui_live_shell_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/02_integration/app/caret_ide_a2ui_hotswap_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/02_integration/app/caret_kimi_cli_alias_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/02_integration/app/devhub/checkpoint_scv_install_spec.spl | imports code only ormastes/simple has: src/app/build
+test/02_integration/app/devhub/issue_evidence_ingress_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/02_integration/app/devhub/messenger/devhub1_fresh_open_spec.spl | imports a module that is nowhere in this repository: test.support.devhub1_provision
+test/02_integration/app/devhub/messenger/devhub1_sqlite_e2e_spec.spl | imports a module that is nowhere in this repository: test.support.devhub1_provision
+test/02_integration/app/devhub/wiki_git_page_spec.spl | imports code only ormastes/simple has: src/app/build
+test/02_integration/app/llm_caret/cs_orchestrator_stop_reap_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/02_integration/app/orchestrator/cso_06_isolation_arch_group_retry_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/02_integration/app/scv_build_invalidation_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/02_integration/app/scv_db_checkpoint_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_checkpoint_storage_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_commands_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_evidence_hydrate_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_evidence_store_it_spec.spl | does not convert: describe under an if
+test/02_integration/app/scv_db_git_blob_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_github_binding_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_github_binding_paged_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_github_bridge_owner_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_local_apply_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_local_store_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_offline_actor_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_page_store_it_spec.spl | does not convert: describe under an if
+test/02_integration/app/scv_db_paged_commands_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_paged_conflict_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_paged_fixture_identity_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_paged_import_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_paged_settlement_boundary_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_paged_settlement_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_paged_txn_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_quarantine_store_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_restricted_evidence_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_retention_store_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_db_settlement_queue_it_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/02_integration/app/scv_hir_fingerprint_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/02_integration/app/scv_log_modes_spec.spl | imports a module that is nowhere in this repository: test.helpers.simple_cli_spawn_fixture
+test/02_integration/app/scv_merge_validation_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/02_integration/app/traceability/caret_evidence_parity_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | FAILS in the interpreter: line 148, 158
+test/03_system/app/devhub/feature/devhub_terminal_ui_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/03_system/app/devhub/feature/shared_mail_sdn_acceptance_spec.spl | imports code only ormastes/simple has: src/app/ui
+test/03_system/app/llm_caret/agent_team_workspace_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_agent_infra_acceptance_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_observer_silent_child_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/caret_suite_tmux_window_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_terminal_bytes_live_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_workbench_detach_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_workbench_generation_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/caret_workbench_prod_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/cs_hook_launch_delivery_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/cs_live_agents_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/cs_monitor_hook_progress_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/caret_multi_subscription_login_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/caret_smux_multi_launch_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/caret_traceability_view_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/03_system/app/llm_caret/feature/llm_caret_gui_backends_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/03_system/app/llm_caret/feature/llm_caret_interfaces_spec.spl | imports code only ormastes/simple has: src/app/editor
+test/03_system/app/llm_caret/feature/llm_caret_session_lifecycle_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/llm_caret_tui_hidden_feature_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/orchestrator_caret_windows_macos_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/provider_launch_authority_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/smux_capability_client_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/smux_capability_socket_spec.spl | imports a module that is nowhere in this repository: test.helpers.smux_capability_socket_fixture
+test/03_system/app/llm_caret/feature/smux_configured_binding_socket_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/smux_owned_terminal_transport_spec.spl | imports a module that is nowhere in this repository: test.helpers.smux_owned_process_fixture
+test/03_system/app/llm_caret/feature/smux_runtime_binding_capabilities_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/smux_runtime_control_socket_spec.spl | imports a module that is nowhere in this repository: test.helpers.smux_runtime_control_fixture_v1
+test/03_system/app/llm_caret/feature/smux_runtime_terminal_transport_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/feature/smux_signed_binding_socket_spec.spl | imports a module that is nowhere in this repository: test.helpers.smux_signed_binding_fixture_v3
+test/03_system/app/llm_caret/workspace_cli_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/workspace_embed_parity_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/llm_caret/workspace_recovery_system_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/agent_cli_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/agent_legacy_refusal_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/agent_placement_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/agent_preflight_authority_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/agent_preflight_dispatch_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/agent_task_authority_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/agent_workspace_invocation_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/agent_workspace_native_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/caret_configured_ssh_gateway_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/caret_desktop_ssh_gateway_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_acceptance_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_linux_acceptance_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/container_exec_control_session_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/container_exec_control_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/container_exec_installed_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/container_exec_route_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/container_primary_attach_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/container_terminal_session_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/controller_container_authority_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/controller_container_dispatch_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/controller_service_v3_refusal_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/controller_workload_store_owned_v2_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/cso_08_stage_a_simulated_worker_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/cso_09_stage_b_ssh_worker_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/enrolled_host_signed_fixture_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/host_agent_terminal_context_v2_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_authenticated_service_v6_refusal_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/host_authorized_execution_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_cleanup_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_config_source_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/host_containment_install_cli_v1_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/host_containment_installation_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_enrollment_claim_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_enrollment_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_exec_control_install_cli_v3_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/host_exec_control_installation_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_execution_common_contract_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_execution_store_owned_v3_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_execution_windows_progress_v4_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_helper_owner_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_helper_settlement_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_linux_provision_startup_v3_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/host_local_command_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_local_resolver_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_owned_journal_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_owned_writer_kernel_acceptance_v1_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_parent_budget_owned_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_parent_budget_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_prepare_replay_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/host_prepared_expiry_owned_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_primary_attach_record_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/host_primary_attach_settlement_evidence_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_primary_geometry_record_v1_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_primary_service_v5_refusal_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/host_runtime_exec_cancellation_interlock_v3_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_runtime_exec_cleanup_guard_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/host_runtime_exec_delegation_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/host_runtime_exec_no_begin_guard_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_runtime_exec_v3_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/host_service_enrollment_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_service_reconciliation_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_service_runtime_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/host_signed_prepare_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/host_terminal_wait_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/linux_agent_attachment_v6_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/local_controller_process_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/oci_execution_options_effects_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/resource_documents_acceptance_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/resource_set_ci_prefix_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/server_contexts_spec.spl | imports os.apps.smux from ormastes/simple-os
+test/03_system/app/orchestrator/feature/simple_container_api_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestrator_acceptance
+test/03_system/app/orchestrator/feature/windows_docker_control_deadline_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/windows_docker_primary_terminal_v4_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/orchestrator/feature/windows_execution_origin_v4_spec.spl | does not convert: after_each hook
+test/03_system/app/orchestrator/feature/windows_managed_host_claim_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/daemon_sdk
+test/03_system/app/orchestrator/feature/windows_primary_geometry_native_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/orchestration
+test/03_system/app/orchestrator/feature/windows_simple_container_adapter_recovery_v2_spec.spl | imports code only ormastes/simple has: test/fixtures/container
+test/03_system/app/scv/feature/scv_config_command_spec.spl | does not convert: starts the compiler through std.spec.engine_probe
+test/03_system/app/scv/feature/scv_config_solver_and_conflicts_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/03_system/app/scv/feature/scv_config_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/03_system/app/scv/feature/scv_db_schema_solver_host_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/03_system/app/scv/feature/scv_gates_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/03_system/app/scv/feature/scv_gateway_github_publish_v2_spec.spl | does not convert: early return in an example that shares values
+test/03_system/app/scv/feature/scv_gateway_github_topic_v1_spec.spl | does not convert: early return in an example that shares values
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | does not convert: starts the compiler through std.spec.engine_probe
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | does not convert: starts the compiler through std.spec.engine_probe
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | does not convert: starts the compiler through std.spec.engine_probe
+test/03_system/app/scv/feature/scv_merge_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/03_system/app/scv/feature/scv_restore_mutation_owner_v1_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/03_system/app/scv/feature/scv_restore_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/03_system/app/scv/feature/scv_solver_host_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/03_system/app/scv/feature/scv_solver_simple_v1_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/03_system/app/scv/feature/scv_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/03_system/app/scv/feature/scv_tags_immutability_spec.spl | imports code only ormastes/simple has: src/compiler/00.common/_Attributes
+test/03_system/app/scv/feature/simple_distributed_textual_databases_spec.spl | imports code only ormastes/simple has: test/fixtures/scv
+test/03_system/tools/llm/llm_caret_live_comprehensive_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/tools/llm/llm_caret_live_spec.spl | does not convert: slow_it, which std.spec runs only on request

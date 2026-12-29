@@ -1,0 +1,58 @@
+#!/bin/sh
+# Builds specs with the released compiler and runs them (see native_specs.shs).
+# Needs $SIMPLE_BIN and a checkout of ormastes/simple in _simple_stdlib.
+#
+# usage: sh scripts/ci/run_specs.shs <group>       a group of spec_groups.shs
+#        sh scripts/ci/run_specs.shs --prove-red   one wrong expectation must fail
+set -eu
+group=$1
+export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+# The modules this repository imports but does not hold. Nothing here is replaced.
+for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_os/apps/smux; do
+    case $from in
+        _simple_os/*) to=src/os/apps/smux ;;
+        *) to=${from#_simple_stdlib/} ;;
+    esac
+    [ -d "$from" ] && [ ! -e "$to" ] || continue
+    mkdir -p "$(dirname "$to")"
+    cp -RL "$from" "$to"
+done
+out=test/native_specs
+mkdir -p build
+
+build_and_run() { # <spec>...   sets rc and total, output in build/specs.out
+    said=$(sh scripts/native_specs.shs "$out" "$@")
+    echo "$said"
+    total=$(echo "$said" | sed -n 's/^.*: [0-9]* specs, \([0-9]*\) examples$/\1/p')
+    [ -n "$total" ] || { echo "ERROR: the conversion did not say how many examples it wrote" >&2; exit 1; }
+    timeout 2700 "$SIMPLE_BIN" compile "$out/main.spl" --format=native -o build/specs > build/specs.log 2>&1 || {
+        echo "::error::the specs of $group do not build"
+        grep -E 'rror' build/specs.log | grep -vE 'bootstrap-error-count|\[WARN\]' | tail -n 40
+        tail -n 5 build/specs.log
+        exit 1
+    }
+    [ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
+    rc=0; timeout 900 ./build/specs > build/specs.out 2>&1 || rc=$?
+    cat build/specs.out
+}
+
+if [ "$group" = --prove-red ]; then
+    spec=test/01_unit/app/cli/caret_command_route_spec.spl
+    right='"return run_messaging_cli(raw_args)"'
+    line=$(grep -nF "$right" "$spec" | cut -d: -f1)
+    wrong=build/wrong_spec.spl
+    sed "s/$right/\"no such line\"/" "$spec" > "$wrong"
+    build_and_run "$wrong"
+    [ "$rc" -eq 1 ] || { echo "::error::the wrong expectation ended with $rc, not 1"; exit 1; }
+    grep -Fx "FAILED $wrong:$line" build/specs.out
+    grep -E "^NATIVE SPECS: expected=$total examples=$total .* failed=1\$" build/specs.out
+    rm -r "$out"
+    exit 0
+fi
+
+specs=$(sh scripts/ci/spec_groups.shs "$group")
+build_and_run $specs
+[ "$rc" -eq 0 ] || { echo "::error::the specs of $group ended with $rc"; grep -E '^FAILED' build/specs.out || true; exit 1; }
+# The exit code alone would let a program that stops early pass.
+grep -qE "^NATIVE SPECS: expected=$total examples=$total skipped=[0-9]+ checks=[0-9]+ failed=0\$" build/specs.out || {
+    echo "::error::no verdict for all $total examples of $group"; exit 1; }
