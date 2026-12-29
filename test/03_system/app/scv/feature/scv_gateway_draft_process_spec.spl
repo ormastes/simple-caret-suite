@@ -14,6 +14,7 @@ Run with `SIMPLE_BINARY=<path to simple>` (default `bin/local/simple`).
 
 ## Recovery and troubleshooting
 
+- On Windows every example reports BLOCKED before it starts or signals anything.
 - SIGTERM is sent with the system `kill -TERM` (POSIX hosts only):
   `process_kill` is SIGKILL-and-reap on the Rust/interpreter runtime, so it
   cannot exercise the graceful path. It is used only as a fallback when the
@@ -32,6 +33,7 @@ use compiler.driver.scv.gateway_draft_protocol_v1.*
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.io_runtime.{env_get, env_set, env_remove_process, thread_sleep, time_now_monotonic_ms}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_sync_mut.io.env_ops.{host_os}
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
@@ -76,10 +78,19 @@ fn _spawn(cfg: text) -> i64:
     process_spawn_async(_binary(), ["run", "src/app/scv/gateway_main.spl", "gateway", "draft", "serve",
         "--config", cfg, "--development-loopback", "--reason", "process spec"])
 
-fn _stop(pid: i64) -> i64:
+# "" where this spec may run. Git for Windows has a `kill` that takes other pids
+# than the ones Windows gives out, so no signal may be sent there.
+fn _blocked() -> text:
+    if host_os() == "windows": "BLOCKED: signals a child process, POSIX hosts only" else: ""
+
+fn _terminate(pid: i64) -> i64:
     # Never signal a non-positive pid: `kill -TERM -1` would hit every process of the user.
+    if pid <= 0 or _blocked() != "": return -1
+    process_wait(process_spawn_async("kill", ["-TERM", "{pid}"]), 5000)
+
+fn _stop(pid: i64) -> i64:
     if pid <= 0: return -1
-    val _t = process_wait(process_spawn_async("kill", ["-TERM", "{pid}"]), 5000)
+    val _t = _terminate(pid)
     val code = process_wait(pid, 10000)
     if process_is_running(pid):
         val _k = process_kill(pid)
@@ -166,6 +177,9 @@ fn _cleanup(root: text):
 
 describe "SCV draft gateway as a separate process":
     it "serves put and get over loopback and the child is gone after stop":
+        if _blocked() != "":
+            pending(_blocked())
+            return
         val root = secure_temp_dir_raw(path_final_existing("{TMP_ROOT}").unwrap().path, "scv-draft-proc-v1-")
         val store = root + "/store"
         val port = _free_port()
@@ -200,7 +214,7 @@ describe "SCV draft gateway as a separate process":
                     get_state = resp.state
                     get_payload = resp.payload
                 case Err(err): get_err = err
-        val term = process_wait(process_spawn_async("kill", ["-TERM", "{pid}"]), 5000)
+        val term = _terminate(pid)
         val code = process_wait(pid, 10000)
         if process_is_running(pid):
             val _k = process_kill(pid)
@@ -223,6 +237,9 @@ describe "SCV draft gateway as a separate process":
         expect(port_freed).to_equal(true)
 
     it "keeps a stored blob across a SIGTERM restart on the same store":
+        if _blocked() != "":
+            pending(_blocked())
+            return
         val root = _make_root()
         val port = _free_port()
         val cfg = _write_config(root, "127.0.0.1", port)
@@ -246,6 +263,9 @@ describe "SCV draft gateway as a separate process":
         expect(second_code).to_equal(0)
 
     it "serves two overlapping client connections serially and keeps the store consistent":
+        if _blocked() != "":
+            pending(_blocked())
+            return
         val root = _make_root()
         val port = _free_port()
         val cfg = _write_config(root, "127.0.0.1", port)
@@ -294,6 +314,9 @@ describe "SCV draft gateway as a separate process":
         expect(code).to_equal(0)
 
     it "refuses a missing or wrong bearer token over the wire and writes nothing":
+        if _blocked() != "":
+            pending(_blocked())
+            return
         val root = _make_root()
         val port = _free_port()
         val cfg = _write_config(root, "127.0.0.1", port)
@@ -320,6 +343,9 @@ describe "SCV draft gateway as a separate process":
         expect(code).to_equal(0)
 
     it "answers the health verb only to an authenticated caller":
+        if _blocked() != "":
+            pending(_blocked())
+            return
         val root = _make_root()
         val port = _free_port()
         val cfg = _write_config(root, "127.0.0.1", port)
@@ -339,6 +365,9 @@ describe "SCV draft gateway as a separate process":
         expect(_status_line(refused)).to_contain("401")
 
     it "refuses a non-loopback bind and a production start with a named reason and exit 1":
+        if _blocked() != "":
+            pending(_blocked())
+            return
         val root = _make_root()
         val port = _free_port()
         val _e = env_set("SCV_PROC_TOKEN", TOKEN)

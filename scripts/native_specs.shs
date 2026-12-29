@@ -74,6 +74,8 @@ convert() { # <module prefix> <run function> <spec>
     # The comparison a matcher stands for.
     function comparison(value, m, wanted) {
         if (m ~ /^(to_equal|to_be|to_not_equal)$/) {
+            # `x.? == false` is not a comparison of truth values, `not` is.
+            if (m != "to_not_equal" && value ~ /\.\? *$/ && wanted ~ /^ *(true|false) *$/) return (wanted ~ /true/ ? "not " : "") "(not (" value "))"
             if (wanted ~ /^ *(nil|None) *$/) return "(" value ")." (m == "to_not_equal" ? "is_some()" : "is_none()")
             return "(" value ") " (m == "to_not_equal" ? "!=" : "==") " (" wanted ")"
         }

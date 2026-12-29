@@ -129,6 +129,7 @@ jobs:
           set -eu
           groups=$(sh scripts/ci/spec_groups.shs)
           echo "$groups"
+          sh scripts/ci/spec_groups.shs counts | tee -a "$GITHUB_STEP_SUMMARY"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
       - name: Enforce default file -> obj builds (no phased/whole-program scripts)

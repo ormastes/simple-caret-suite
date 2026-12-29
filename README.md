@@ -71,8 +71,10 @@ becomes a function and each matcher the comparison it stands for. An assertion
 it does not know stops the conversion. CI builds the result with the released
 compiler and runs it.
 
-- Every spec runs unless `test/specs_not_in_ci.txt` lists it with the reason. Many
-  are listed, most of them because they import code this repository does not hold.
+- A green CI does not mean that every spec ran. `test/specs_not_in_ci.txt` lists
+  more than half of them with the reason, most because they import code a native
+  build here cannot get; some because they fail. CI prints the counts. Every spec
+  that is not listed runs.
 - A job needs exit code 0 and a verdict line that counts every example. CI also
   builds one spec with a wrong expectation and requires it to fail.
 - The specs of the stop control run on Windows, all others on Linux.
