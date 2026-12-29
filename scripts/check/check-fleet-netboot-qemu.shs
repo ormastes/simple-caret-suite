@@ -13,6 +13,8 @@
 #                    busybox-static, open-iscsi, linux-image/modules;
 #                    / when they are installed
 #   FLEET            built fleet command, instead of SIMPLE_BIN
+#   LAB_SCENARIO     shell file to run instead of the checks below, with the
+#                    functions site, seat_on, seat_wait, ok and fail
 #   FLEET_LAB_KVER   kernel version, when there are several
 # exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked)
 set -u
@@ -99,6 +101,8 @@ seat_on() { # number extra-args
     -netdev "user,id=n,tftp=$W/tftp,bootfile=ipxe.efi" -device "virtio-net-pci,netdev=n,mac=52:54:00:77:00:0$s,bootindex=1,romfile=" \
     -fw_cfg "name=opt/simple/agentkey,file=$W/seat-0$s.key" -device virtio-rng-pci \
     -monitor "tcp:127.0.0.1:$((PS + 3)),server,nowait" -serial "file:$W/serial$s" "$@" > "$W/qemu$s.log" 2>&1 & eval "vm$s=$!"; pids="$pids $!"; }
+
+if [ -n "${LAB_SCENARIO:-}" ]; then . "$LAB_SCENARIO"; exit 0; fi
 
 # --- seat-01: diskless, patron writes, unclean restart, drain, reset ------------
 site 1 diskless
