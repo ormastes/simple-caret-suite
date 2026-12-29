@@ -6,7 +6,8 @@ request may claim. Read it before writing a fleet document.
 ## Operator workflow
 simple-orchestrator fleet-apply, fleet-render dnsmasq, fleet-power.
 ## Compatibility and limitations
-Power requests are built and judged here, never sent: no AMT, DASH, Redfish or
+Except for the wake packet, power requests are built and judged here, never
+sent: no AMT, DASH, Redfish or
 IPMI controller was available. dnsmasq syntax is checked by dnsmasq itself
 when it is installed.
 ## Verification guidance and troubleshooting
@@ -17,7 +18,8 @@ use std.spec.{describe, it, expect, step}
 use app.orchestrator.fleet.fleet_contract_v1.{decode_fleet_set_v1, decode_fleet_image_v1, FleetSetV1, FleetHostV1, FleetPowerV1, fleet_find_host_v1}
 use app.orchestrator.fleet.fleet_boot_v1.{FleetBootPlanV1, FleetBootServiceV1, fleet_render_dnsmasq_v1, fleet_render_agent_plan_v1}
 use app.orchestrator.fleet.fleet_service_v1.fleet_service_reply_v1
-use app.orchestrator.fleet.fleet_power_v1.{fleet_power_request_v1, fleet_power_observed_v1, fleet_power_outcome_v1}
+use app.orchestrator.fleet.fleet_power_v1.{fleet_power_request_v1, fleet_power_observed_v1, fleet_power_outcome_v1, fleet_wake_v1}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.nogc_sync_mut.io_runtime.{process_run, file_read_result}
 
@@ -161,3 +163,19 @@ describe "Fleet documents and power":
         expect(fleet_power_observed_v1("ipmi", "Chassis Power is on\n")).to_equal("on")
         expect(fleet_power_observed_v1("amt", "<h:PowerState>8</h:PowerState>")).to_equal("off")
         expect(fleet_power_observed_v1("ssh", "")).to_equal("unknown")
+
+    it "sends a wake packet a sleeping seat understands, and rejects a broken address":
+        # @req REQ-FLEET-POWER-003
+        # @capture(protocol_binary): the received wake packet
+        step("Listen where the seat would, and wake it")
+        val seat = UdpSocket.bind("127.0.0.1:0").unwrap()
+        expect(fleet_wake_v1("52:54:00:aB:00:01", seat.local_addr().unwrap())).to_equal(true)
+        val packet = seat.recv_from(200).unwrap().0
+        expect(packet.len()).to_equal(102)  # oracle: 6 bytes of 255, then the address 16 times
+        expect(packet[5] as i64).to_equal(255)  # oracle: the last byte of the lead-in
+        expect(packet[6] as i64).to_equal(82)  # oracle: 0x52, the first address byte
+        expect(packet[99] as i64).to_equal(171)  # oracle: 0xAB at 6 + 15 * 6 + 3, in the sixteenth copy
+        expect(packet[101] as i64).to_equal(1)  # oracle: the last address byte
+        step("An address that is not one wakes nothing")
+        expect(fleet_wake_v1("52:54:00", seat.local_addr().unwrap())).to_equal(false)
+        val _ = seat.close()

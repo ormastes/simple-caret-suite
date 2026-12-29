@@ -1,8 +1,9 @@
 # Remote power: one request builder per provider and one evidence rule.
 # A command being accepted is never a power state; only an observation is.
-use app.orchestrator.fleet.fleet_contract_v1.{FleetHostV1, FleetPowerV1}
+use app.orchestrator.fleet.fleet_contract_v1.{FleetHostV1, FleetPowerV1, fleet_mac_normal_v1}
 use std.nogc_sync_mut.io_runtime.{process_run_timeout}
-use std.nogc_sync_mut.terminal.power.host_power.{send_wol_packet}
+use std.common.binary_inspect.{hex_to_bytes}
+use std.nogc_sync_mut.io.udp.{UdpSocket}
 
 const FLEET_REDFISH_PXE_ONCE_V1 = """{"Boot":{"BootSourceOverrideEnabled":"Once","BootSourceOverrideTarget":"Pxe"}}"""
 const FLEET_REDFISH_RESET_V1 = """{"ResetType":"KIND"}"""
@@ -152,6 +153,25 @@ fn observe_now_v1(host: FleetHostV1) -> text:
     if ran.2 != 0: return "unknown"
     fleet_power_observed_v1(request.unwrap().provider, ran.0)
 
+# The library's send_wol_packet is private and calls rt_udp_send, which no
+# runtime implements.
+# ponytail: the packet leaves by the default route; a server with several
+# networks needs the subnet's broadcast address in the host's power block.
+pub fn fleet_wake_v1(mac: text, target: text) -> bool:
+    val normal = fleet_mac_normal_v1(mac)
+    if normal.is_err(): return false
+    val address = hex_to_bytes(normal.unwrap().replace(":", ""))
+    var packet: [u8] = []
+    for _ in 0..6: packet.push(255u8)
+    for _ in 0..16:
+        for part in address: packet.push(part as u8)
+    val bound = UdpSocket.bind("0.0.0.0:0")
+    if bound.is_err(): return false
+    val socket = bound.unwrap()
+    val sent = if socket.set_broadcast(true).is_ok(): socket.send_to(packet, target).unwrap_or(-1) else: -1
+    val _ = socket.close()
+    sent == packet.len()
+
 pub fn fleet_power_run_v1(host: FleetHostV1, action: text, maintenance: bool) -> Result<FleetPowerResultV1, text>:
     val request = fleet_power_request_v1(host, action, maintenance)?
     if action == "observe":
@@ -159,7 +179,7 @@ pub fn fleet_power_run_v1(host: FleetHostV1, action: text, maintenance: bool) ->
         return Ok(FleetPowerResultV1(provider: request.provider, outcome: fleet_power_outcome_v1(action, true, seen), observed: seen, detail: ""))
     var accepted = false
     var detail = ""
-    if request.provider == "wol": accepted = send_wol_packet(request.mac)
+    if request.provider == "wol": accepted = fleet_wake_v1(request.mac, "255.255.255.255:9")
     else:
         val ran = process_run_timeout(request.argv[0], request.argv.slice(1, request.argv.len()), 25000)
         accepted = ran.2 == 0
