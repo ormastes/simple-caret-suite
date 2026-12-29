@@ -48,7 +48,10 @@ pub fn fleet_free_bytes_v1(path: text) -> i64:
     val ran = process_run("df", ["--output=avail", "-B1", path])
     if ran.2 != 0: return 0 - 1
     val lines = ran.0.trim().split("\n")
-    (lines[lines.len() - 1].trim().to_int() ?? 0)
+    if lines.len() < 2: return 0 - 1
+    val parsed = (lines[lines.len() - 1].trim().to_int() ?? (0 - 1))
+    if parsed < 0: return 0 - 1
+    parsed
 
 # Private writable volumes are new files for every epoch; an existing one is
 # another lease's data and is never adopted.

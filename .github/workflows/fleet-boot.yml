@@ -57,6 +57,7 @@ jobs:
           set -eu
           tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq \
             '[.[] | select(.tag_name | startswith("rc-1.0.0-rc.")) | select(any(.assets[].name; endswith("-linux-x86_64.spk")))][0].tag_name')
+          [ -n "$tag" ] && [ "$tag" != "null" ] || { echo "no matching simple rc release found" >&2; exit 1; }
           mkdir -p "$RUNNER_TEMP/rc" "$RUNNER_TEMP/sdk" build
           gh release download "$tag" -R ormastes/simple -D "$RUNNER_TEMP/rc" -p 'simple-bootstrap-*-linux-x86_64.spk' -p 'simple-bootstrap-*-linux-x86_64.spk.sha256'
           (cd "$RUNNER_TEMP/rc" && sha256sum -c ./*.sha256)
@@ -66,7 +67,8 @@ jobs:
           [ -e src/lib ] || cp -RL _simple_stdlib/src/lib src/lib
           export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$simple"
           timeout 2400 "$simple" compile src/app/orchestrator/fleet/main.spl --format=native -o build/fleet >build/fleet.log 2>&1 || {
-            grep -aE 'rror' build/fleet.log | tail -n 40; exit 1; }
+            if grep -aqE 'rror' build/fleet.log; then grep -aE 'rror' build/fleet.log | tail -n 40; else tail -n 40 build/fleet.log; fi
+            exit 1; }
 
       - name: Boot, isolate, reset and repair two seats
         run: FLEET_LAB_ROOT=/ FLEET="$PWD/build/fleet" sh scripts/check/check-fleet-netboot-qemu.shs

@@ -116,8 +116,9 @@ fn pool_check_v1(state: FleetStateV1, set: FleetSetV1) -> Result<OrchestratorVal
     var low: [text] = []
     for pool in set.pools:
         if free < pool.min_free_bytes: low.push(pool.name)
-    val status = if low.len() == 0: "ok" else: "storage-pool-low"
-    Ok(reply_v1(if low.len() == 0: 0 else: 1, "fleet-pool-check", status, {"free": free.to_text(), "low": low.join(",")}))
+    val failed = free < 0 or low.len() > 0
+    val status = if failed: "storage-pool-low" else: "ok"
+    Ok(reply_v1(if failed: 1 else: 0, "fleet-pool-check", status, {"free": free.to_text(), "low": low.join(",")}))
 
 fn host_reply_v1(command: text, state: FleetStateV1, host: text, phase: text) -> Result<OrchestratorValidationReplyV1, text>:
     var extra: Dict<text, text> = {"host": host}

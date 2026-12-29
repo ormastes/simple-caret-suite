@@ -284,7 +284,7 @@ describe "Fleet seat lifecycle":
         expect(alarm).to_contain("storage-pool-low")
         step("The clone directory cannot be read: also an alarm")
         file_atomic_write(root + "/venue.sdn", read_v1(root + "/venue.sdn").replace("900000Gi", "1Mi"))
-        fleet(["fleet-apply", root, root + "/venue.sdn"])
+        expect(fleet(["fleet-apply", root, root + "/venue.sdn"])).to_contain("applied")
         process_run("rm", ["-rf", "--", root + "/overlays"])
         expect(fleet(["fleet-pool-check", root])).to_start_with("1 ")
         done(root)
