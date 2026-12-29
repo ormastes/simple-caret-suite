@@ -326,12 +326,14 @@ pub class CaretA2uiHost:
             i = i + 1
         -1
 
-    # Ends the selected agent's child, through the pane that owns it, and
+    # The agent id a stop without a key means, "" when none is selected.
+    fn selected_stop_key(self, d: CsDashboard) -> text:
+        val at = self.selected_agent_index(d)
+        if at >= 0 and at < d.agents.len(): d.agents[at].agent_id else: ""
+
+    # Ends the agent of row `at`'s child, through the pane that owns it, and
     # says so only once the process is gone. It does not go through a handler
     # variant, which could acknowledge a stop that ended nothing.
-    me stop_selected_agent(d: CsDashboard, request_id: text) -> CommandOutcome:
-        self._stop_agent(d, self.selected_agent_index(d), request_id)
-
     me _stop_agent(d: CsDashboard, at: i64, request_id: text) -> CommandOutcome:
         if at < 0:
             return self._stop_outcome(request_id, "no_agent_selected; no process was stopped", "no_agent_selected")
@@ -386,7 +388,7 @@ pub class CaretA2uiHost:
             return self._stop_agent(d, at, request_id)
         val agent = d.agents[at]
         var asked = false
-        var out = self._stop_notice(request_id, agent.agent_id + " had already ended; no process was stopped", CommandDeliveryState.Acknowledged, "")
+        var out = self._stop_notice(request_id, agent.agent_id + " is not running, as far as this host can see; no process was stopped", CommandDeliveryState.Acknowledged, "")
         if agent.pid <= 0 or sosix_is_running(agent.pid):
             val can_ask = pane_child_live(d.session, agent.pane_id, agent.pid) and not cs_container_spec_is_container(agent.spec)
             val confirmed = self._stop_asked(agent, now_ms) and now_ms - self.stop_press.at_ms >= CARET_STOP_CONFIRM_MIN_MS

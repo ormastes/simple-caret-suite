@@ -149,7 +149,7 @@ describe "The stop button on the A2UI screen":
             thread_sleep_ms(500)
             waits = waits + 1
         expect(os_row(pane.pid)).to_equal("")
-        expect(send_event(store, d, press, 3000)).to_equal("agent-1 had already ended; no process was stopped")
+        expect(send_event(store, d, press, 3000)).to_equal("agent-1 is not running, as far as this host can see; no process was stopped")
         expect(offered_stop(store, session)).to_equal("")
         val none = CaretA2uiSessionStore.new()
         val _n = send_event(none, dashboard("ctl-none", [], -1), "caret.refresh|search=", 1000)
