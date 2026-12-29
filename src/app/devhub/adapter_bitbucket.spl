@@ -146,11 +146,11 @@ class BbClient:
     """
     token: text
     base_url: text
-    deployment: text    # "cloud" | "datacenter" (app.devhub.atlassian_site)
-    auth_scheme: text   # "bearer" (access token / DC PAT) | "basic" (base64(user:token))
-    user: text
-    gateway_url: text
-    headers: [text]
+    deployment: text = ""    # "cloud" | "datacenter" (app.devhub.atlassian_site)
+    auth_scheme: text = ""   # "bearer" (access token / DC PAT) | "basic" (base64(user:token))
+    user: text = ""
+    gateway_url: text = ""
+    headers: [text] = []
 
     static fn from_token(token: text) -> BbClient:
         BbClient(token: token, base_url: BB_API_BASE, deployment: "", auth_scheme: "", user: "", gateway_url: "", headers: [])

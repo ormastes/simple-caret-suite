@@ -9,13 +9,12 @@ use std.sosix.time.{sosix_time_now_monotonic_ms}
 use app.io.mod.{file_write, dir_create_all, dir_remove_all}
 use app.llm_caret.cs_orchestrator_v1.{cs_orchestrator_dispatch_v1, cs_orchestrator_default_runtime_dir_v1}
 use app.llm_caret.cs_dashboard.{cs_dashboard_new}
-use app.orchestrator.caret_pane_mux_v1.{pane_mux_registry_new_v1}
 use app.orchestrator.caret_session_protocol_v1.{
     OrchestratorCaretServerInfoV1, orchestrator_caret_server_info_save_v1,
     orchestrator_caret_read_frame_v1, orchestrator_caret_write_frame_v1}
 use app.orchestrator.caret_worker_dispatch_v1.{caret_dispatch_registry_new_v1}
 use app.orchestrator.caret_session_service_v1.{
-    CaretServiceStateV1, _orch_caret_handle_request_state_v1}
+    caret_service_state_new_v1, _orch_caret_handle_request_state_v1}
 
 fn _info(addr: text) -> OrchestratorCaretServerInfoV1:
     OrchestratorCaretServerInfoV1(
@@ -32,10 +31,8 @@ fn _serve_one(listen_fd: i64, unused: i64) -> i64:
     val raw = match orchestrator_caret_read_frame_v1(stream):
         case Ok(r): r
         case Err(_): return -2
-    val st = CaretServiceStateV1(
-        dash: cs_dashboard_new("caret-inv-unit"), uid_seq: 0,
-        dispatch: caret_dispatch_registry_new_v1(false), mux: pane_mux_registry_new_v1(),
-        worker_id: "local", direct_local_disabled: false)
+    val st = caret_service_state_new_v1("", cs_dashboard_new("caret-inv-unit"), 0,
+        caret_dispatch_registry_new_v1(false), "local", false)
     val (next, _stop, reply) = _orch_caret_handle_request_state_v1(_info("127.0.0.1:49131"), st, raw)
     val _w = orchestrator_caret_write_frame_v1(stream, reply)
     val _c = stream.close()

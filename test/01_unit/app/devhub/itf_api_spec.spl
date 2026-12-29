@@ -102,38 +102,23 @@ describe "repeated api flag extraction":
 
 
 fn _config_with_jira_url(url: text) -> ItfConfig:
-    ItfConfig(
-        confluence_url: "", confluence_user: "", confluence_default_space: "",
-        jira_url: url, jira_acli_path: "acli", jira_email: "",
-        default_output: "text", color_mode: "auto",
-        editor_override: "", pager_override: "", token_cmds: [],
-        wiki_default_backend: "",
-        tasks_default_backend: "",
-        tasks_jira_done_status: "",
-    )
+    var config = ItfConfig.default()
+    config.jira_url = url
+    config
 
 
 fn _config_with_jira_gateway(url: text) -> ItfConfig:
-    ItfConfig(
-        confluence_url: "", confluence_user: "", confluence_default_space: "",
-        jira_url: "https://origin.example", jira_gateway_url: url,
-        jira_headers: ["X-Classification: restricted", "X-Scope: jira"],
-        jira_acli_path: "acli", jira_email: "",
-        default_output: "text", color_mode: "auto", editor_override: "", pager_override: "",
-        token_cmds: [], wiki_default_backend: "", tasks_default_backend: "", tasks_jira_done_status: ""
-    )
+    var config = ItfConfig.default()
+    config.jira_url = "https://origin.example"
+    config.jira_gateway_url = url
+    config.jira_headers = ["X-Classification: restricted", "X-Scope: jira"]
+    config
 
 
 fn _config_with_confluence_url(url: text) -> ItfConfig:
-    ItfConfig(
-        confluence_url: url, confluence_user: "", confluence_default_space: "",
-        jira_url: "", jira_acli_path: "acli", jira_email: "",
-        default_output: "text", color_mode: "auto",
-        editor_override: "", pager_override: "", token_cmds: [],
-        wiki_default_backend: "",
-        tasks_default_backend: "",
-        tasks_jira_done_status: "",
-    )
+    var config = ItfConfig.default()
+    config.confluence_url = url
+    config
 
 
 describe "jira_api_base / confluence_api_base (--jira REST base selection)":
