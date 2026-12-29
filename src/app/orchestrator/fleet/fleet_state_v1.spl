@@ -1,0 +1,98 @@
+# Durable fleet state: one flat key/value document under an exclusive lock.
+# Every command loads it, applies one transition in memory, and publishes the
+# whole document with an fsynced rename; a refused transition writes nothing.
+# ponytail: whole-document rewrite, fine for one site (hundreds of hosts);
+# move to the distributed-operation journal when a second controller writes.
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use std.common.contracts.orchestration.resource_v1.parse_resource_document
+use std.common.text_bytes.{text_to_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_atomic_write_bytes_durable}
+use std.nogc_sync_mut.io_runtime.{file_read_result, dir_create_all, dir_exists}
+use std.nogc_sync_mut.io.file_lock_owned_v2.{FileLockOwnerV2, FileLockOpenV2, file_lock_open_owned_v2, file_lock_release_owned_v2}
+
+pub class FleetStateV1:
+    root: text
+    kv: Dict<text, text>
+
+    fn get(key: text) -> text:
+        if self.kv.contains_key(key): return self.kv[key]
+        ""
+
+    fn number(key: text) -> i64:
+        val raw = self.get(key)
+        if raw == "": return 0
+        (raw.to_int() ?? 0)
+
+    me put(key: text, value: text):
+        self.kv[key] = value
+
+    me drop_prefix(prefix: text):
+        var kept: Dict<text, text> = {}
+        for key in self.kv.keys():
+            if not key.starts_with(prefix): kept[key] = self.kv[key]
+        self.kv = kept
+
+    fn keys_under(prefix: text) -> [text]:
+        var found: [text] = []
+        for key in self.kv.keys():
+            if key.starts_with(prefix): found.push(key)
+        found.sort()
+        found
+
+pub fn fleet_state_path_v1(root: text) -> text:
+    root + "/state.sdn"
+
+pub fn fleet_state_encode_v1(state: FleetStateV1) -> text:
+    var values: Dict<text, SdnValue> = {}
+    for key in state.kv.keys(): values[key] = SdnValue.String(state.kv[key])
+    val top: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String("fleet-state"), "values": SdnValue.Dict(values)}
+    sdn_encode_canonical(SdnValue.Dict(top)) + "\n"
+
+pub fn fleet_state_decode_v1(root: text, source: text) -> Result<FleetStateV1, text>:
+    val parsed = parse_resource_document(source)
+    if parsed.is_err(): return Err("fleet-state-corrupt")
+    var kv: Dict<text, text> = {}
+    match parsed.unwrap().0:
+        case SdnValue.Dict(top):
+            if not top.contains_key("kind") or not top.contains_key("values"): return Err("fleet-state-corrupt")
+            match top["values"]:
+                case SdnValue.Dict(values):
+                    for key in values.keys():
+                        match values[key]:
+                            case SdnValue.String(value): kv[key] = value
+                            case _: return Err("fleet-state-corrupt")
+                case _: return Err("fleet-state-corrupt")
+        case _: return Err("fleet-state-corrupt")
+    if not kv.contains_key("format") or kv["format"] != "fleet/v1": return Err("fleet-state-version")
+    Ok(FleetStateV1(root: root, kv: kv))
+
+pub fn fleet_state_init_v1(root: text) -> Result<(), text>:
+    if not root.starts_with("/"): return Err("fleet-root-not-absolute")
+    if file_exists(fleet_state_path_v1(root)): return Err("fleet-already-initialized")
+    for leaf in ["objects", "overlays", "http/boot"]:
+        if not dir_create_all(root + "/" + leaf): return Err("fleet-root-create-failed")
+    val state = FleetStateV1(root: root, kv: {"format": "fleet/v1"})
+    fleet_state_save_v1(state)
+
+pub fn fleet_state_load_v1(root: text) -> Result<FleetStateV1, text>:
+    val path = fleet_state_path_v1(root)
+    if not file_exists(path): return Err("fleet-not-initialized")
+    val source = file_read_result(path)
+    if source.is_err(): return Err("fleet-state-unreadable")
+    fleet_state_decode_v1(root, source.unwrap())
+
+pub fn fleet_state_save_v1(state: FleetStateV1) -> Result<(), text>:
+    if not dir_exists(state.root): return Err("fleet-root-missing")
+    if not file_atomic_write_bytes_durable(fleet_state_path_v1(state.root), text_to_bytes(fleet_state_encode_v1(state))):
+        return Err("fleet-state-write-failed")
+    Ok(())
+
+pub fn fleet_lock_v1(root: text) -> Result<FileLockOwnerV2, text>:
+    if not dir_exists(root): return Err("fleet-not-initialized")
+    match file_lock_open_owned_v2(root + "/.lock", 30):
+        case FileLockOpenV2.Ready(owner): Ok(owner)
+        case _: Err("fleet-busy")
+
+pub fn fleet_unlock_v1(owner: FileLockOwnerV2):
+    val _ = file_lock_release_owned_v2(owner)

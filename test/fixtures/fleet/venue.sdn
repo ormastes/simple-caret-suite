@@ -1,0 +1,99 @@
+apiVersion: orchestration.simple/v1alpha1
+kind: FleetSet
+metadata:
+    name: pcbang-main
+spec:
+    items:
+        - kind: BootService
+          metadata:
+              name: boot
+          spec:
+              interface: "eth1"
+              subnet: "10.77.0.0"
+              dhcpMode: "proxy"
+              scriptUrl: "http://10.77.0.1:8069"
+              artifactUrl: "http://10.77.0.1:8070"
+              firstStage: "snponly.efi"
+        - kind: StoragePool
+          metadata:
+              name: nvme-a
+          spec:
+              backend: "tgt"
+              portalHost: "10.77.0.1"
+              portalPort: 3260
+              iqnPrefix: "iqn.2026-12.kr.simple.pcbang"
+              cloneMode: "copy"
+              minFree: "1Mi"
+              adminTool: "@ROOT@/tgtadm"
+        - kind: BootProfile
+          metadata:
+              name: diskless
+          spec:
+              mode: "diskless"
+              osImageRef: "seat-os"
+              gameImageRefs: ["game-a"]
+              localStorage: "forbidden"
+              storagePoolRef: "nvme-a"
+              fallbackProfileRef: "rescue"
+        - kind: BootProfile
+          metadata:
+              name: hybrid
+          spec:
+              mode: "diskless_local_games"
+              osImageRef: "seat-os"
+              gameImageRefs: ["game-a"]
+              localStorage: "optional"
+              storagePoolRef: "nvme-a"
+        - kind: BootProfile
+          metadata:
+              name: hybrid-strict
+          spec:
+              mode: "diskless_local_games"
+              osImageRef: "seat-os"
+              gameImageRefs: ["game-a"]
+              localStorage: "required"
+              storagePoolRef: "nvme-a"
+        - kind: BootProfile
+          metadata:
+              name: rescue
+          spec:
+              mode: "recovery"
+              osImageRef: "rescue-ram"
+              localStorage: "forbidden"
+        - kind: FleetHost
+          metadata:
+              name: seat-01
+          spec:
+              assetId: "ASSET-0001"
+              macs: ["52:54:00:77:00:01"]
+              address: "10.77.0.101"
+              profileRef: "diskless"
+              agentKeyFile: "@ROOT@/seat-01.key"
+              canary: true
+              power:
+                  - provider: "amt"
+                    endpoint: "https://10.77.9.101:16993"
+                    credentialRef: "file:/etc/simple/amt.curl"
+                    actions: ["observe", "on", "graceful_off", "force_off"]
+                  - provider: "wol"
+                    actions: ["on"]
+        - kind: FleetHost
+          metadata:
+              name: seat-02
+          spec:
+              assetId: "ASSET-0002"
+              macs: ["52-54-00-77-00-02"]
+              address: "10.77.0.102"
+              profileRef: "hybrid"
+              agentKeyFile: "@ROOT@/seat-02.key"
+              disks:
+                  - stableId: "nvme.SN-0002-LIB"
+                    capacity: "1024Gi"
+                    role: "managed_game_library"
+              power:
+                  - provider: "ssh"
+                    endpoint: "simple-fleet@10.77.0.102"
+                    credentialRef: "file:/etc/simple/seat_ed25519"
+                    actions: ["graceful_off"]
+                  - provider: "wol"
+                    actions: ["on"]

@@ -1,0 +1,170 @@
+# Remote power: one request builder per provider and one evidence rule.
+# A command being accepted is never a power state; only an observation is.
+use app.orchestrator.fleet.fleet_contract_v1.{FleetHostV1, FleetPowerV1}
+use std.nogc_sync_mut.io_runtime.{process_run_timeout}
+use std.nogc_sync_mut.terminal.power.host_power.{send_wol_packet}
+
+const FLEET_REDFISH_PXE_ONCE_V1 = """{"Boot":{"BootSourceOverrideEnabled":"Once","BootSourceOverrideTarget":"Pxe"}}"""
+const FLEET_REDFISH_RESET_V1 = """{"ResetType":"KIND"}"""
+
+pub struct FleetPowerRequestV1:
+    provider: text
+    action: text
+    # argv[0] is the program. Empty for the in-process wake packet.
+    argv: [text]
+    mac: text
+
+fn credential_v1(power: FleetPowerV1) -> text:
+    power.credential_ref.substring(5, power.credential_ref.byte_len())
+
+# Secrets stay in files the tool reads itself; argv is world-readable.
+fn curl_v1(power: FleetPowerV1, method: text, path: text, content_type: text, body: text) -> [text]:
+    var argv: [text] = ["curl", "--silent", "--show-error", "--fail", "--max-time", "20", "--proto", "=https",
+        "--config", credential_v1(power), "--request", method]
+    if body != "":
+        argv.push("--header")
+        argv.push("Content-Type: " + content_type)
+        argv.push("--data-binary")
+        argv.push(body)
+    argv.push(power.endpoint + path)
+    argv
+
+# CIM_PowerManagementService.RequestPowerStateChange, shared by Intel AMT and
+# AMD DASH. DSP1027 states: 2 on, 8 off-soft (hard S5), 12 off-soft graceful,
+# 14 master bus reset graceful. "8" is named soft but does not ask the OS.
+pub fn fleet_cim_power_state_v1(action: text) -> i64:
+    if action == "on": return 2
+    if action == "graceful_off": return 12
+    if action == "graceful_restart": return 14
+    if action == "force_off": return 8
+    0
+
+fn wsman_body_v1(power: FleetPowerV1, action: text) -> text:
+    val cim = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/"
+    val service = cim + "CIM_PowerManagementService"
+    var wsa = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get"
+    var resource = cim + "CIM_AssociatedPowerManagementService"
+    var body = ""
+    if action != "observe":
+        wsa = service + "/RequestPowerStateChange"
+        resource = service
+        body = ("<p:RequestPowerStateChange_INPUT xmlns:p=\"" + service + "\"><p:PowerState>" + fleet_cim_power_state_v1(action).to_text() +
+            "</p:PowerState><p:ManagedElement><a:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address>" +
+            "<a:ReferenceParameters><w:ResourceURI>" + cim + "CIM_ComputerSystem</w:ResourceURI><w:SelectorSet>" +
+            "<w:Selector Name=\"Name\">ManagedSystem</w:Selector></w:SelectorSet></a:ReferenceParameters></p:ManagedElement>" +
+            "</p:RequestPowerStateChange_INPUT>")
+    ("<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" " +
+        "xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\"><s:Header><a:Action s:mustUnderstand=\"true\">" + wsa +
+        "</a:Action><a:To>" + power.endpoint + "/wsman</a:To><w:ResourceURI s:mustUnderstand=\"true\">" + resource +
+        "</w:ResourceURI><a:MessageID>uuid:00000000-0000-4000-8000-000000000001</a:MessageID><a:ReplyTo><a:Address>" +
+        "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:Address></a:ReplyTo></s:Header><s:Body>" + body + "</s:Body></s:Envelope>")
+
+fn redfish_reset_v1(action: text) -> text:
+    if action == "on": return "On"
+    if action == "graceful_off": return "GracefulShutdown"
+    if action == "graceful_restart": return "GracefulRestart"
+    "ForceOff"
+
+fn redfish_v1(power: FleetPowerV1, action: text) -> [text]:
+    if action == "observe": return curl_v1(power, "GET", "", "", "")
+    if action == "boot_once_network":
+        return curl_v1(power, "PATCH", "", "application/json",
+            FLEET_REDFISH_PXE_ONCE_V1)
+    curl_v1(power, "POST", "/Actions/ComputerSystem.Reset", "application/json", FLEET_REDFISH_RESET_V1.replace("KIND", redfish_reset_v1(action)))
+
+fn ipmi_v1(power: FleetPowerV1, action: text) -> [text]:
+    var argv: [text] = ["ipmitool", "-I", "lanplus", "-C", "17", "-H", power.endpoint, "-U", "simple-fleet", "-f", credential_v1(power)]
+    var words: [text] = ["chassis", "power", "status"]
+    if action == "on": words = ["chassis", "power", "on"]
+    elif action == "graceful_off": words = ["chassis", "power", "soft"]
+    elif action == "force_off": words = ["chassis", "power", "off"]
+    elif action == "boot_once_network": words = ["chassis", "bootdev", "pxe", "options=efiboot"]
+    for word in words: argv.push(word)
+    argv
+
+# The key's forced command on the seat runs the shutdown helper; the word sent
+# here is a label for its log, not a command line the client controls.
+fn ssh_v1(power: FleetPowerV1) -> [text]:
+    ["ssh", "-T", "-F", "none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=5",
+        "-o", "UserKnownHostsFile=" + credential_v1(power) + ".known_hosts", "-i", credential_v1(power), "--", power.endpoint, "simple-fleet-shutdown"]
+
+# Picks the first listed provider qualified for the action. A refused graceful
+# request is returned as refused: no path here escalates to force_off.
+pub fn fleet_power_request_v1(host: FleetHostV1, action: text, maintenance: bool) -> Result<FleetPowerRequestV1, text>:
+    if action == "force_off" and not maintenance: return Err("power-force-needs-maintenance")
+    for power in host.power:
+        if not power.actions.contains(action): continue
+        var argv: [text] = []
+        if power.provider == "redfish": argv = redfish_v1(power, action)
+        elif power.provider == "amt" or power.provider == "dash":
+            argv = curl_v1(power, "POST", "/wsman", "application/soap+xml;charset=UTF-8", wsman_body_v1(power, action))
+        elif power.provider == "ipmi": argv = ipmi_v1(power, action)
+        elif power.provider == "ssh": argv = ssh_v1(power)
+        return Ok(FleetPowerRequestV1(provider: power.provider, action: action, argv: argv, mac: host.macs[0]))
+    Err("power-action-not-qualified: " + action)
+
+fn between_v1(source: text, open: text, close: text) -> text:
+    val pieces = source.split(open)
+    if pieces.len() < 2: return ""
+    pieces[1].split(close)[0]
+
+# "on", "off" or "unknown" from a provider's own status reply.
+pub fn fleet_power_observed_v1(provider: text, reply: text) -> text:
+    if provider == "redfish":
+        val state = between_v1(reply.replace(" ", ""), "\"PowerState\":\"", "\"")
+        if state == "On": return "on"
+        if state == "Off": return "off"
+        return "unknown"
+    if provider == "ipmi":
+        if reply.trim() == "Chassis Power is on": return "on"
+        if reply.trim() == "Chassis Power is off": return "off"
+        return "unknown"
+    if provider == "amt" or provider == "dash":
+        val state = between_v1(reply, "PowerState>", "<")
+        if state == "2": return "on"
+        if ["6", "8", "12", "13"].contains(state): return "off"
+    "unknown"
+
+# requested action + what was seen afterwards -> what staff may be told.
+pub fn fleet_power_outcome_v1(action: text, accepted: bool, observed: text) -> text:
+    if action == "observe":
+        if observed == "on": return "VerifiedOn"
+        if observed == "off": return "VerifiedOff"
+        return "Unknown"
+    if not accepted: return "Failed"
+    if action == "on" and observed == "on": return "VerifiedOn"
+    if (action == "graceful_off" or action == "force_off"):
+        if observed == "off": return "VerifiedOff"
+        if observed == "unknown": return "OffUnconfirmed"
+    "Pending"
+
+pub struct FleetPowerResultV1:
+    provider: text
+    outcome: text
+    observed: text
+    detail: text
+
+fn observe_now_v1(host: FleetHostV1) -> text:
+    val request = fleet_power_request_v1(host, "observe", false)
+    if request.is_err(): return "unknown"
+    val argv = request.unwrap().argv
+    val ran = process_run_timeout(argv[0], argv.slice(1, argv.len()), 25000)
+    if ran.2 != 0: return "unknown"
+    fleet_power_observed_v1(request.unwrap().provider, ran.0)
+
+pub fn fleet_power_run_v1(host: FleetHostV1, action: text, maintenance: bool) -> Result<FleetPowerResultV1, text>:
+    val request = fleet_power_request_v1(host, action, maintenance)?
+    if action == "observe":
+        val seen = observe_now_v1(host)
+        return Ok(FleetPowerResultV1(provider: request.provider, outcome: fleet_power_outcome_v1(action, true, seen), observed: seen, detail: ""))
+    var accepted = false
+    var detail = ""
+    if request.provider == "wol": accepted = send_wol_packet(request.mac)
+    else:
+        val ran = process_run_timeout(request.argv[0], request.argv.slice(1, request.argv.len()), 25000)
+        accepted = ran.2 == 0
+        # sshd dying with the host is the normal end of a shutdown request.
+        if request.provider == "ssh" and ran.2 == 255 and ran.1.contains("closed by remote host"): accepted = true
+        if not accepted: detail = ran.1.trim()
+    val observed = observe_now_v1(host)
+    Ok(FleetPowerResultV1(provider: request.provider, outcome: fleet_power_outcome_v1(action, accepted, observed), observed: observed, detail: detail))

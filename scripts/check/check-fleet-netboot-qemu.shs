@@ -1,0 +1,143 @@
+#!/bin/sh
+# End-to-end fleet network boot on emulated PCs:
+#   OVMF (UEFI pflash) -> PXE -> iPXE -> orchestrator HTTP script -> kernel ->
+#   iSCSI root from tgtd -> signed receipt -> drain -> fence -> new clone.
+# Proves: real firmware chain, private volumes, fencing, patron data gone after
+# reset, read-only game LUN, optional local SSD used, repaired and done without.
+# Does NOT prove: Windows, physical boards, Secure Boot, DHCP on a real LAN
+# (QEMU user networking supplies DHCP/TFTP), performance.
+#
+# usage: check-fleet-netboot-qemu.shs [--keep]
+#   SIMPLE_BIN       Simple launcher                       (default bin/simple)
+#   FLEET_LAB_ROOT   unpacked packages: qemu-system-x86, ovmf, ipxe, tgt,
+#                    busybox-static, open-iscsi, linux-image/modules
+# exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked)
+set -u
+repo=$(cd "$(dirname "$0")/../.." && pwd); cd "$repo" || exit 2
+SIMPLE_BIN=${SIMPLE_BIN:-bin/simple}; R=${FLEET_LAB_ROOT:-}
+keep=0; [ "${1:-}" = --keep ] && keep=1
+error() { echo "ERROR - nothing was checked: $*"; exit 2; }
+[ -n "$R" ] || error "set FLEET_LAB_ROOT"
+KVER=$(ls "$R/usr/lib/modules" 2>/dev/null | head -1)
+for f in usr/bin/qemu-system-x86_64 usr/sbin/tgtd usr/sbin/tgtadm usr/sbin/iscsistart usr/bin/busybox usr/lib/ipxe/ipxe.efi \
+    usr/share/OVMF/OVMF_CODE_4M.fd usr/share/OVMF/OVMF_VARS_4M.fd "boot/vmlinuz-$KVER"; do [ -e "$R/$f" ] || error "missing $R/$f"; done
+[ -w /dev/kvm ] || error "/dev/kvm is not writable"
+command -v mkfs.ext4 > /dev/null && command -v cpio > /dev/null && command -v zstd > /dev/null || error "need mkfs.ext4, cpio, zstd"
+export LD_LIBRARY_PATH="$R/usr/lib/x86_64-linux-gnu:$R/lib/x86_64-linux-gnu"
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/fleet-lab-XXXXXX"); F=; pids=
+BASE=${FLEET_LAB_PORT:-18960}
+cleanup() { for p in $pids; do kill -9 "$p" 2>/dev/null; done; [ $keep = 1 ] && echo "kept $W" || rm -rf -- "$W"; }
+trap cleanup EXIT; trap 'exit 1' INT TERM
+fail() { echo "FAIL - $*"; tail -n 25 "$W"/seat-0*.log "$W"/serve*.log 2>/dev/null | tr -d '\033' | cut -c1-200; keep=1; exit 1; }
+checks=0; ok() { checks=$((checks + 1)); echo "ok $checks - $*"; }
+fleet() { c=$1; shift; "$SIMPLE_BIN" run src/app/orchestrator/fleet/main.spl "$c" "$F" "$@" 2>> "$W/cli.err" | grep -a "kind: fleet" | tee -a "$W/cli.log"; }
+want() { p=$1; shift; out=$(fleet "$@"); case "$out" in *"$p"*) ;; *) fail "$* : expected '$p', got: $out $(grep -a '^error' "$W/cli.err" | tail -2)";; esac; }
+seat_wait() { n=0; while [ "$(grep -ac "$2" "$W/$1.log")" -lt "$3" ]; do n=$((n + 1)); [ $n -gt "${4:-180}" ] && fail "$1 never printed '$2' ($3 times)"; sleep 1; done; }
+
+# --- images -----------------------------------------------------------------
+I=$W/initrd; mkdir -p "$I/bin" "$I/sbin" "$I/mod" "$W/os/bin" "$W/os/sbin" "$W/tftp" "$W/src"
+cp "$R/usr/bin/busybox" "$I/bin/"; cp "$R/usr/bin/busybox" "$W/os/bin/"
+for a in $("$R/usr/bin/busybox" --list); do case $a in busybox|init) ;; *) ln -s busybox "$I/bin/$a"; ln -s busybox "$W/os/bin/$a";; esac; done
+cp scripts/check/fleet_lab/seat_init.shs "$I/init"; cp scripts/check/fleet_lab/seat_init.shs "$W/os/sbin/init"; chmod 0755 "$I/init" "$W/os/sbin/init"
+printf '#!/bin/sh\n[ "$1" = bound ] && ifconfig "$interface" "$ip" netmask "$subnet" && route add default gw "$router"\nexit 0\n' > "$I/udhcpc.sh"; chmod 0755 "$I/udhcpc.sh"
+for m in qemu_fw_cfg scsi_transport_iscsi libiscsi libiscsi_tcp iscsi_tcp; do
+  zstd -dqf "$(find "$R/usr/lib/modules/$KVER" -name "$m.ko.zst")" -o "$I/mod/$m.ko" || error "module $m"; done
+cp "$R/usr/sbin/iscsistart" "$I/sbin/"
+for l in $(ldd "$R/usr/sbin/iscsistart" | grep -o '/[^ ]*'); do mkdir -p "$I$(dirname "$l")"; cp -L "$l" "$I$l"; done
+mkdir -p "$I/lib/x86_64-linux-gnu"; find "$I" -name '*.so*' ! -name 'ld-linux*' -exec cp -n {} "$I/lib/x86_64-linux-gnu/" \; 2>/dev/null
+(cd "$I" && find . | cpio -o -H newc --quiet | gzip -1) > "$W/src/initrd" || error initrd
+cp "$R/boot/vmlinuz-$KVER" "$W/src/kernel"
+truncate -s 32M "$W/src/os.raw"; mkfs.ext4 -q -d "$W/os" "$W/src/os.raw" || error "os image"
+head -c 4194304 /dev/urandom > "$W/src/game.raw"
+truncate -s 64M "$W/library.raw"; mkfs.ext4 -q "$W/library.raw"
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+release() { # name kind write parts...
+  n=$1; { printf 'apiVersion: orchestration.simple/v1alpha1\nkind: ImageRelease\nmetadata:\n    name: %s\nspec:\n    kind: "%s"\n    write: "%s"\n    source: "lab"\n    licenseRef: "lab-no-license"\n' "$1" "$2" "$3"
+    [ "$2" = os ] && printf '    cmdline: "console=ttyS0 quiet panic=5"\n'; echo '    parts:'; shift 3
+    for p in "$@"; do printf '        - role: "%s"\n          path: "%s"\n          sha256: "%s"\n' "${p%%=*}" "$W/src/${p#*=}" "$(sum "$W/src/${p#*=}")"; done; } > "$W/$n.sdn"; }
+release seat-os os private kernel=kernel initrd=initrd disk=os.raw
+release game-a game read_only disk=game.raw
+
+# --- one site per seat --------------------------------------------------------
+# tgtd ignores SIGTERM, hence kill -9 in cleanup.
+# QEMU user networking makes every seat appear as 127.0.0.1, and a fleet
+# rightly refuses two seats with one address, so each seat gets its own
+# controller, target daemon and ports.
+for s in 1 2; do head -c 24 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > "$W/seat-0$s.key"; done
+item() { printf '        - kind: %s\n          metadata:\n              name: %s\n          spec:\n' "$1" "$2"; shift 2; for l in "$@"; do printf '              %s\n' "$l"; done; }
+site() { # number profile extra-host-lines...
+  s=$1; profile=$2; shift 2; F=$W/site$s; mkdir -p "$F"
+  PS=$((BASE + s * 10)); PA=$((PS + 1)); PI=$((PS + 2)); export TGT_IPC_SOCKET="$W/tgt$s.sock"
+  { printf 'apiVersion: orchestration.simple/v1alpha1\nkind: FleetSet\nmetadata:\n    name: lab\nspec:\n    items:\n'
+    item BootService boot 'interface: "lab0"' 'subnet: "10.0.2.0"' 'dhcpMode: "proxy"' "scriptUrl: \"http://10.0.2.2:$PS\"" "artifactUrl: \"http://10.0.2.2:$PA\"" 'firstStage: "ipxe.efi"'
+    item StoragePool pool 'backend: "tgt"' 'portalHost: "10.0.2.2"' "portalPort: $PI" 'iqnPrefix: "iqn.2026-12.kr.simple.lab"' 'cloneMode: "copy"' 'minFree: "64Mi"' "adminTool: \"$R/usr/sbin/tgtadm\""
+    item BootProfile diskless 'mode: "diskless"' 'osImageRef: "seat-os"' 'gameImageRefs: ["game-a"]' 'localStorage: "forbidden"' 'storagePoolRef: "pool"'
+    item BootProfile hybrid 'mode: "diskless_local_games"' 'osImageRef: "seat-os"' 'gameImageRefs: ["game-a"]' 'localStorage: "optional"' 'storagePoolRef: "pool"'
+    item FleetHost "seat-0$s" "assetId: \"LAB-$s\"" "macs: [\"52:54:00:77:00:0$s\"]" 'address: "127.0.0.1"' "profileRef: \"$profile\"" "agentKeyFile: \"$W/seat-0$s.key\"" "$@"
+    # Never booted: its volume is what a seat must not be able to open.
+    item FleetHost neighbour 'assetId: "LAB-9"' 'macs: ["52:54:00:77:00:09"]' 'address: "10.77.0.109"' 'profileRef: "diskless"' "agentKeyFile: \"$W/none.key\""
+  } > "$W/site$s.sdn"
+  want initialized fleet-init; want applied fleet-apply "$W/site$s.sdn"
+  for n in seat-os game-a; do want admitted fleet-image-import "$W/$n.sdn"; want active fleet-image-promote $n 1 active; done
+  "$R/usr/sbin/tgtd" -f --iscsi portal=127.0.0.1:$PI > "$W/tgtd$s.log" 2>&1 & pids="$pids $!"
+  "$R/usr/bin/busybox" httpd -f -p 127.0.0.1:$PA -h "$F/objects" & pids="$pids $!"
+  "$SIMPLE_BIN" run src/app/orchestrator/fleet/main.spl fleet-serve "$F" 127.0.0.1 $PS --plaintext-boot-network > "$W/serve$s.log" 2>&1 & pids="$pids $!"
+  n=0; until "$R/usr/bin/busybox" nc -w 1 127.0.0.1 $PS < /dev/null > /dev/null 2>&1; do n=$((n + 1)); [ $n -gt 60 ] && fail "boot service did not listen"; sleep 1; done
+  printf '#!ipxe\ndhcp || reboot\nchain http://10.0.2.2:%s/boot/${net0/mac:hexhyp}.ipxe || reboot\n' "$PS" > "$W/tftp/autoexec.ipxe"; }
+cp "$R/usr/lib/ipxe/ipxe.efi" "$W/tftp/"
+
+seat_on() { # number extra-args
+  s=$1; shift; : > "$W/serial$s"; ln -sf "serial$s" "$W/seat-0$s.log"; [ -e "$W/vars$s.fd" ] || cp "$R/usr/share/OVMF/OVMF_VARS_4M.fd" "$W/vars$s.fd"
+  "$R/usr/bin/qemu-system-x86_64" -L "$R/usr/share/qemu" -L "$R/usr/share/seabios" -machine q35,accel=kvm -cpu host -m 1024 -display none -no-user-config \
+    -drive "if=pflash,format=raw,readonly=on,file=$R/usr/share/OVMF/OVMF_CODE_4M.fd" -drive "if=pflash,format=raw,file=$W/vars$s.fd" \
+    -netdev "user,id=n,tftp=$W/tftp,bootfile=ipxe.efi" -device "virtio-net-pci,netdev=n,mac=52:54:00:77:00:0$s,bootindex=1,romfile=" \
+    -fw_cfg "name=opt/simple/agentkey,file=$W/seat-0$s.key" -device virtio-rng-pci \
+    -monitor "tcp:127.0.0.1:$((PS + 3)),server,nowait" -serial "file:$W/serial$s" "$@" > "$W/qemu$s.log" 2>&1 & eval "vm$s=$!"; pids="$pids $!"; }
+
+# --- seat-01: diskless, patron writes, unclean restart, drain, reset ------------
+site 1 diskless
+want "status: preparing" fleet-prepare neighbour lease-9 1 default op-1
+want "status: preparing" fleet-prepare seat-01 lease-1 1 default op-1
+seat_on 1; seat_wait seat-01 "patron wrote private data epoch=1" 1
+grep -aq "receipt state=booted residue=0 -> ready" "$W/serial1" || fail "seat-01 first boot was not accepted"
+grep -aq "running from /dev/sd" "$W/serial1" || fail "seat-01 root is not the network volume"
+ok "UEFI firmware network-booted seat-01 onto its private iSCSI root and it became ready"
+grep -aq "NEIGHBOUR VOLUME OPENED\|GAME LUN WRITABLE" "$W/serial1" && fail "a neighbour volume or a write to a shared image was admitted"
+grep -aq "neighbour volume refused" "$W/serial1" && grep -aq "game lun read-only sha256=$(sum "$W/src/game.raw")" "$W/serial1" || fail "isolation evidence missing"
+ok "a neighbour's volume was refused to a seat claiming its name, and the shared game LUN was read-only and byte-exact"
+old=$(sum "$F/overlays/seat-01.e1.seat-os"); [ "$old" != "$(sum "$W/src/os.raw")" ] || fail "patron write never reached the overlay"
+printf 'system_reset\n' | timeout 3 "$R/usr/bin/busybox" nc 127.0.0.1 $((PS + 3)) > /dev/null 2>&1
+seat_wait seat-01 "receipt state=booted residue=1 -> ready" 1
+ok "control: a plain restart keeps patron data, so the residue probe can see it"
+seat_wait seat-01 "patron wrote private data epoch=1" 2
+want host-not-drained fleet-reset seat-01 lease-1 1 op-2
+want draining fleet-drain seat-01 lease-1 1
+seat_wait seat-01 "receipt state=stopping residue=0 -> drained" 1
+want "status: resetting" fleet-reset seat-01 lease-1 1 op-2
+seat_wait seat-01 "receipt state=booted residue=0 -> clean" 1
+[ "$(ls "$F/overlays" | grep seat-01)" = seat-01.e2.seat-os ] || fail "old overlay survived: $(ls "$F/overlays")"
+"$R/usr/sbin/tgtadm" --lld iscsi --op show --mode target | grep -q "seat-01.e1" && fail "old target survived"
+[ "$(sum "$F/objects/$(sum "$W/src/os.raw")")" = "$(sum "$W/src/os.raw")" ] || fail "golden image changed"
+ok "drain and reset removed the old volume and target; fresh boot was pristine; golden image unchanged"
+want "status: ready" fleet-prepare seat-01 lease-2 2 default op-3
+ok "the clean standby was leased again without a reboot"
+kill "$vm1"
+
+# --- seat-02: optional local SSD ------------------------------------------------
+site 2 hybrid 'disks:' '    - stableId: "LABSSD0002"' '      capacity: "64Mi"' '      role: "managed_game_library"'
+ssd="-drive if=none,id=lib,format=raw,file=$W/library.raw -device virtio-blk-pci,drive=lib,serial=LABSSD0002"
+want "status: preparing" fleet-prepare seat-02 lease-1 1 default op-1
+seat_on 2 $ssd; seat_wait seat-02 "receipt state=booted residue=0 -> ready" 1
+grep -aq "library repair game-a@1" "$W/serial2" && ! grep -aq "game lun" "$W/serial2" || fail "game did not come from the local SSD"
+ok "seat-02 found its SSD by serial, filled it by digest and used no game LUN"
+kill "$vm2"; sleep 1
+want "status: resetting" fleet-reset seat-02 lease-1 1 op-2 --force-fence
+seat_on 2; seat_wait seat-02 "receipt state=booted residue=0 -> quarantined" 1
+ok "with the SSD pulled, the seat was quarantined instead of sold without its game"
+kill "$vm2"; sleep 1
+want "status: resetting" fleet-reset seat-02 lease-1 1 op-3 --force-fence
+seat_on 2; seat_wait seat-02 "receipt state=booted residue=0 -> clean" 1
+grep -aq "game lun read-only sha256=$(sum "$W/src/game.raw")" "$W/serial2" || fail "game was not served from the pool"
+ok "the next reset served the same game from the pool and the seat came back clean"
+echo "PASS - $checks fleet network-boot check(s) on QEMU/KVM with OVMF firmware (Linux seat; not Windows, not a physical board)"

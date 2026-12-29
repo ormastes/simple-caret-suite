@@ -1,0 +1,100 @@
+#!/bin/busybox sh
+# Linux lab seat: initramfs that attaches its leased iSCSI volume, inspects it,
+# signs a boot receipt and switches root onto it. The same file is /sbin/init
+# on the OS volume, where it plays the patron and then obeys a drain.
+# Lab only: a production Windows seat runs a service with the same receipt.
+export PATH=/bin:/sbin
+say() { echo "SEAT $*" > /dev/console; }
+
+hmac() { # key on fd via $1 (<=64 ASCII bytes), message on stdin
+  local key="$1" i=0 c ipad= opad= n
+  while [ $i -lt 64 ]; do
+    if [ $i -lt ${#key} ]; then c=$(printf '%d' "'${key:$i:1}"); else c=0; fi
+    ipad="$ipad\\$(printf '%03o' $((c ^ 54)))"; opad="$opad\\$(printf '%03o' $((c ^ 92)))"
+    i=$((i + 1))
+  done
+  cat > /run/msg
+  n=$({ printf "$ipad"; cat /run/msg; } | sha256sum | cut -d' ' -f1 | sed 's/../\\x&/g')
+  { printf "$opad"; printf "$n"; } | sha256sum | cut -d' ' -f1
+}
+
+report() { # state residue games extra-line
+  { printf 'host=%s\nepoch=%s\ngeneration=%s\nnonce=%s\nstate=%s\nboot_id=%s\nimage=%s\ndisks=%s\ngames=%s\nresidue=%s\n' \
+      "$host" "$epoch" "$generation" "$nonce" "$1" "$(cat /proc/sys/kernel/random/boot_id)" "$image" "$disks" "$3" "$2"
+    [ -z "$4" ] || echo "$4"; } > /run/body
+  echo "hmac=$(hmac "$(cat /run/key)" < /run/body)" > /run/mac
+  cat /run/body /run/mac > /run/receipt
+  wget -q -O /run/reply --post-file=/run/receipt "$report" 2>/dev/null
+  say "receipt state=$1 residue=$2 -> $(cat /run/reply 2>/dev/null)"
+}
+
+for word in $(cat /proc/cmdline 2>/dev/null); do case "$word" in simple.*=*) eval "$(echo "$word" | sed "s/^simple\.//; s/=/='/; s/\$/'/")";; esac; done
+
+if [ -e /run/seat-booted ]; then
+  # Second life: this process now runs from the leased network volume.
+  say "running from $(awk '$2=="/"{print $1}' /proc/mounts | tail -1) epoch=$epoch"
+  echo "patron browser history" > /patron-data; sync
+  say "patron wrote private data epoch=$epoch"
+  leaf=$(cat /sys/class/net/eth0/address | tr : -)
+  while sleep 1; do
+    wget -q -O /run/plan "${report%/observe}/boot/$leaf.plan" 2>/dev/null || continue
+    grep -qx "action=restart" /run/plan && grep -qx "nonce=$nonce" /run/plan && break
+  done
+  sync; echo u > /proc/sysrq-trigger; sleep 1
+  report stopping 0 "" ""
+  sleep 1; echo b > /proc/sysrq-trigger; sleep 60
+fi
+
+mkdir -p /proc /sys /dev /run /new
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev; mount -t tmpfs run /run
+for word in $(cat /proc/cmdline); do case "$word" in simple.*=*) eval "$(echo "$word" | sed "s/^simple\.//; s/=/='/; s/\$/'/")";; esac; done
+for m in qemu_fw_cfg scsi_transport_iscsi libiscsi libiscsi_tcp iscsi_tcp; do insmod /mod/$m.ko || say "module $m failed"; done
+cat /sys/firmware/qemu_fw_cfg/by_name/opt/simple/agentkey/raw | tr -d '\n' > /run/key
+ifconfig lo up; ifconfig eth0 up; udhcpc -q -n -i eth0 -s /udhcpc.sh > /dev/null 2>&1
+
+# Disks are found by serial. The kernel name (vda, sdb, ...) is never identity.
+disks=; library=
+for b in /sys/block/vd*; do
+  [ -e "$b/serial" ] || continue
+  s=$(cat "$b/serial"); disks="$disks${disks:+,}$s"
+  [ "$s" = "$localdisk" ] && library=/dev/${b##*/}
+done
+[ -n "$disks" ] || disks=none
+say "boot host=$host epoch=$epoch disks=$disks"
+
+# Managed library: content is trusted by digest only, and repaired in place.
+have=
+if [ -n "$library" ] && mkdir -p /lib-disk && mount -t ext4 "$library" /lib-disk; then
+  for want in $(echo "$localgames" | tr , ' '); do
+    d=${want#*=}
+    if [ "$(sha256sum "/lib-disk/$d" 2>/dev/null | cut -d' ' -f1)" != "$d" ]; then
+      say "library repair ${want%%=*}"
+      wget -q -O "/lib-disk/$d.part" "$artifacts/$d" && [ "$(sha256sum "/lib-disk/$d.part" | cut -d' ' -f1)" = "$d" ] && mv "/lib-disk/$d.part" "/lib-disk/$d"
+    fi
+    [ "$(sha256sum "/lib-disk/$d" 2>/dev/null | cut -d' ' -f1)" = "$d" ] && have="$have${have:+,}$want"
+  done
+  sync; umount /lib-disk
+fi
+
+if [ -z "$iqn" ]; then say "running from RAM"; report booted 0 "$have" ""; while sleep 60; do :; done; fi
+
+login() { timeout 20 /sbin/iscsistart -i "$1" -t "$2" -g 1 -a "${portal%:*}" -p "${portal#*:}" > /run/iscsi.log 2>&1; }
+# Try to open another seat's volume using that seat's own initiator name.
+login "${iqn%:*}:init.neighbour" "${iqn%:*}:neighbour.e1"; sleep 1
+if ls /sys/block | grep -q '^sd'; then say "NEIGHBOUR VOLUME OPENED"; else say "neighbour volume refused: $(tail -1 /run/iscsi.log)"; fi
+login "$initiator" "$iqn" || say "iscsi login failed: $(tail -1 /run/iscsi.log)"
+n=0; while [ ! -b /dev/sda ] && [ $n -lt 50 ]; do sleep 0.2; n=$((n + 1)); done; sleep 1
+os=
+for b in /sys/block/sd*; do
+  dev=/dev/${b##*/}
+  if [ "$(cat "$b/ro")" = 1 ]; then
+    dd if=/dev/zero of="$dev" bs=512 count=1 2>/dev/null && say "GAME LUN WRITABLE" || say "game lun read-only sha256=$(sha256sum "$dev" | cut -d' ' -f1)"
+  else os=$dev; fi
+done
+sum=$(sha256sum "$os" | cut -d' ' -f1)
+mount -t ext4 "$os" /new || say "root mount failed"
+residue=0; [ -e /new/patron-data ] && residue=1
+report booted $residue "$have" "os_sha256=$sum"
+for m in proc sys dev run; do mkdir -p /new/$m; mount --move /$m /new/$m; done
+touch /new/run/seat-booted
+exec switch_root /new /sbin/init

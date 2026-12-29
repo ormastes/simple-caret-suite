@@ -1,0 +1,46 @@
+# Boot-network HTTP: per-host scripts out, signed seat receipts in. Bulk image
+# bytes are served by a native file server over <root>/objects.
+# ponytail: plaintext, one request at a time; receipts are HMACed, scripts are
+# not. Put TLS in front (or use signed iPXE) before leaving an isolated VLAN.
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer, SecureServerPolicy, plaintext_development_capability}
+use std.nogc_sync_mut.http_server.router.Router
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus, http_method_to_text}
+use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io_runtime.{file_read_result}
+
+fn boot_leaf_valid_v1(leaf: text) -> bool:
+    if leaf.len() != 22: return false
+    if not leaf.ends_with(".ipxe") and not leaf.ends_with(".plan"): return false
+    for ch in leaf.substring(0, 17):
+        if not "0123456789abcdef-".contains(ch): return false
+    true
+
+fn plain_v1(status: HttpStatus, body: text) -> HttpResponse:
+    HttpResponse(status: status, headers: [("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")], body: body)
+
+pub fn fleet_service_reply_v1(root: text, method: text, path: text, body: text, accept_receipt: fn(text) -> Result<text, text>) -> HttpResponse:
+    if method == "GET" and path == "/healthz": return plain_v1(HttpStatus.Ok, "ok\n")
+    if method == "GET" and path.starts_with("/boot/"):
+        val leaf = path.substring(6, path.byte_len())
+        if not boot_leaf_valid_v1(leaf) or not file_exists(root + "/http/boot/" + leaf): return plain_v1(HttpStatus.NotFound, "unknown host\n")
+        val script = file_read_result(root + "/http/boot/" + leaf)
+        if script.is_err(): return plain_v1(HttpStatus.InternalError, "unavailable\n")
+        return plain_v1(HttpStatus.Ok, script.unwrap())
+    if method == "POST" and path == "/observe":
+        val outcome: Result<text, text> = accept_receipt(body)
+        if outcome.is_err(): return plain_v1(HttpStatus.Forbidden, outcome.unwrap_err().split(":")[0] + "\n")
+        return plain_v1(HttpStatus.Ok, outcome.unwrap() + "\n")
+    plain_v1(HttpStatus.NotFound, "not found\n")
+
+fn fleet_handle_v1(root: text, req: HttpRequest, accept_receipt: fn(text) -> Result<text, text>) -> HttpResponse:
+    fleet_service_reply_v1(root, http_method_to_text(req.method), req.path, req.body, accept_receipt)
+
+pub fn fleet_serve_v1(root: text, host: text, port: i64, observe: fn(text) -> Result<text, text>) -> Result<(), text>:
+    if port < 1 or port > 65535: return Err("port-invalid")
+    val capability = plaintext_development_capability("isolated boot network: iPXE scripts and HMAC receipts")?
+    var router = Router.new()
+    router.set_not_found(\req: fleet_handle_v1(root, req, observe))
+    var server = SimpleHttpServer.new(host, port as i32, router)
+    server.with_policy(SecureServerPolicy.plaintext_dev(capability))
+    server.with_inline_accept()
+    server.start_plaintext(capability)

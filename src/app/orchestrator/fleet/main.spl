@@ -1,0 +1,17 @@
+# Fleet-only entry for a site controller. The full orchestrator exposes the
+# same commands; this one links no agent, terminal or container code.
+use app.orchestrator.fleet.fleet_command_v1.fleet_command_v1
+use std.nogc_sync_mut.sosix.host.cli_get_args
+use std.nogc_sync_mut.io_runtime.{exit}
+
+fn fleet_words_from_v1(raw: [text]) -> [text]:
+    var index = 1
+    while index < raw.len():
+        if raw[index].starts_with("fleet-"): return raw.slice(index, raw.len())
+        index = index + 1
+    ["fleet-help"]
+
+fn main():
+    val reply = fleet_command_v1(fleet_words_from_v1(cli_get_args()))
+    print reply.output
+    exit(reply.exit_code)
