@@ -75,9 +75,11 @@ compiler and runs it.
 - A green CI does not mean that every spec ran. `test/specs_not_in_ci.txt` lists
   the others with the reason, and CI prints how many each kind has. Every spec
   that is not listed runs.
-- Most of the listed specs start a Simple program from source. The released
-  compiler can do that (`simple run file.spl`), but it compiles every imported
-  module again at each start: about 17 minutes for `src/app/scv/main.spl`.
+- Some specs start a Simple program from source. The released compiler can do that
+  (`simple run file.spl`), but it compiles every imported module again at each
+  start: over 10 minutes for `src/app/scv/main.spl`. CI therefore builds the SCV
+  and DevHub programs once and gives them to the specs that start them. Specs
+  that start any other program are listed as not run.
 - A job needs exit code 0 and a verdict line that counts every example. CI also
   builds one spec with a wrong expectation and requires it to fail.
 - The specs of the stop control run on Windows, in their own workflow because

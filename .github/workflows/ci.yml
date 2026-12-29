@@ -361,6 +361,8 @@ jobs:
             src/app/ui
             src/app/ui.electron
             src/app/ui.render
+            src/os/smf
+            src/plugins
             config
             scripts/check
             scripts/lib

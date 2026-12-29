@@ -24,7 +24,7 @@ case $group in
 esac
 export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
 # The modules this repository imports but does not hold. Nothing here is replaced.
-for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_os/apps/smux; do
+for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_stdlib/src/plugins _simple_stdlib/src/os/smf _simple_os/apps/smux; do
     case $from in
         _simple_os/*) to=src/os/apps/smux ;;
         *) to=${from#_simple_stdlib/} ;;
@@ -47,15 +47,36 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 out=test/helpers/native_specs
 
-sh scripts/native_specs.shs "$out" $specs
-timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$out/main.spl" --format=native -o build/specs > build/specs.log 2>&1 || {
-    echo "::error::the specs of $group do not build (exit $?)"
+build() { # <source file> <program>
+    timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && return
+    echo "::error::$1 does not build for $group (exit $?)"
     # Each error once, without the snapshot folder and the prefix that differ.
-    grep -E 'rror' build/specs.log | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
+    grep -E 'rror' "$2.log" | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
         sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100
-    tail -n 5 build/specs.log
+    tail -n 5 "$2.log"
     exit 1
 }
+
+# These specs start src/app/<app>/main.spl. It is built once: bin/simple stands in
+# for the compiler and starts the program for `run <that file>`, nothing else.
+case $group in with_*)
+    app=${group#with_}; app=${app%-*}
+    build "src/app/$app/main.spl" "build/$app"
+    [ ! -e bin/simple ] || { echo "ERROR: bin/simple exists" >&2; exit 2; }
+    cat > bin/simple <<SH
+#!/bin/sh
+case "\$1 \$2" in
+    "run src/app/$app/main.spl" | "run $PWD/src/app/$app/main.spl") shift 2; exec "$PWD/build/$app" "\$@" ;;
+esac
+echo "bin/simple of CI only runs src/app/$app/main.spl, not: \$*" >&2
+exit 2
+SH
+    chmod +x bin/simple
+    if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/devhub" DEVHUB_SYSTEM_BIN="$PWD/build/devhub"; fi ;;
+esac
+
+sh scripts/native_specs.shs "$out" $specs
+build "$out/main.spl" build/specs
 [ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
 
 number=0; examples=0; bad=""
