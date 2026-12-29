@@ -1,9 +1,9 @@
 # Specs CI does not run, one per line: path | kind: reason. Every other *_spec.spl
 # under test/ is run (scripts/ci/spec_groups.shs). Remove a line when its reason
 # is gone. CI prints how many specs each kind has.
-test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: zip_entries of the release/1.0.0 stdlib now returns nothing for an archive with unsafe names, so inspect_spk_bytes_v1 answers SPK_INVALID_ZIP, not SPK_PATH_TRAVERSAL
-test/01_unit/app/devhub/adapter_outlook_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
-test/01_unit/app/devhub/oauth_form_encoding_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
+test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: line 188, 189; see doc/08_tracking/bug/spk_path_traversal_reported_as_invalid_zip_2026-12-30.md
+test/01_unit/app/devhub/adapter_outlook_spec.spl | does not build natively: std.oauth2 line 83; see doc/08_tracking/bug/native_block_if_value_followed_by_tuple_line_2026-12-30.md
+test/01_unit/app/devhub/oauth_form_encoding_spec.spl | does not build natively: std.oauth2 line 83; see doc/08_tracking/bug/native_block_if_value_followed_by_tuple_line_2026-12-30.md
 test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 185
 test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 49, 54, 58, 63, 72, 76, 81, 83, 87, 92
 test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | starts Simple source, which the released compiler builds anew at each start: its probe starts bridge_worker.spl with the interpreter
