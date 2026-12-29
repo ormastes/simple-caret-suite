@@ -396,6 +396,12 @@ while [ -n "$again" ]; do
     done
 done
 find "$out" -name '*.spl' -exec sed -i -E "s/^( *(export +)?(lazy +)?use +(lazy +)?)test\\.(support|fixtures|helpers)\\./\\1$module.shared.\\5./; s/($module)\\.shared\\.helpers\\.native_specs\\./\\1./" {} +
+# Their std.spec `fail` is the one of the harness: it is counted, and the
+# compiler takes the private `fail` of a library module for it.
+[ ! -d "$out/shared" ] || for used in $(grep -rlE '(^ *|: )fail\(.*\) *$' "$out/shared" --include='*.spl'); do
+    ! grep -vE '^use std\.(nogc_sync_mut\.)?spec\.' "$used" | grep -qE '^(pub )?fn fail\(|^use .*[{, .]fail[,} ]*$' || continue
+    sed -i -E "s|^( *)fail\((.*)\) *\$|\1native_fail(\2, \"${used#"$out"/shared/}\")|; s|: fail\((.*)\) *\$|: native_fail(\1, \"${used#"$out"/shared/}\")|; 0,/^use /s/^use /use $module.harness.{native_fail}\nuse /" "$used"
+done
 cat > "$out/main.spl" <<SPL
 use std.io_runtime.{env_get_or}
 use $module.harness.{native_verdict}$uses
