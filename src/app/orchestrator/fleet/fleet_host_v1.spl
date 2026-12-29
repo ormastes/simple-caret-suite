@@ -172,11 +172,14 @@ pub fn fleet_host_reset_v1(state: FleetStateV1, set: FleetSetV1, name: text, lea
 fn receipt_fields_v1(source: text) -> Result<Dict<text, text>, text>:
     if source.byte_len() > 16384: return Err("receipt-too-large")
     var fields: Dict<text, text> = {}
+    var seen_hmac = false
     for line in source.trim().split("\n"):
+        if seen_hmac: return Err("receipt-trailing-data")
         val cut = line.index_of("=") ?? -1
         if cut <= 0: return Err("receipt-malformed")
         val key = line.substring(0, cut)
         if fields.contains_key(key): return Err("receipt-duplicate-field")
+        if key == "hmac": seen_hmac = true
         fields[key] = line.substring(cut + 1, line.byte_len())
     for key in ["host", "epoch", "generation", "nonce", "state", "boot_id", "image", "disks", "games", "residue", "hmac"]:
         if not fields.contains_key(key): return Err("receipt-missing-" + key)
@@ -225,8 +228,9 @@ pub fn fleet_host_observe_v1(state: FleetStateV1, set: FleetSetV1, source: text,
     if fields["state"] != "booted": return Err("receipt-state-unknown")
     if not ["preparing", "resetting", "ready", "clean"].contains(phase): return Err("receipt-unexpected: booted in " + phase)
     if fields["boot_id"].len() < 16: return Err("receipt-boot-id-invalid")
-    state.put(fleet_host_key_v1(name, "disks_seen"), fields["disks"])
     val waiting = phase == "preparing" or phase == "resetting"
+    if not waiting and fields["generation"] != state.get(fleet_host_key_v1(name, "generation")): return Err("receipt-stale")
+    state.put(fleet_host_key_v1(name, "disks_seen"), fields["disks"])
     var next = phase
     if waiting:
         var fault = receipt_fault_v1(state, name, fields)
@@ -263,9 +267,11 @@ pub fn fleet_restore_targets_v1(state: FleetStateV1, set: FleetSetV1) -> Result<
         val listing = fleet_target_listing_v1(pool)?
         if fleet_target_present_v1(listing, iqn): continue
         var luns: [FleetLunV1] = []
-        for key in state.keys_under(fleet_host_key_v1(host.name, "lun.")):
+        val lun_prefix = fleet_host_key_v1(host.name, "lun.")
+        for key in state.keys_under(lun_prefix):
             val row = state.get(key).split("|")
-            luns.push(FleetLunV1(lun: (key.split("lun.")[1].to_int() ?? 0), image: row[0], digest: row[1], writable: row[2] == "rw", backing: row[3]))
+            val lun_text = key.substring(lun_prefix.byte_len(), key.byte_len())
+            luns.push(FleetLunV1(lun: (lun_text.to_int() ?? 0), image: row[0], digest: row[1], writable: row[2] == "rw", backing: row[3]))
         val plan = FleetBootPlanV1(host: host.name, address: host.address, profile: "", mode: "", epoch: 0, generation: 0, nonce: "", pool: pool.name,
             iqn: iqn, initiator: state.get(fleet_host_key_v1(host.name, "initiator")), os_image: "", kernel: "", initrd: "", cmdline: "", luns: luns,
             local_games: [], local_disk: "", pins: [], notes: [])

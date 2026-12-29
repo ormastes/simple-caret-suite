@@ -153,7 +153,8 @@ pub fn fleet_render_ipxe_v1(plan: FleetBootPlanV1, set: FleetSetV1) -> text:
 pub fn fleet_render_agent_plan_v1(plan: FleetBootPlanV1, set: FleetSetV1) -> text:
     var out = ""
     for word in fleet_agent_words_v1(plan, set).split(" "):
-        out = out + word.replace("simple.", "") + "\n"
+        val line = if word.starts_with("simple."): word.substring(7, word.byte_len()) else: word
+        out = out + line + "\n"
     var index = 0
     for lun in plan.luns:
         out = out + "lun." + lun.lun.to_text() + "=" + lun.image + (if lun.writable: ",rw" else: ",ro") + "\n"

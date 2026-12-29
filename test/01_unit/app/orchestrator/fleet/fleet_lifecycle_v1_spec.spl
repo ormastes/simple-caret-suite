@@ -131,8 +131,13 @@ describe "Fleet seat lifecycle":
         expect(read_v1(root + "/overlays/seat-01.e2.seat-os")).to_equal("os-one")
         # @capture(protocol_json): the clean verdict and the next lease on the same standby
         step("Accept the fresh boot and lease the clean standby without another reboot")
-        expect(observe(root, receipt(root, "seat-01", key_one, "booted", boot_b, "", "", "0"))).to_contain("status: clean,")
+        val clean_receipt = receipt(root, "seat-01", key_one, "booted", boot_b, "disk-clean", "", "0")
+        expect(observe(root, clean_receipt)).to_contain("status: clean,")
         expect(fleet(["fleet-prepare", root, "seat-01", "s-101", "2", "default", "op-3"])).to_contain("status: ready,")
+        step("Reject a replayed generation-1 receipt after standby reuse to generation 2")
+        expect(observe(root, clean_receipt)).to_contain("receipt-stale")
+        expect(field(root, "seat-01", "generation")).to_equal("2")
+        expect(field(root, "seat-01", "disks_seen")).to_equal("disk-clean")
         done(root)
 
     it "rejects forged and stale receipts and quarantines honest bad news":
@@ -143,6 +148,7 @@ describe "Fleet seat lifecycle":
         expect(observe(root, receipt(root, "seat-01", key_two, "booted", boot_a, "", "", "0"))).to_contain("receipt-unauthentic")
         val honest = receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "3")
         expect(observe(root, honest.replace("residue=3", "residue=0"))).to_contain("receipt-unauthentic")
+        expect(observe(root, receipt(root, "seat-01", key_one, "booted", boot_a, "", "", "0") + "os_sha256=deadbeef\n")).to_contain("receipt-trailing-data")
         expect(field(root, "seat-01", "phase")).to_equal("preparing")
         # @capture(protocol_json): the quarantine reason staff will see
         step("Accept the honest receipt that reports patron residue")

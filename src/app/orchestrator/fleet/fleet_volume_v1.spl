@@ -75,13 +75,19 @@ pub fn fleet_export_v1(pool: FleetPoolV1, plan: FleetBootPlanV1, tid: i64) -> Re
     if not fleet_target_present_v1(listing, plan.iqn): return Err("iscsi-target-not-observed")
     Ok(())
 
+fn fleet_target_line_present_v1(listing: text, tid: i64, iqn: text) -> bool:
+    val want = "Target " + tid.to_text() + ": " + iqn
+    for line in listing.split("\n"):
+        if line.trim() == want: return true
+    false
+
 # Fence first, delete second. `--force` drops the live session; the target
 # listing afterwards is the proof that no writer has a path to the volume.
 # A target that is already gone is an achieved fence, so retries converge.
 pub fn fleet_fence_v1(pool: FleetPoolV1, iqn: text, tid: i64) -> Result<(), text>:
     val before = listing_v1(pool)?
     if fleet_target_present_v1(before, iqn):
-        if not before.contains("Target " + tid.to_text() + ": " + iqn): return Err("iscsi-target-id-mismatch")
+        if not fleet_target_line_present_v1(before, tid, iqn): return Err("iscsi-target-id-mismatch")
         tool_v1(pool, tgt_v1("--op delete --mode target --force --tid " + tid.to_text()))?
         val after = listing_v1(pool)?
         if fleet_target_present_v1(after, iqn): return Err("iscsi-fence-unproven")

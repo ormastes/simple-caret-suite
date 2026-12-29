@@ -170,11 +170,17 @@ fn fleet_boot_service_v1(meta: ObjectMetaV1, fields: Dict<text, SdnValue>, path:
     val script = fleet_text_v1(fields, "scriptUrl", path, spans)?
     val artifact = fleet_text_v1(fields, "artifactUrl", path, spans)?
     for url in [script, artifact]:
-        if (not url.starts_with("http://") and not url.starts_with("https://")) or url.ends_with("/"):
-            return Err(reject("fleet_url", path, "expected an http(s) URL without a trailing slash", spans))
-    Ok(FleetBootServiceV1(name: meta.name, interface_name: fleet_text_v1(fields, "interface", path, spans)?,
+        if url.contains(",") or (not url.starts_with("http://") and not url.starts_with("https://")) or url.ends_with("/"):
+            return Err(reject("fleet_url", path, "expected an http(s) URL without a trailing slash or ','", spans))
+    val iface = fleet_text_v1(fields, "interface", path, spans)?
+    if iface.contains(","):
+        return Err(reject("fleet_text", path + ".interface", "interface may not contain ','", spans))
+    val first_stage = fleet_text_v1(fields, "firstStage", path, spans)?
+    if first_stage.contains(","):
+        return Err(reject("fleet_text", path + ".firstStage", "firstStage may not contain ','", spans))
+    Ok(FleetBootServiceV1(name: meta.name, interface_name: iface,
         subnet: subnet, dhcp_mode: mode, dhcp_range: range, script_url: script, artifact_url: artifact,
-        first_stage: fleet_text_v1(fields, "firstStage", path, spans)?))
+        first_stage: first_stage))
 
 fn fleet_pool_v1(meta: ObjectMetaV1, fields: Dict<text, SdnValue>, path: text, spans: Dict<text, SdnSpan>) -> Result<FleetPoolV1, RejectionV1>:
     only_known(fields, ["backend", "portalHost", "portalPort", "iqnPrefix", "cloneMode", "minFree", "adminTool"], path, spans)?
@@ -271,6 +277,7 @@ fn fleet_power_list_v1(fields: Dict<text, SdnValue>, path: text, spans: Dict<tex
             credential = fleet_text_v1(entry, "credentialRef", at, spans)?
             if not credential.starts_with("file:/"):
                 return Err(reject("fleet_credential", at + ".credentialRef", "expected file:/absolute/path, never a secret", spans))
+            fleet_absolute_v1(credential.substring(5, credential.byte_len()), at + ".credentialRef", spans)?
         out.push(FleetPowerV1(provider: provider, endpoint: endpoint, credential_ref: credential, actions: actions))
         index = index + 1
     Ok(out)

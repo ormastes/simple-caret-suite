@@ -15,7 +15,7 @@ Each refusal names the field path and line in the document.
 # @manual_section: fleet-documents-and-power
 use std.spec.{describe, it, expect, step}
 use app.orchestrator.fleet.fleet_contract_v1.{decode_fleet_set_v1, decode_fleet_image_v1, FleetSetV1, FleetHostV1, FleetPowerV1, fleet_find_host_v1}
-use app.orchestrator.fleet.fleet_boot_v1.fleet_render_dnsmasq_v1
+use app.orchestrator.fleet.fleet_boot_v1.{FleetBootPlanV1, FleetBootServiceV1, fleet_render_dnsmasq_v1, fleet_render_agent_plan_v1}
 use app.orchestrator.fleet.fleet_service_v1.fleet_service_reply_v1
 use app.orchestrator.fleet.fleet_power_v1.{fleet_power_request_v1, fleet_power_observed_v1, fleet_power_outcome_v1}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
@@ -58,9 +58,35 @@ describe "Fleet documents and power":
         step("Refuse storage rules that contradict the boot mode")
         expect(refusal("mode: \"diskless\"\n", "mode: \"local_ssd\"\n")).to_equal("fleet_storage")
         expect(refusal("fallbackProfileRef: \"rescue\"", "fallbackProfileRef: \"diskless\"")).to_equal("fleet_reference")
-        step("Refuse an inline secret and a power action the controller lacks")
+        step("Refuse an inline secret, a traversal credential path and a power action the controller lacks")
         expect(refusal("file:/etc/simple/amt.curl", "hunter2")).to_equal("fleet_credential")
+        expect(refusal("file:/etc/simple/amt.curl", "file:/etc/../amt.curl")).to_equal("fleet_path")
         expect(refusal("- provider: \"wol\"\n                    actions: [\"on\"]", "- provider: \"wol\"\n                    actions: [\"graceful_off\"]")).to_equal("fleet_power_action")
+        step("Refuse commas in dnsmasq single-value fields while keeping authoritative dhcpRange")
+        expect(refusal("firstStage: \"snponly.efi\"", "firstStage: \"snponly.efi,bad\"")).to_equal("fleet_text")
+        expect(refusal("interface: \"eth1\"", "interface: \"eth1,lo\"")).to_equal("fleet_text")
+        expect(refusal("scriptUrl: \"http://10.77.0.1:8069\"", "scriptUrl: \"http://10.77.0.1:8069,bad\"")).to_equal("fleet_url")
+        expect(refusal("dhcpMode: \"proxy\"", "dhcpMode: \"authoritative\"\n              dhcpRange: \"10.77.0.100,10.77.0.200,12h\"")).to_equal("accepted")
+
+    it "strips only a leading simple. prefix when rendering the agent plan":
+        # @req REQ-FLEET-BOOT-001
+        val base = venue()
+        val boot = FleetBootServiceV1(name: base.boot.name, interface_name: base.boot.interface_name,
+            subnet: base.boot.subnet, dhcp_mode: base.boot.dhcp_mode, dhcp_range: base.boot.dhcp_range,
+            script_url: "http://simple.local:8069", artifact_url: "http://simple.local:8070",
+            first_stage: base.boot.first_stage)
+        val set = FleetSetV1(boot: boot, pools: base.pools, profiles: base.profiles, hosts: base.hosts)
+        val plan = FleetBootPlanV1(host: "seat-01", address: "10.77.0.101", profile: "diskless", mode: "diskless",
+            epoch: 1, generation: 1, nonce: "0123456789abcdef0123456789abcdef", pool: "nvme-a",
+            iqn: "iqn.2026-12.kr.simple.pcbang:seat-01.e1", initiator: "iqn.2026-12.kr.simple.pcbang:init.seat-01",
+            os_image: "seat-os@1", kernel: "k", initrd: "i", cmdline: "", luns: [],
+            local_games: [], local_disk: "", pins: [], notes: [])
+        val rendered = fleet_render_agent_plan_v1(plan, set)
+        expect(rendered).to_contain("iqn=iqn.2026-12.kr.simple.pcbang:seat-01.e1\n")
+        expect(rendered).to_contain("initiator=iqn.2026-12.kr.simple.pcbang:init.seat-01\n")
+        expect(rendered).to_contain("report=http://simple.local:8069/observe\n")
+        expect(rendered.contains("simple.iqn=")).to_equal(false)
+        expect(rendered.contains("simple.report=")).to_equal(false)
 
     it "rejects an image release that could share a writable system disk":
         # @req REQ-FLEET-DOC-002
