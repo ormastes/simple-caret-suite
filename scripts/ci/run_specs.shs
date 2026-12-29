@@ -32,7 +32,8 @@ build_and_run() { # <spec>...   sets rc and total, output in build/specs.out
         exit 1
     }
     [ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
-    rc=0; timeout 900 ./build/specs > build/specs.out 2>&1 || rc=$?
+    # The released compiler cannot run a source file, so the specs must not find it.
+    rc=0; env -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB timeout 900 ./build/specs > build/specs.out 2>&1 || rc=$?
     cat build/specs.out
 }
 
