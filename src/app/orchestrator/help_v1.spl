@@ -24,6 +24,7 @@ pub fn orchestrator_help_v1() -> OrchestratorValidationReplyV1:
         SdnValue.String("fleet-reset <root> <host> <lease|none> <generation> <operation-id> [--force-fence]"),
         SdnValue.String("fleet-observe <root> <receipt-file>"),
         SdnValue.String("fleet-status <root>"),
+        SdnValue.String("fleet-pool-check <root>"),
         SdnValue.String("fleet-restore <root>  (re-export volumes after a target daemon restart)"),
         SdnValue.String("fleet-power <root> <host> <observe|on|graceful_off|graceful_restart|boot_once_network|force_off> [--maintenance|--dry-run]"),
         SdnValue.String("fleet-serve <root> <listen-ip> <port> --plaintext-boot-network"),

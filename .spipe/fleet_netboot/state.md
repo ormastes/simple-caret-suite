@@ -24,3 +24,6 @@ Verify notes: spec documentation score 99/99 (gate), no blockers. Open warnings:
 `doc/06_spec` mirrors need `spipe-docgen`, which needs a full CLI; `simple lint` reports
 MC-API-001 on public `i64` epochs, revisions, ports and target ids (as sibling
 orchestrator modules do); no NFR document exists beyond the limits in the guide.
+
+Pool alarm: fleet-pool-check (todo 2907 done), lifecycle spec 9/9. The boot lab passes 8/8 with the
+seed and with the native fleet command, and has its own CI workflow (fleet-boot.yml).
