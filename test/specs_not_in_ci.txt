@@ -2,7 +2,6 @@
 # under test/ is run (scripts/ci/spec_groups.shs). Remove a line when its reason
 # is gone. CI prints how many specs each kind has.
 test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: zip_entries of the release/1.0.0 stdlib now returns nothing for an archive with unsafe names, so inspect_spk_bytes_v1 answers SPK_INVALID_ZIP, not SPK_PATH_TRAVERSAL
-test/01_unit/app/devhub/adapter_bitbucket_spec.spl | does not convert: std.spec prevent
 test/01_unit/app/devhub/adapter_outlook_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
 test/01_unit/app/devhub/oauth_form_encoding_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
 test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | runs Simple source, which no released compiler can: line 185
@@ -29,7 +28,6 @@ test/01_unit/app/scv/gateway_draft_cli_v1_spec.spl | does not build natively: st
 test/01_unit/app/scv/gateway_draft_client_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/gateway_service_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/github_issue_bridge_spec.spl | fails: line 154, 163, 173, 176, 177, 182, 185, 194, 196, 205, 211, 227
-test/01_unit/app/scv/github_provider_spec.spl | does not convert: describe under an if
 test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | runs Simple source, which no released compiler can: line 93
 test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
 test/02_integration/app/scv_backend_git_spec.spl | runs Simple source, which no released compiler can: line 61, 62, 63, 64, 82, 83, 84, 85, 86, 87, 88, 89
@@ -38,8 +36,6 @@ test/02_integration/app/scv_changeid_spec.spl | runs Simple source, which no rel
 test/02_integration/app/scv_checkpoint_spec.spl | runs Simple source, which no released compiler can: line 52, 53, 54, 73, 74, 75, 76, 77, 78, 79, 96, 97
 test/02_integration/app/scv_conflict_v2_spec.spl | runs Simple source, which no released compiler can: line 85, 86, 87, 88, 89, 90, 100, 101, 102
 test/02_integration/app/scv_db_bridge_store_it_spec.spl | fails: line 51
-test/02_integration/app/scv_db_evidence_store_it_spec.spl | does not convert: describe under an if
-test/02_integration/app/scv_db_page_store_it_spec.spl | does not convert: describe under an if
 test/02_integration/app/scv_delta_pack_spec.spl | runs Simple source, which no released compiler can: line 35, 36, 37, 42, 43, 48, 49, 50, 55, 56, 57, 62
 test/02_integration/app/scv_diff_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 21, 22, 23, 28, 29, 34, 35, 36
 test/02_integration/app/scv_doctor_spec.spl | runs Simple source, which no released compiler can: line 49, 50, 51, 52, 53, 54, 55, 56, 57, 72, 73, 74
@@ -87,7 +83,7 @@ test/02_integration/app/scv_structural_match_spec.spl | runs Simple source, whic
 test/02_integration/app/scv_structural_pack_v1_spec.spl | runs Simple source, which no released compiler can: line 70, 71, 72, 73, 87, 105, 106, 118, 119, 131, 143, 157
 test/02_integration/app/scv_structural_roots_diff_spec.spl | runs Simple source, which no released compiler can: line 12, 13, 54, 55, 69, 82, 83, 102, 103, 104, 105, 106
 test/02_integration/app/scv_tree_agreement_spec.spl | runs Simple source, which no released compiler can: line 59, 60, 61, 62, 63, 64, 65, 77, 78, 79, 96, 97
-test/02_integration/app/scv_tree_file_link_safety_spec.spl | does not convert: std.spec print_summary
+test/02_integration/app/scv_tree_file_link_safety_spec.spl | runs Simple source, which no released compiler can: starts src/app/scv/main.spl
 test/02_integration/app/scv_tree_object_safety_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 21, 26, 27, 28, 29, 34, 35, 36, 37
 test/02_integration/app/scv_verify_backends_spec.spl | runs Simple source, which no released compiler can: line 55, 56, 57, 75, 76, 77, 78, 79, 80, 94, 95, 96
 test/02_integration/app/scv_wasm_executor_spec.spl | runs Simple source, which no released compiler can: line 21, 22, 23, 37, 38, 43, 44, 49, 50, 56, 61, 62
@@ -96,61 +92,22 @@ test/03_system/app/devhub/feature/devhub_cli_process_spec.spl | needs something 
 test/03_system/app/devhub/feature/devhub_owned_process_spec.spl | needs something CI has not: DEVHUB_OWNED_PROCESS_PROBE_BIN is unset
 test/03_system/app/devhub/feature/minio_binary_put_spec.spl | needs something CI has not: DEVHUB_MINIO_BINARY_BIN is unset
 test/03_system/app/devhub/messenger/native_binary_messaging_mcp_worker_spec.spl | runs Simple source, which no released compiler can: line 39, 43, 47, 49, 50
-test/03_system/app/llm_caret/caret_observer_silent_child_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
+test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | runs Simple source, which no released compiler can: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | runs Simple source, which no released compiler can: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | runs Simple source, which no released compiler can: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | runs Simple source, which no released compiler can: starts src/app/llm_caret/cs_main.spl
 test/03_system/app/llm_caret/feature/llm_caret_messaging_plugin_runtime_spec.spl | needs something CI has not: plugins/llm_caret_messaging/.mcp.json is not in this repository; line 41, 42, 43, 44, 45, 46, 48, 49, 51, 52, 53, 54
 test/03_system/app/llm_caret/infra_servers_system_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_linux_acceptance_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_agent_terminal_context_v2_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_authorized_execution_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_cleanup_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_execution_store_owned_v3_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_execution_windows_progress_v4_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_owned_writer_kernel_acceptance_v1_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_primary_geometry_record_v1_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_runtime_exec_cancellation_interlock_v3_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_runtime_exec_cleanup_guard_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_terminal_wait_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/windows_execution_origin_v4_spec.spl | does not convert: after_each
 test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
 test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/windows_journal_store_native_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_JOURNAL_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl | runs Simple source, which no released compiler can: line 143
-test/03_system/app/scv/feature/scv_build_capture_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_config_command_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
-test/03_system/app/scv/feature/scv_config_solver_and_conflicts_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_config_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_gates_spec.spl | does not convert: its evidence modules load std.spec
+test/03_system/app/scv/feature/scv_config_command_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
 test/03_system/app/scv/feature/scv_gateway_ci_http_and_g06_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | runs Simple source, which no released compiler can: it starts src/app/scv/gateway_main.spl
-test/03_system/app/scv/feature/scv_gateway_draft_store_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_gateway_draft_sync_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_gateway_github_publish_v2_spec.spl | does not convert: early return in an example that shares values
-test/03_system/app/scv/feature/scv_gateway_github_topic_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_gateway_publish_cli_v2_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_gateway_signed_ci_e2e_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/03_system/app/scv/feature/scv_gateway_snapshot_replication_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
-test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_fault_injection_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
-test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | runs Simple source, which no released compiler can: starts src/app/sj/plan_main.spl
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | runs Simple source, which no released compiler can: starts src/app/sj/review_main.spl
 test/03_system/app/scv/feature/scv_machine_policy_switches_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.snapshot_links needs rt_snapshot_symlink_create_nofollow_v1, which the rc.89 runtime lacks
-test/03_system/app/scv/feature/scv_merge_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_native_history_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_restore_mutation_owner_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_restore_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_solver_host_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_solver_simple_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_storage_publication_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_storage_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_tags_immutability_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_verified_host_operations_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_wal_batch_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/simple_distributed_textual_databases_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/tools/llm/llm_caret_claude_cli_feature_contract_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/03_system/tools/llm/llm_caret_live_comprehensive_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/tools/llm/llm_caret_live_spec.spl | does not convert: slow_it, which std.spec runs only on request

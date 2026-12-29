@@ -1,0 +1,87 @@
+#!/bin/sh
+# What scripts/native_specs.shs must refuse and what it must count.
+# test/01_unit/ci/native_spec_forms_spec.spl has the forms it converts.
+set -eu
+cd "$(dirname "$0")/../.."
+dir=$(mktemp -d); trap 'rm -r "$dir"' EXIT
+number=0
+
+example='    it "a":
+        expect(1).to_equal(1)'
+
+check() { # <OK or part of the refusal> <spec text>
+    number=$((number + 1))
+    printf 'use std.spec.*\n\n%s\n' "$2" > "$dir/$number.spl"
+    said=$(sh scripts/native_specs.shs --check "$dir/$number.spl")
+    case $said in *"$1"*) ;; *) echo "FAIL $number: wanted '$1', got '$said'"; exit 1 ;; esac
+}
+
+check "OK " "describe \"d\":
+    after_each():
+        clean()
+
+$example"
+check "after_each behind an example" "describe \"d\":
+$example
+    after_each():
+        clean()"
+check "after_each behind an example or another" "describe \"d\":
+    after_each():
+        clean()
+    after_each():
+        clean()
+$example"
+check "after_each in a describe that shares values" "describe \"d\":
+    val x = 1
+    after_each():
+        clean()
+$example"
+check "unknown block after_each" "describe \"d\":
+    context \"c\":
+        after_each():
+            clean()
+        it \"a\":
+            expect(1).to_equal(1)"
+check "unknown block before_each" "describe \"d\":
+    before_each():
+        clean()
+$example"
+check "else after a describe" "if a():
+    describe \"d\":
+        it \"a\":
+            expect(1).to_equal(1)
+else:
+    print \"b\""
+check "more than describes under an if" "if a():
+    describe \"d\":
+        it \"a\":
+            expect(1).to_equal(1)
+    print \"b\""
+check "early return" "describe \"d\":
+    val x = 1
+    it \"a\":
+        if x == 1: return
+        expect(1).to_equal(1)"
+check "early return" "describe \"d\":
+    val x = 1
+    it \"a\":
+        val f = applied(fn(n: i64) -> i64:
+            return n)
+        if x == 1: return
+        expect(1).to_equal(1)"
+check "prevent with 1 arguments" "describe \"d\":
+    it \"a\":
+        prevent(mock)"
+check "unknown assertion" "describe \"d\":
+    it \"a\":
+        assert_almost(1, 2)"
+check "unknown matcher" "describe \"d\":
+    it \"a\":
+        expect(1).to_almost(2)"
+
+# Two examples left out by a condition are counted, by number and place.
+printf 'use std.spec.*\n\nif a():\n    describe "d":\n        it "a":\n            expect(1).to_equal(1)\n        it "b":\n            expect(1).to_equal(1)\n' > "$dir/guarded_spec.spl"
+sh scripts/native_specs.shs "$dir/out" "$dir/guarded_spec.spl" > /dev/null
+grep -qF "native_skip_examples(2, \"$dir/guarded_spec.spl:4\")" "$dir"/out/*guarded.spl || { echo "FAIL: skipped examples are not counted"; exit 1; }
+grep -q 'return native_verdict(2)' "$dir/out/main.spl" || { echo "FAIL: skipped examples are not expected"; exit 1; }
+echo "PASS: $number forms and the count of skipped examples"

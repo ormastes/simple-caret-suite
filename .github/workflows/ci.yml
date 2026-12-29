@@ -135,6 +135,9 @@ jobs:
       - name: Enforce default file -> obj builds (no phased/whole-program scripts)
         run: sh scripts/check/check-no-phased-build-scripts.shs
 
+      - name: Check what the spec conversion refuses
+        run: sh scripts/ci/native_specs_test.shs
+
       - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
         id: sdk
         env:

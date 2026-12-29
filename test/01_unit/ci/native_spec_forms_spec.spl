@@ -1,0 +1,60 @@
+# The std.spec forms that scripts/native_specs.shs has to convert with care.
+# `simple test` and the native build must agree on every one of them.
+use std.spec.*
+use std.nogc_sync_mut.src.testing.mock.builder.{MockFunction}
+
+var cleaned = 0
+var order = ""
+
+describe "after_each":
+    after_each():
+        cleaned = cleaned + 1
+        order = order + "c"
+
+    it "has not run before the first example ends":
+        order = order + "1"
+        expect(cleaned).to_equal(0)
+
+    context "in a nested group":
+        it "ran once after the first example":
+            order = order + "2"
+            expect(cleaned).to_equal(1)
+            if cleaned == 1: return
+            fail("an early return must not leave the cleanup out")
+
+    it "ran after the example that returned early":
+        expect(cleaned).to_equal(2)
+        expect(order).to_equal("1c2c")
+
+describe "a group without after_each":
+    it "is not followed by the cleanup of another group":
+        expect(cleaned).to_equal(3)
+
+    it "still is not":
+        expect(cleaned).to_equal(3)
+
+    slow_it "runs a slow example":
+        expect(order).to_equal("1c2cc")
+
+if cleaned >= 0:
+    describe "a group whose condition holds":
+        it "runs":
+            expect(cleaned).to_equal(3)
+
+fn applied(change: fn(i64) -> i64) -> i64:
+    change(20)
+
+describe "values the examples share":
+    val shared = 2
+    it "keeps a return inside a function literal":
+        val result = applied(\n:
+            if n > 10:
+                return n + shared
+            0)
+        expect(result).to_equal(22)
+
+describe "prevent":
+    it "counts the calls of a mock":
+        val mock = MockFunction.new("network")
+        prevent(mock, "nothing may be sent")
+        expect(mock.call_count()).to_equal(0)
