@@ -39,7 +39,7 @@ describe "SCV gateway v2 and Caret remote pane error conversions":
         val tok = "abcdefghijklmnopqrstuvwxyz012345"
         val bad_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
             headers: [("Authorization", "Bearer " + tok), ("Content-Type", "application/sdn")],
-            body: "version: [unclosed")
+            body: "version: [unclosed", version: "", remote_addr: "")
         val stub_read = \_p, rreq:
             Ok(ScvGithubReadResultV1(repository_id: "repo-42",
                 github_repository_id: "4242", kind: ScvGithubReadKindV1.Ref,
