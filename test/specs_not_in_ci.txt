@@ -4,6 +4,7 @@
 test/01_unit/app/cs_server/cs_server_access_and_routing_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
 test/01_unit/app/cs_server/cs_server_wave2_console_usage_probe_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
 test/01_unit/app/cs_server/cs_server_wave2_lane_d_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
+test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: zip_entries of the release/1.0.0 stdlib now returns nothing for an archive with unsafe names, so inspect_spk_bytes_v1 answers SPK_INVALID_ZIP, not SPK_PATH_TRAVERSAL
 test/01_unit/app/devhub/adapter_bitbucket_spec.spl | does not convert: std.spec prevent
 test/01_unit/app/devhub/adapter_outlook_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
 test/01_unit/app/devhub/cmd_api_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
@@ -46,6 +47,10 @@ test/01_unit/app/llm_caret/auth/login_agent_and_store_spec.spl | fails: an unwra
 test/01_unit/app/llm_caret/browser_pane_binding_spec.spl | cannot be imported: src/app/browser is only in ormastes/simple
 test/01_unit/app/llm_caret/caret_closure_phase3_gate_spec.spl | needs something CI has not: scripts/check/check-llm-caret-native-closure.shs is only in ormastes/simple; line 34, 35, 36, 41, 42, 43, 48, 49, 54, 55, 56
 test/01_unit/app/llm_caret/caret_native_closure_abi_spec.spl | needs something CI has not: scripts/check/check-llm-caret-native-closure.shs is only in ormastes/simple; line 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 23, 39
+test/01_unit/app/llm_caret/chat_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/chat_tui_input_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/chat_tui_runtime_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/chat_tui_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/claude_api_spec.spl | fails: line 245; passes under simple test, so interpreted and compiled code differ
 test/01_unit/app/llm_caret/claude_cli_spec.spl | fails on Windows, not yet judged on Linux: line 719, 720, 749, 757, 1002, 1003, 1011, 1012
 test/01_unit/app/llm_caret/codex_cli_spec.spl | cannot be imported: compiler.common.assurance.policy, which nothing in a native build provides
@@ -71,6 +76,12 @@ test/01_unit/app/llm_caret/distributed_grant_verification_v2_spec.spl | cannot b
 test/01_unit/app/llm_caret/gui_native_model_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/gui_trace_view_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
 test/01_unit/app/llm_caret/hook_launch_checkpoint_spec.spl | fails on Windows, not yet judged on Linux: line 23, 24
+test/01_unit/app/llm_caret/image_profile_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/infra_mail_imap_starttls_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/infra_mail_starttls_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/infra_mail_timeout_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/infra_tools_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/infra_wiki_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/main_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/multimodal_proxy_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/observer/codex_skill_signal_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
@@ -84,6 +95,8 @@ test/01_unit/app/llm_caret/provider_spec.spl | fails on Windows, not yet judged 
 test/01_unit/app/llm_caret/remote_pane_view_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/smux_owner_argv_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/smux_owner_start_error_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
+test/01_unit/app/llm_caret/text_units_non_ascii_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/llm_caret/tools_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/tui_trace_view_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
 test/01_unit/app/llm_caret/workbench/capability_checklist_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
 test/01_unit/app/llm_caret/workbench/gui_dpi_a11y_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
@@ -108,7 +121,11 @@ test/01_unit/app/orchestrator/remote_run_frames_v1_spec.spl | cannot be imported
 test/01_unit/app/orchestrator/remote_run_plan_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | runs Simple source, which no released compiler can: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
 test/01_unit/app/scv/config_commands_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
+test/01_unit/app/scv/gateway_client_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/scv/gateway_draft_cli_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
+test/01_unit/app/scv/gateway_draft_client_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/gateway_publish_client_v2_spec.spl | fails on Windows, not yet judged on Linux: line 154, 155, 158, 161, 162
+test/01_unit/app/scv/gateway_service_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/gateway_snapshot_atomic_bundle_spec.spl | fails on Windows, not yet judged on Linux: aborts, unwrap on Err
 test/01_unit/app/scv/gateway_snapshot_replication_v1_spec.spl | fails on Windows, not yet judged on Linux: aborts on an unwrap of Err
 test/01_unit/app/scv/github_issue_bridge_spec.spl | fails: line 154, 163, 173, 176, 177, 182, 185, 194, 196, 205, 211, 227
@@ -133,6 +150,7 @@ test/02_integration/app/devhub/messenger/dense_storage_late_failures_spec.spl | 
 test/02_integration/app/devhub/messenger/dense_storage_rows_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
 test/02_integration/app/devhub/messenger/devhub1_fresh_open_spec.spl | cannot be imported: test.support.devhub1_provision is nowhere in this repository
 test/02_integration/app/devhub/messenger/devhub1_sqlite_e2e_spec.spl | cannot be imported: test.support.devhub1_provision is nowhere in this repository
+test/02_integration/app/devhub/messenger/sqlcipher_messenger_e2e_spec.spl | needs something CI has not: test/fixtures/database/sqlcipher4/messenger.sqlcipher4 is not in this repository; 15 checks fail
 test/02_integration/app/devhub/messenger/sqlcipher_rekey_roundtrip_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
 test/02_integration/app/devhub/messenger/sqlcipher_reserve_admission_spec.spl | fails on Windows, not yet judged on Linux: line 33, 37, 42, 46, 51, 55, 60, 64, 70, 72, 79, 84
 test/02_integration/app/devhub/messenger/sqlcipher_salt_binding_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 191, 192, 196, 207, 211, 213, 220, 228, 229, 230, 231, 242
@@ -312,6 +330,7 @@ test/03_system/app/llm_caret/feature/smux_runtime_binding_capabilities_spec.spl 
 test/03_system/app/llm_caret/feature/smux_runtime_control_socket_spec.spl | cannot be imported: test.helpers.smux_runtime_control_fixture_v1 is nowhere in this repository
 test/03_system/app/llm_caret/feature/smux_runtime_terminal_transport_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/feature/smux_signed_binding_socket_spec.spl | cannot be imported: test.helpers.smux_signed_binding_fixture_v3 is nowhere in this repository
+test/03_system/app/llm_caret/infra_servers_system_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/03_system/app/llm_caret/workspace_cli_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/workspace_embed_parity_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/workspace_recovery_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
@@ -412,12 +431,14 @@ test/03_system/app/scv/feature/scv_config_v1_spec.spl | does not convert: its ev
 test/03_system/app/scv/feature/scv_db_schema_solver_host_v1_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
 test/03_system/app/scv/feature/scv_gates_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_gateway_ci_boundary_v1_spec.spl | fails on Windows, not yet judged on Linux: aborts on an unwrap of Err
+test/03_system/app/scv/feature/scv_gateway_ci_http_and_g06_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | runs Simple source, which no released compiler can: it starts src/app/scv/gateway_main.spl
 test/03_system/app/scv/feature/scv_gateway_draft_store_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_gateway_draft_sync_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_gateway_github_publish_v2_spec.spl | does not convert: early return in an example that shares values
 test/03_system/app/scv/feature/scv_gateway_github_topic_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_gateway_publish_cli_v2_spec.spl | does not convert: its evidence modules load std.spec
+test/03_system/app/scv/feature/scv_gateway_signed_ci_e2e_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/03_system/app/scv/feature/scv_gateway_snapshot_replication_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_fault_injection_spec.spl | does not convert: its evidence modules load std.spec
@@ -436,6 +457,7 @@ test/03_system/app/scv/feature/scv_tags_immutability_spec.spl | does not convert
 test/03_system/app/scv/feature/scv_verified_host_operations_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_wal_batch_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/simple_distributed_textual_databases_spec.spl | does not convert: its evidence modules load std.spec
+test/03_system/tools/llm/llm_caret_claude_cli_feature_contract_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/03_system/tools/llm/llm_caret_claude_cli_full_parity_implementation_spec.spl | needs something CI has not: scripts/check/check-llm-caret-full-parity-implementation.shs is only in ormastes/simple; line 152, 153, 160, 172, 173, 174, 175, 176, 177, 188, 189, 190
 test/03_system/tools/llm/llm_caret_claude_cli_traceability_spec.spl | needs something CI has not: scripts/check/check-llm-caret-claude-cli-trace.shs is only in ormastes/simple; line 177, 206, 207, 208, 209, 219, 220, 221, 222, 223, 224, 225
 test/03_system/tools/llm/llm_caret_live_comprehensive_spec.spl | does not convert: slow_it, which std.spec runs only on request
