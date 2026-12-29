@@ -1,200 +1,46 @@
 # Specs CI does not run, one per line: path | kind: reason. Every other *_spec.spl
 # under test/ is run (scripts/ci/spec_groups.shs). Remove a line when its reason
 # is gone. CI prints how many specs each kind has.
-test/01_unit/app/cs_server/cs_server_access_and_routing_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
-test/01_unit/app/cs_server/cs_server_wave2_console_usage_probe_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
-test/01_unit/app/cs_server/cs_server_wave2_lane_d_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
 test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: zip_entries of the release/1.0.0 stdlib now returns nothing for an archive with unsafe names, so inspect_spk_bytes_v1 answers SPK_INVALID_ZIP, not SPK_PATH_TRAVERSAL
 test/01_unit/app/devhub/adapter_bitbucket_spec.spl | does not convert: std.spec prevent
 test/01_unit/app/devhub/adapter_outlook_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
-test/01_unit/app/devhub/cmd_api_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_bb_flag_helpers_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_bb_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_daily_debug_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_git_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_github_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_jira_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_messenger_doctor_secured_human_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, an optional is passed as argument 1 of schema_profile_fingerprint
-test/01_unit/app/devhub/cmd_messenger_error_target_spec.spl | fails: an optional is passed as argument 1 of schema_profile_fingerprint, which takes a value
-test/01_unit/app/devhub/cmd_messenger_human_output_spec.spl | fails: an optional is passed as argument 1 of schema_profile_fingerprint, which takes a value
-test/01_unit/app/devhub/cmd_messenger_spec.spl | fails: an optional is passed as argument 1 of schema_profile_fingerprint, which takes a value
-test/01_unit/app/devhub/cmd_minio_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_outlook_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_storage_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/cmd_tasks_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/confluence_login_flags_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/devhub_cmd_git_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/devhub_gui_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/devhub_helpers_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/devhub_main_dispatch_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/email_cmd_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/email_contract_drift_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/email_shared_config_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/email_smoke_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/itf_api_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/itf_output_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/launcher_aarch64_linux_candidates_spec.spl | needs something CI has not: scripts/lib/simple-runtime-provenance.shs is only in ormastes/simple; line 29, 30
-test/01_unit/app/devhub/messenger_plugin_access_spec.spl | fails: an optional is passed as argument 1 of port_call_read, which takes a value
 test/01_unit/app/devhub/oauth_form_encoding_spec.spl | does not build natively: rc.87 reads the ( after a block-form val x = if in std.oauth2 as a call
-test/01_unit/app/devhub/real_file_workflows_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/wa_src_lane8_retirement_spec.spl | cannot be imported: src/app/build is only in ormastes/simple
-test/01_unit/app/devhub/wiki_backend_routing_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/01_unit/app/devhub/wiki_scope_authority_v1_spec.spl | cannot be imported: src/app/spipe is only in ormastes/simple
-test/01_unit/app/llm_caret/agent_workspace_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/agent_worktree_release_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | runs Simple source, which no released compiler can: line 185
 test/01_unit/app/llm_caret/auth/login_agent_and_store_spec.spl | fails: an unwrap on Err; passes under simple test, so interpreted and compiled code differ
-test/01_unit/app/llm_caret/browser_pane_binding_spec.spl | cannot be imported: src/app/browser is only in ormastes/simple
-test/01_unit/app/llm_caret/caret_closure_phase3_gate_spec.spl | needs something CI has not: scripts/check/check-llm-caret-native-closure.shs is only in ormastes/simple; line 34, 35, 36, 41, 42, 43, 48, 49, 54, 55, 56
-test/01_unit/app/llm_caret/caret_native_closure_abi_spec.spl | needs something CI has not: scripts/check/check-llm-caret-native-closure.shs is only in ormastes/simple; line 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 23, 39
 test/01_unit/app/llm_caret/chat_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/chat_tui_input_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/chat_tui_runtime_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/chat_tui_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/claude_api_spec.spl | fails: line 245; passes under simple test, so interpreted and compiled code differ
-test/01_unit/app/llm_caret/claude_cli_spec.spl | fails on Windows, not yet judged on Linux: line 719, 720, 749, 757, 1002, 1003, 1011, 1012
-test/01_unit/app/llm_caret/codex_cli_spec.spl | cannot be imported: compiler.common.assurance.policy, which nothing in a native build provides
-test/01_unit/app/llm_caret/composer_textarea_ime_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_browser_command_routing_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_container_image_gc_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_container_lifecycle_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_container_podman_record_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_container_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_dashboard_log_wrap_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_dashboard_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_launch_modal_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_main_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_monitor_and_broadcast_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cs_orchestrator_windows_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cso_01_config_parity_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/cu007_extension_deactivation_cleanup_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
-test/01_unit/app/llm_caret/cu012_status_never_flatten_spec.spl | cannot be imported: src/app/traceability is only in ormastes/simple
 test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl | runs Simple source, which no released compiler can: line 49, 54, 58, 63, 72, 76, 81, 83, 87, 92
-test/01_unit/app/llm_caret/distributed_authority_snapshot_v2_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/01_unit/app/llm_caret/distributed_grant_verification_v2_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/01_unit/app/llm_caret/gui_native_model_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/gui_trace_view_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/01_unit/app/llm_caret/hook_launch_checkpoint_spec.spl | fails on Windows, not yet judged on Linux: line 23, 24
 test/01_unit/app/llm_caret/image_profile_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/infra_mail_imap_starttls_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/infra_mail_starttls_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/infra_mail_timeout_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/infra_tools_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/infra_wiki_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/01_unit/app/llm_caret/main_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/multimodal_proxy_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/observer/codex_skill_signal_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
-test/01_unit/app/llm_caret/observer/observer_live_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/01_unit/app/llm_caret/observer/provider_skill_report_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
+test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | runs Simple source, which no released compiler can: its probe starts bridge_worker.spl with the interpreter
 test/01_unit/app/llm_caret/openai_api_spec.spl | fails: line 273; passes under simple test, so interpreted and compiled code differ
-test/01_unit/app/llm_caret/outliving_process_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/pane_backend_env_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/pane_backend_windows_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/provider_spec.spl | fails on Windows, not yet judged on Linux: line 43
-test/01_unit/app/llm_caret/remote_pane_view_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/smux_owner_argv_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/smux_owner_start_error_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/llm_caret/text_units_non_ascii_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/llm_caret/tools_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/01_unit/app/llm_caret/tui_trace_view_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/01_unit/app/llm_caret/workbench/capability_checklist_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
-test/01_unit/app/llm_caret/workbench/gui_dpi_a11y_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/01_unit/app/llm_caret/workbench/presentation_handoff_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/llm_caret/workbench/roster_order_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/agent_run_plan_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/caret_launch_plan_probe_deadline_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/caret_session_protocol_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/caret_worker_controller_identity_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/controller_agent_pane_author_v4_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/controller_authority_host_action_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/controller_authority_issue_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/controller_gateway_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/fleet/fleet_contract_power_v1_spec.spl | does not build natively: std.nogc_sync_mut.terminal.power.host_power needs rt_udp_send, which no Simple runtime defines
-test/01_unit/app/orchestrator/fleet/fleet_lifecycle_v1_spec.spl | cannot be imported: src/app/buildrunner is only in ormastes/simple
-test/01_unit/app/orchestrator/host_action_command_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/host_identity_exchange_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/owned_reply_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/remote_build_port_install_v3_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/remote_run_author_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/remote_run_drive_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/remote_run_frames_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/01_unit/app/orchestrator/remote_run_plan_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | runs Simple source, which no released compiler can: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
-test/01_unit/app/scv/config_commands_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
 test/01_unit/app/scv/gateway_client_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/gateway_draft_cli_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/01_unit/app/scv/gateway_draft_client_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/01_unit/app/scv/gateway_publish_client_v2_spec.spl | fails on Windows, not yet judged on Linux: line 154, 155, 158, 161, 162
 test/01_unit/app/scv/gateway_service_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/01_unit/app/scv/gateway_snapshot_atomic_bundle_spec.spl | fails on Windows, not yet judged on Linux: aborts, unwrap on Err
-test/01_unit/app/scv/gateway_snapshot_replication_v1_spec.spl | fails on Windows, not yet judged on Linux: aborts on an unwrap of Err
 test/01_unit/app/scv/github_issue_bridge_spec.spl | fails: line 154, 163, 173, 176, 177, 182, 185, 194, 196, 205, 211, 227
 test/01_unit/app/scv/github_provider_spec.spl | does not convert: describe under an if
-test/01_unit/app/scv/scv_main_dispatch_spec.spl | cannot be imported: src/compiler/00.common/_Attributes is only in ormastes/simple
-test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl | cannot be imported: src/compiler/00.common/_Attributes is only in ormastes/simple
-test/01_unit/app/scv/settlement_paged_prepare_none_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/01_unit/app/scv/settlement_queue_item_memo_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/01_unit/app/scv/solver_commands_v1_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/01_unit/lib/editor/extensions/caret_commands_context_spec.spl | cannot be imported: src/app/office is only in ormastes/simple
-test/02_integration/app/caret_a2ui_live_shell_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/02_integration/app/caret_ide_a2ui_hotswap_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/02_integration/app/caret_kimi_cli_alias_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/02_integration/app/devhub/checkpoint_scv_install_spec.spl | cannot be imported: src/app/build is only in ormastes/simple
-test/02_integration/app/devhub/issue_evidence_ingress_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/02_integration/app/devhub/messenger/dense_codec_page_auth_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, an optional is passed as argument 3 of decode_verdict
-test/02_integration/app/devhub/messenger/dense_pager_corruption_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/dense_storage_file_negatives_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/dense_storage_invalid_header_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/dense_storage_key_negatives_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/dense_storage_late_failures_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/dense_storage_rows_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/devhub1_fresh_open_spec.spl | cannot be imported: test.support.devhub1_provision is nowhere in this repository
-test/02_integration/app/devhub/messenger/devhub1_sqlite_e2e_spec.spl | cannot be imported: test.support.devhub1_provision is nowhere in this repository
-test/02_integration/app/devhub/messenger/sqlcipher_messenger_e2e_spec.spl | needs something CI has not: test/fixtures/database/sqlcipher4/messenger.sqlcipher4 is not in this repository; 15 checks fail
-test/02_integration/app/devhub/messenger/sqlcipher_rekey_roundtrip_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/02_integration/app/devhub/messenger/sqlcipher_reserve_admission_spec.spl | fails on Windows, not yet judged on Linux: line 33, 37, 42, 46, 51, 55, 60, 64, 70, 72, 79, 84
-test/02_integration/app/devhub/messenger/sqlcipher_salt_binding_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 191, 192, 196, 207, 211, 213, 220, 228, 229, 230, 231, 242
-test/02_integration/app/devhub/wiki_git_page_spec.spl | cannot be imported: src/app/build is only in ormastes/simple
-test/02_integration/app/llm_caret/cs_orchestrator_stop_reap_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/02_integration/app/orchestrator/cso_05_worker_routing_receipts_quota_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/02_integration/app/orchestrator/cso_06_isolation_arch_group_retry_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | runs Simple source, which no released compiler can: line 93
 test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
 test/02_integration/app/scv_backend_git_spec.spl | runs Simple source, which no released compiler can: line 61, 62, 63, 64, 82, 83, 84, 85, 86, 87, 88, 89
-test/02_integration/app/scv_build_invalidation_spec.spl | cannot be imported: src/compiler/00.common/_Attributes is only in ormastes/simple
 test/02_integration/app/scv_build_retention_store_v1_spec.spl | runs Simple source, which no released compiler can: line 99, 100, 101
 test/02_integration/app/scv_changeid_spec.spl | runs Simple source, which no released compiler can: line 61, 62, 63, 64, 65, 66, 67, 86, 87, 88, 89, 90
 test/02_integration/app/scv_checkpoint_spec.spl | runs Simple source, which no released compiler can: line 52, 53, 54, 73, 74, 75, 76, 77, 78, 79, 96, 97
 test/02_integration/app/scv_conflict_v2_spec.spl | runs Simple source, which no released compiler can: line 85, 86, 87, 88, 89, 90, 100, 101, 102
-test/02_integration/app/scv_crash_harness_spec.spl | needs something CI has not: scripts/check/check-scv-crash-harness.shs is only in ormastes/simple; line 33, 34, 41, 42, 48, 49
 test/02_integration/app/scv_db_bridge_store_it_spec.spl | fails: line 51
-test/02_integration/app/scv_db_checkpoint_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_checkpoint_storage_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_commands_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_evidence_hydrate_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
 test/02_integration/app/scv_db_evidence_store_it_spec.spl | does not convert: describe under an if
-test/02_integration/app/scv_db_git_blob_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_github_binding_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_github_binding_paged_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_github_bridge_owner_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_local_apply_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_local_store_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_offline_actor_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
 test/02_integration/app/scv_db_page_store_it_spec.spl | does not convert: describe under an if
-test/02_integration/app/scv_db_paged_commands_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_paged_conflict_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_paged_fixture_identity_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_paged_import_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_paged_settlement_boundary_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_paged_settlement_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_paged_txn_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_quarantine_store_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_receipt_index_git_it_spec.spl | fails on Windows, not yet judged on Linux: line 19, 132, 133, 188, 189
-test/02_integration/app/scv_db_restricted_evidence_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_retention_store_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
-test/02_integration/app/scv_db_settlement_queue_it_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
 test/02_integration/app/scv_delta_pack_spec.spl | runs Simple source, which no released compiler can: line 35, 36, 37, 42, 43, 48, 49, 50, 55, 56, 57, 62
 test/02_integration/app/scv_diff_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 21, 22, 23, 28, 29, 34, 35, 36
 test/02_integration/app/scv_doctor_spec.spl | runs Simple source, which no released compiler can: line 49, 50, 51, 52, 53, 54, 55, 56, 57, 72, 73, 74
@@ -207,17 +53,12 @@ test/02_integration/app/scv_fsck_strong_spec.spl | runs Simple source, which no 
 test/02_integration/app/scv_gates_spec.spl | runs Simple source, which no released compiler can: line 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 31, 36
 test/02_integration/app/scv_git_full_interop_spec.spl | runs Simple source, which no released compiler can: line 46, 47, 48, 49, 54, 55, 56, 57, 62, 63, 83, 84
 test/02_integration/app/scv_git_interop_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 21, 22, 27, 28, 29, 30, 35, 36, 37
-test/02_integration/app/scv_hir_fingerprint_spec.spl | cannot be imported: src/compiler/00.common/_Attributes is only in ormastes/simple
 test/02_integration/app/scv_identity_corrections_spec.spl | runs Simple source, which no released compiler can: line 60, 61, 62, 63, 64, 65, 66, 67, 82, 83, 84, 85
 test/02_integration/app/scv_identity_merge_spec.spl | runs Simple source, which no released compiler can: line 35, 36, 37, 38, 39, 40, 41, 56, 57, 58, 59, 60
-test/02_integration/app/scv_jj_mutating_adapter_spec.spl | needs something CI has not: src/app/sj/main.spl is only in ormastes/simple; line 117, 118, 119, 120, 137, 138, 139, 140, 141, 158, 159, 160
 test/02_integration/app/scv_journal_wal_spec.spl | runs Simple source, which no released compiler can: line 53, 54, 67, 68, 96, 97, 98, 99, 100, 101, 130, 131
 test/02_integration/app/scv_langmap_safety_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 21, 22, 27, 28, 29, 34, 35, 36, 37
-test/02_integration/app/scv_log_modes_spec.spl | cannot be imported: test.helpers.simple_cli_spawn_fixture is nowhere in this repository
 test/02_integration/app/scv_manifest_safety_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 25, 26, 27, 32, 33, 34, 39, 40, 41
-test/02_integration/app/scv_merge_corpus_spec.spl | needs something CI has not: scripts/check/check-scv-merge-corpus.shs is only in ormastes/simple; line 25, 26, 32, 33, 39, 40
 test/02_integration/app/scv_merge_spec.spl | runs Simple source, which no released compiler can: line 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
-test/02_integration/app/scv_merge_validation_spec.spl | cannot be imported: src/compiler/00.common/_Attributes is only in ormastes/simple
 test/02_integration/app/scv_mvp_spec.spl | runs Simple source, which no released compiler can: line 37, 38, 39, 40, 45, 46, 47, 48, 49, 54, 55, 56
 test/02_integration/app/scv_network_remote_spec.spl | runs Simple source, which no released compiler can: line 36, 37, 38, 39, 40, 45, 46, 47, 52, 53, 54, 60
 test/02_integration/app/scv_pack_import_spec.spl | runs Simple source, which no released compiler can: line 19, 20, 25, 26, 27, 28, 29, 30, 35, 36, 37, 38
@@ -251,188 +92,39 @@ test/02_integration/app/scv_tree_file_link_safety_spec.spl | does not convert: s
 test/02_integration/app/scv_tree_object_safety_spec.spl | runs Simple source, which no released compiler can: line 18, 19, 20, 21, 26, 27, 28, 29, 34, 35, 36, 37
 test/02_integration/app/scv_verify_backends_spec.spl | runs Simple source, which no released compiler can: line 55, 56, 57, 75, 76, 77, 78, 79, 80, 94, 95, 96
 test/02_integration/app/scv_wasm_executor_spec.spl | runs Simple source, which no released compiler can: line 21, 22, 23, 37, 38, 43, 44, 49, 50, 56, 61, 62
-test/02_integration/app/traceability/caret_evidence_parity_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/03_system/app/cs_server/cs_server_live_e2e_system_spec.spl | fails: src/app/cs_server/usage_collector_v1.spl:162 names a parameter gen, a reserved word in the seed
 test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | runs Simple source, which no released compiler can: line 148, 158
 test/03_system/app/devhub/feature/devhub_cli_process_spec.spl | needs something CI has not: DEVHUB_SYSTEM_BIN is unset
-test/03_system/app/devhub/feature/devhub_confluence_emulated_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 201, 202, 203, 210
-test/03_system/app/devhub/feature/devhub_gh_parity_emulated_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 75, 76, 78, 79, 80, 81, 82, 83, 99, 100, 102, 105
-test/03_system/app/devhub/feature/devhub_jira_dc_pagination_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 37, 39, 40, 41, 42, 43, 49, 50, 51, 57, 59, 24
-test/03_system/app/devhub/feature/devhub_jira_emulated_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 61, 62, 63, 64, 65, 75, 76, 77, 88, 89, 97, 98
-test/03_system/app/devhub/feature/devhub_mail_emulated_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 60, 237
-test/03_system/app/devhub/feature/devhub_minio_emulated_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 298, 299, 300, 308, 309, 310, 317
 test/03_system/app/devhub/feature/devhub_owned_process_spec.spl | needs something CI has not: DEVHUB_OWNED_PROCESS_PROBE_BIN is unset
-test/03_system/app/devhub/feature/devhub_terminal_ui_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/03_system/app/devhub/feature/gh_shim_backend_routing_spec.spl | fails on Windows, not yet judged on Linux: line 128, 129, 140, 141, 142, 153, 154, 155, 168, 169, 178, 179
 test/03_system/app/devhub/feature/minio_binary_put_spec.spl | needs something CI has not: DEVHUB_MINIO_BINARY_BIN is unset
-test/03_system/app/devhub/feature/shared_mail_sdn_acceptance_spec.spl | cannot be imported: src/app/ui is only in ormastes/simple
-test/03_system/app/devhub/messenger/dense_messenger_fetch_missing_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 48, 49
-test/03_system/app/devhub/messenger/dense_messenger_fetch_overflow_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 48, 50
-test/03_system/app/devhub/messenger/dense_messenger_fetch_unicode_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 48, 50
-test/03_system/app/devhub/messenger/dense_messenger_history_above_limit_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 42, 50, 51, 52, 65
-test/03_system/app/devhub/messenger/dense_messenger_history_default_limit_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 42, 50, 51, 52, 73, 74
-test/03_system/app/devhub/messenger/dense_messenger_history_exact_limit_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 42, 50, 51, 52, 64
-test/03_system/app/devhub/messenger/dense_messenger_history_limit_one_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 42, 50, 51, 52, 64
-test/03_system/app/devhub/messenger/dense_messenger_malformed_sequence_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 42
-test/03_system/app/devhub/messenger/dense_messenger_members_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 51, 52
-test/03_system/app/devhub/messenger/dense_messenger_policy_and_config_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, an optional is passed as argument 1 of port_call_read
-test/03_system/app/devhub/messenger/dense_messenger_rooms_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 41, 42, 52, 53
-test/03_system/app/devhub/messenger/messenger_read_verbs_damaged_store_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 96, 103, 105, 106, 111, 113, 114, 120, 121, 129, 130, 137
-test/03_system/app/devhub/messenger/messenger_read_verbs_history_edges_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 58, 60, 65, 67, 69, 74, 76, 89, 91, 92, 93, 110
-test/03_system/app/devhub/messenger/messenger_read_verbs_interpreter_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 46, 49, 54, 56, 57, 68
-test/03_system/app/devhub/messenger/native_binary_configured_target_rooms_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 58, 59, 65
-test/03_system/app/devhub/messenger/native_binary_doctor_secured_store_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 57, 58, 60, 61, 62, 63, 64, 72, 73, 74, 75, 77
 test/03_system/app/devhub/messenger/native_binary_messaging_mcp_worker_spec.spl | runs Simple source, which no released compiler can: line 39, 43, 47, 49, 50
-test/03_system/app/devhub/messenger/native_binary_sqlcipher_open_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 46, 51, 53, 54, 55, 61, 62, 64, 74
-test/03_system/app/devhub/messenger/native_binary_sqlcipher_read_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 34, 41, 43, 44
-test/03_system/app/devhub/messenger/native_binary_sqlcipher_write_refusal_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 44, 45, 46, 51, 52, 53, 57, 61
-test/03_system/app/llm_caret/agent_team_workspace_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_agent_infra_acceptance_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_cli_help_system_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 44, 45, 47, 56, 57, 58, 64, 65, 68, 69, 75, 76
 test/03_system/app/llm_caret/caret_observer_silent_child_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/caret_slang_local_hello_system_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 113, 120
-test/03_system/app/llm_caret/caret_suite_tmux_window_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_terminal_bytes_live_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_workbench_detach_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_workbench_generation_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/caret_workbench_prod_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_container_launch_live_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/cs_hook_launch_delivery_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/cs_live_agents_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/cs_monitor_hook_progress_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
 test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/caret_multi_subscription_login_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/caret_smux_multi_launch_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/caret_traceability_view_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/03_system/app/llm_caret/feature/llm_caret_cli_cached_spec.spl | needs something CI has not: scripts/check/check-llm-caret-cli-cached.shs is only in ormastes/simple; line 73, 74, 75, 76, 77, 78, 79, 80, 82, 83, 94, 96
-test/03_system/app/llm_caret/feature/llm_caret_cli_hardening_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build; it also fails, line 243, 244
-test/03_system/app/llm_caret/feature/llm_caret_cli_hidden_cached_spec.spl | needs something CI has not: scripts/check/check-llm-caret-cli-hidden-cached.shs is only in ormastes/simple; line 70, 72, 73, 85, 86, 88, 89, 100, 101, 103, 104, 115
-test/03_system/app/llm_caret/feature/llm_caret_gui_backends_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
-test/03_system/app/llm_caret/feature/llm_caret_installed_claude_cli_spec.spl | needs something CI has not: scripts/check/check-llm-caret-installed-claude-cli.shs is only in ormastes/simple; line 95, 98, 99, 100, 101, 102, 105, 106, 107, 70, 71, 72
-test/03_system/app/llm_caret/feature/llm_caret_interfaces_spec.spl | cannot be imported: src/app/editor is only in ormastes/simple
 test/03_system/app/llm_caret/feature/llm_caret_messaging_plugin_runtime_spec.spl | needs something CI has not: plugins/llm_caret_messaging/.mcp.json is not in this repository; line 41, 42, 43, 44, 45, 46, 48, 49, 51, 52, 53, 54
-test/03_system/app/llm_caret/feature/llm_caret_native_closure_spec.spl | needs something CI has not: scripts/check/check-llm-caret-native-closure.shs is only in ormastes/simple; line 66, 68, 80, 82, 83
-test/03_system/app/llm_caret/feature/llm_caret_session_lifecycle_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/llm_caret_tui_hidden_feature_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/llm_caret_tui_pty_spec.spl | needs something CI has not: scripts/check/check-llm-caret-tui-pty.shs is only in ormastes/simple; line 93, 94, 95, 97, 98, 110, 111, 112, 113, 115, 116, 127
-test/03_system/app/llm_caret/feature/orchestrator_caret_windows_macos_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/provider_launch_authority_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/smux_capability_client_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/smux_capability_socket_spec.spl | cannot be imported: test.helpers.smux_capability_socket_fixture is nowhere in this repository
-test/03_system/app/llm_caret/feature/smux_configured_binding_socket_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/smux_owned_terminal_transport_spec.spl | cannot be imported: test.helpers.smux_owned_process_fixture is nowhere in this repository
-test/03_system/app/llm_caret/feature/smux_runtime_binding_capabilities_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/smux_runtime_control_socket_spec.spl | cannot be imported: test.helpers.smux_runtime_control_fixture_v1 is nowhere in this repository
-test/03_system/app/llm_caret/feature/smux_runtime_terminal_transport_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/feature/smux_signed_binding_socket_spec.spl | cannot be imported: test.helpers.smux_signed_binding_fixture_v3 is nowhere in this repository
 test/03_system/app/llm_caret/infra_servers_system_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/03_system/app/llm_caret/workspace_cli_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/workspace_embed_parity_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/llm_caret/workspace_recovery_system_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/mcp/caret_tools_mcp_system_spec.spl | needs something CI has not: src/app/mcp/main.spl is only in ormastes/simple; line 105, 106, 109, 111, 113, 114, 124, 130, 146, 147, 148, 149
-test/03_system/app/orchestrator/feature/agent_cli_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/agent_legacy_refusal_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/agent_placement_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/agent_preflight_authority_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/agent_preflight_dispatch_v1_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/agent_task_authority_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/agent_workspace_invocation_v1_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/agent_workspace_native_v2_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/caret_configured_ssh_gateway_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/caret_controller_cli_acceptance_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build
-test/03_system/app/orchestrator/feature/caret_desktop_ssh_gateway_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_acceptance_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/orchestrator/feature/caret_orchestrator_container_agy_linux_acceptance_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/container_exec_control_session_v3_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/container_exec_control_v3_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/container_exec_installed_v3_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/container_exec_route_v3_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/container_primary_attach_v1_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/container_terminal_session_v1_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/controller_container_authority_v2_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/controller_container_dispatch_v2_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/controller_dispatch_config_spec.spl | fails on Windows, not yet judged on Linux: aborts, unwrap on Err
-test/03_system/app/orchestrator/feature/controller_host_route_v3_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/controller_service_v3_refusal_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/controller_workload_store_owned_v2_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/cso_08_stage_a_simulated_worker_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/cso_09_stage_b_ssh_worker_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/enrolled_host_signed_fixture_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/orchestrator/feature/host_agent_terminal_context_v2_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_authenticated_service_v6_refusal_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/orchestrator/feature/host_authorized_execution_spec.spl | does not convert: after_each
 test/03_system/app/orchestrator/feature/host_cleanup_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_config_source_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_containment_install_cli_v1_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/host_containment_installation_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_enrollment_claim_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_enrollment_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_exec_control_install_cli_v3_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/host_exec_control_installation_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_execution_common_contract_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
 test/03_system/app/orchestrator/feature/host_execution_store_owned_v3_spec.spl | does not convert: after_each
 test/03_system/app/orchestrator/feature/host_execution_windows_progress_v4_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_helper_owner_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_helper_settlement_v1_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_linux_provision_startup_v3_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/host_local_command_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_local_resolver_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_owned_journal_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
 test/03_system/app/orchestrator/feature/host_owned_writer_kernel_acceptance_v1_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_parent_budget_owned_v2_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_parent_budget_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_prepare_replay_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_prepared_expiry_owned_v3_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_primary_attach_record_v1_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_primary_attach_settlement_evidence_v1_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
 test/03_system/app/orchestrator/feature/host_primary_geometry_record_v1_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_primary_service_v5_refusal_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
 test/03_system/app/orchestrator/feature/host_runtime_exec_cancellation_interlock_v3_spec.spl | does not convert: after_each
 test/03_system/app/orchestrator/feature/host_runtime_exec_cleanup_guard_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/host_runtime_exec_delegation_v3_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_runtime_exec_no_begin_guard_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_runtime_exec_v3_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_service_enrollment_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_service_reconciliation_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_service_runtime_v2_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/host_signed_prepare_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
 test/03_system/app/orchestrator/feature/host_terminal_wait_spec.spl | does not convert: after_each
-test/03_system/app/orchestrator/feature/linux_agent_attachment_v6_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/local_authority_policy_spec.spl | fails on Windows, not yet judged on Linux: aborts, unwrap on Err
-test/03_system/app/orchestrator/feature/local_controller_process_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/oci_execution_options_effects_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/resource_documents_acceptance_v1_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/resource_profile_foundation_spec.spl | needs something CI has not: test/fixtures/orchestration/agent_cpu_profile.sdn is only in ormastes/simple; line 18, 48, 49, 50, 51, 52, 53, 54, 36, 37, 104, 105
-test/03_system/app/orchestrator/feature/resource_scalar_types_spec.spl | needs something CI has not: test/fixtures/orchestration/ci_job_process.sdn is only in ormastes/simple; aborts
-test/03_system/app/orchestrator/feature/resource_set_ci_prefix_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/server_contexts_spec.spl | cannot be imported: os.apps.smux is only in ormastes/simple-os
-test/03_system/app/orchestrator/feature/simple_container_api_v2_spec.spl | cannot be imported: test/fixtures/orchestrator_acceptance is only in ormastes/simple
-test/03_system/app/orchestrator/feature/windows_docker_control_deadline_v1_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
-test/03_system/app/orchestrator/feature/windows_docker_primary_terminal_v4_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
 test/03_system/app/orchestrator/feature/windows_execution_origin_v4_spec.spl | does not convert: after_each
 test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
 test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/windows_journal_store_native_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_JOURNAL_PRIVATE_PARENT is unset
-test/03_system/app/orchestrator/feature/windows_managed_host_claim_v1_spec.spl | cannot be imported: test/fixtures/daemon_sdk is only in ormastes/simple
-test/03_system/app/orchestrator/feature/windows_managed_stream_cleanup_v2_spec.spl | fails on Windows, not yet judged on Linux: aborts on an unwrap of Err
-test/03_system/app/orchestrator/feature/windows_primary_geometry_native_v2_spec.spl | cannot be imported: test/fixtures/orchestration is only in ormastes/simple
-test/03_system/app/orchestrator/feature/windows_simple_container_adapter_recovery_v2_spec.spl | cannot be imported: test/fixtures/container is only in ormastes/simple
 test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl | runs Simple source, which no released compiler can: line 143
-test/03_system/app/release/feature/caret_view_and_backend_policy_spec.spl | needs something CI has not: config/ci_platform_tiers.sdn is only in ormastes/simple; line 162, 163, 175, 178
 test/03_system/app/scv/feature/scv_build_capture_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_config_command_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
 test/03_system/app/scv/feature/scv_config_solver_and_conflicts_v1_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_config_v1_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_db_schema_solver_host_v1_spec.spl | cannot be imported: test/fixtures/scv is only in ormastes/simple
 test/03_system/app/scv/feature/scv_gates_spec.spl | does not convert: its evidence modules load std.spec
-test/03_system/app/scv/feature/scv_gateway_ci_boundary_v1_spec.spl | fails on Windows, not yet judged on Linux: aborts on an unwrap of Err
 test/03_system/app/scv/feature/scv_gateway_ci_http_and_g06_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
 test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | runs Simple source, which no released compiler can: it starts src/app/scv/gateway_main.spl
 test/03_system/app/scv/feature/scv_gateway_draft_store_v1_spec.spl | does not convert: its evidence modules load std.spec
@@ -446,6 +138,7 @@ test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_accepta
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_fault_injection_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | does not convert: std.spec use std.spec.engine_probe.{simple_binary}
+test/03_system/app/scv/feature/scv_machine_policy_switches_v1_spec.spl | does not build natively: std.nogc_sync_mut.io.snapshot_links needs rt_snapshot_symlink_create_nofollow_v1, which the rc.89 runtime lacks
 test/03_system/app/scv/feature/scv_merge_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_native_history_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/scv_restore_mutation_owner_v1_spec.spl | does not convert: its evidence modules load std.spec
@@ -460,8 +153,5 @@ test/03_system/app/scv/feature/scv_verified_host_operations_v1_spec.spl | does n
 test/03_system/app/scv/feature/scv_wal_batch_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/app/scv/feature/simple_distributed_textual_databases_spec.spl | does not convert: its evidence modules load std.spec
 test/03_system/tools/llm/llm_caret_claude_cli_feature_contract_spec.spl | does not build natively: std.nogc_sync_mut.io.tls_stream_client needs rt_tls_client_*, which simple compile of rc.87 cannot link
-test/03_system/tools/llm/llm_caret_claude_cli_full_parity_implementation_spec.spl | needs something CI has not: scripts/check/check-llm-caret-full-parity-implementation.shs is only in ormastes/simple; line 152, 153, 160, 172, 173, 174, 175, 176, 177, 188, 189, 190
-test/03_system/tools/llm/llm_caret_claude_cli_traceability_spec.spl | needs something CI has not: scripts/check/check-llm-caret-claude-cli-trace.shs is only in ormastes/simple; line 177, 206, 207, 208, 209, 219, 220, 221, 222, 223, 224, 225
 test/03_system/tools/llm/llm_caret_live_comprehensive_spec.spl | does not convert: slow_it, which std.spec runs only on request
 test/03_system/tools/llm/llm_caret_live_spec.spl | does not convert: slow_it, which std.spec runs only on request
-test/fixtures/app/llm_caret/messaging/phase4_cli_smoke_spec.spl | cannot be imported: newer compilers leave test/support and test/fixtures out of a native build

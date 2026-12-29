@@ -1,0 +1,92 @@
+name: Stop control
+
+# These specs end real cmd.exe children under ConPTY. Each builds more than a
+# thousand modules, which takes hours on the Windows runner.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/stop-control.yml
+      - scripts/native_specs.shs
+      - scripts/ci/run_specs.shs
+      - src/app/llm_caret/a2ui/cs_session_store.spl
+      - src/app/llm_caret/cs_*.spl
+      - src/app/llm_caret/pane_backend.spl
+      - src/app/llm_caret/workbench/**
+      - test/01_unit/app/llm_caret/pane_backend_spec.spl
+      - test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
+      - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stop-control-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  stop-control:
+    name: Stop control spec
+    runs-on: windows-2025
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        # scripts/ci/spec_groups.shs reads this list.
+        spec:
+          - test/01_unit/app/llm_caret/pane_backend_spec.spl
+          - test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
+          - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout the Simple modules this repository imports
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: release/1.0.0
+          path: _simple_stdlib
+          fetch-depth: 1
+          sparse-checkout: |
+            src/lib
+            src/app/editor
+            src/app/io
+            src/app/office
+            src/app/traceability
+            src/app/ui
+          persist-credentials: false
+
+      - name: Checkout smux, which holds the panes
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple-os
+          ref: main
+          path: _simple_os
+          fetch-depth: 1
+          sparse-checkout: |
+            apps/smux
+          persist-credentials: false
+
+      - name: Download and SHA-256 verify the released compiler
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/fetch_compiler.shs windows-x86_64
+
+      - name: Build the spec natively and run it
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+          BUILD_SECONDS: 19800
+        run: sh scripts/ci/run_specs.shs "${{ matrix.spec }}"

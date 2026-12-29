@@ -10,6 +10,12 @@
 # the private functions a spec tests, and compilers newer than rc.87 leave other
 # modules below test/ out of a native build.
 #
+# The modules specs use from test/support, test/fixtures and test/helpers are
+# therefore taken along, below shared/ in that directory.
+#
+# The program runs the spec whose number is in $NATIVE_SPEC. Each gets its own
+# process, so one that aborts does not hide the others.
+#
 # usage: sh scripts/native_specs.shs <new directory> <spec>...
 #        sh scripts/native_specs.shs --check <spec>...   only say what converts
 set -eu
@@ -309,7 +315,7 @@ pub fn native_verdict(expected: i64) -> i64:
     print "NATIVE SPECS: expected={expected} examples={examples} skipped={skipped} checks={checks - skipped} failed={failed}"
     if failed == 0 and examples == expected: 0 else: 1
 SPL
-calls=""; uses=""; total=0
+calls=""; uses=""; total=0; number=0
 for spec in "$@"; do
     name=$(echo "${spec%_spec.spl}" | sed 's/^test\//of_/' | tr "/.-" "___")
     [ ! -e "$out/$name.spl" ] || { echo "ERROR: two specs map to $name" >&2; exit 2; }
@@ -319,14 +325,37 @@ for spec in "$@"; do
     total=$((total + n))
     uses="$uses
 use $module.$name.{run_$name}"
+    number=$((number + 1))
     calls="$calls
-    print \"$spec\"
-    run_$name()"
+    if number == \"$number\":
+        print \"$spec\"
+        run_$name()
+        return native_verdict($n)"
 done
+# Every module of test/ that is used, until no new one turns up.
+again=1
+while [ -n "$again" ]; do
+    again=""
+    for used in $(find "$out" -name '*.spl' -exec sed -nE 's/^ *(export +)?(lazy +)?use +(lazy +)?(test\.(support|fixtures|helpers)\.[A-Za-z0-9_.]+).*/\4/p' {} + | sort -u); do
+        case $used in "$module".*) continue ;; esac
+        path=$(echo "${used%.}" | tr . /); from=""
+        for try in "$path.spl" "$path/__init__.spl" "${path%/*}.spl" "${path%/*}/__init__.spl"; do
+            [ ! -f "$try" ] || { from=$try; break; }
+        done
+        [ -n "$from" ] || { echo "ERROR: $used is in no file" >&2; exit 2; }
+        to=$out/shared/${from#test/}
+        [ ! -e "$to" ] || continue
+        mkdir -p "$(dirname "$to")"; cp "$from" "$to"; again=1
+    done
+done
+find "$out" -name '*.spl' -exec sed -i -E "s/^( *(export +)?(lazy +)?use +(lazy +)?)test\\.(support|fixtures|helpers)\\./\\1$module.shared.\\5./; s/($module)\\.shared\\.helpers\\.native_specs\\./\\1./" {} +
 cat > "$out/main.spl" <<SPL
+use std.io_runtime.{env_get_or}
 use $module.harness.{native_verdict}$uses
 
-fn main() -> i64:$calls
-    native_verdict($total)
+fn main() -> i64:
+    val number = env_get_or("NATIVE_SPEC", "")$calls
+    print "ERROR: NATIVE_SPEC is not 1 to $number"
+    2
 SPL
 echo "$out/main.spl: $# specs, $total examples"

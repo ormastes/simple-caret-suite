@@ -313,7 +313,7 @@ jobs:
     name: Specs (${{ matrix.group }})
     needs: build-and-test
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -324,8 +324,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The same modules release.yml builds with, and src/app/cli, which one spec reads.
-      - name: Checkout the Simple modules this repository imports
+      - name: Checkout the modules and fixtures the specs import
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
@@ -334,61 +333,43 @@ jobs:
           fetch-depth: 1
           sparse-checkout: |
             src/lib
+            src/compiler
+            src/app/bootstrap_builder
+            src/app/browser
+            src/app/build
+            src/app/buildrunner
             src/app/cli
+            src/app/compiler_entrypoint
+            src/app/editor
+            src/app/hosted_apps
             src/app/io
             src/app/mail_server
+            src/app/mcp
             src/app/office
+            src/app/optimize
             src/app/release
             src/app/sj
+            src/app/slop
+            src/app/spipe
             src/app/spipe_knowledge_provider
-            src/app/ui.electron
-            src/app/ui.render
-            src/compiler/80.driver/scv
-          persist-credentials: false
-
-      - name: Download and SHA-256 verify the released compiler
-        id: sdk
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh scripts/ci/fetch_compiler.shs linux-x86_64
-
-      - name: Build the specs natively and run them
-        env:
-          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
-        run: sh scripts/ci/run_specs.shs "${{ matrix.group }}"
-
-  # The stop control ends real cmd.exe children under ConPTY.
-  stop-control:
-    name: Stop control specs (Windows)
-    needs: build-and-test
-    runs-on: windows-2025
-    timeout-minutes: 70
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Keep line endings
-        run: git config --global core.autocrlf false
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Checkout the Simple modules this repository imports
-        uses: actions/checkout@v4
-        with:
-          repository: ormastes/simple
-          ref: release/1.0.0
-          path: _simple_stdlib
-          fetch-depth: 1
-          sparse-checkout: |
-            src/lib
-            src/app/editor
-            src/app/io
-            src/app/office
+            src/app/startup
+            src/app/test_runner
             src/app/traceability
             src/app/ui
+            src/app/ui.electron
+            src/app/ui.render
+            config
+            scripts/check
+            scripts/lib
+            test/helpers
+            test/support
+            test/fixtures/container
+            test/fixtures/daemon_sdk
+            test/fixtures/database/sqlcipher4
+            test/fixtures/orchestration
+            test/fixtures/orchestrator
+            test/fixtures/orchestrator_acceptance
+            test/fixtures/scv
           persist-credentials: false
 
       - name: Checkout smux, which holds the panes
@@ -406,9 +387,18 @@ jobs:
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh scripts/ci/fetch_compiler.shs windows-x86_64
+        run: sh scripts/ci/fetch_compiler.shs linux-x86_64
+
+      # The compiler needs about 13 MB for each module, a large group has over 1500.
+      - name: Add swap space
+        run: |
+          sudo fallocate -l 24G /mnt/specs.swap
+          sudo chmod 600 /mnt/specs.swap
+          sudo mkswap /mnt/specs.swap
+          sudo swapon /mnt/specs.swap
+          free -g
 
       - name: Build the specs natively and run them
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
-        run: sh scripts/ci/run_specs.shs windows
+        run: sh scripts/ci/run_specs.shs "${{ matrix.group }}"

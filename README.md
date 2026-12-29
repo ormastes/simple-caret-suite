@@ -78,7 +78,8 @@ compiler and runs it.
   that is not listed runs.
 - A job needs exit code 0 and a verdict line that counts every example. CI also
   builds one spec with a wrong expectation and requires it to fail.
-- The specs of the stop control run on Windows, all others on Linux.
+- The specs of the stop control run on Windows, in their own workflow because
+  their build takes hours. All others run on Linux.
 - An example that calls `pending` or `skip` is printed as `SKIPPED` and counted
   separately, not as a pass.
 

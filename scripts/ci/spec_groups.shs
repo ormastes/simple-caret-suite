@@ -7,30 +7,28 @@
 #
 # usage: sh scripts/ci/spec_groups.shs            group names as a JSON array
 #        sh scripts/ci/spec_groups.shs <group>    the specs of that group
-#        sh scripts/ci/spec_groups.shs windows    the specs that need Windows
 #        sh scripts/ci/spec_groups.shs counts     how many run, how many do not and why
 set -eu
 LC_ALL=C; export LC_ALL
 cd "$(dirname "$0")/../.."
 list=test/specs_not_in_ci.txt
-# The confirmed stop control. They end real cmd.exe children under ConPTY.
-windows="test/01_unit/app/llm_caret/pane_backend_spec.spl
-test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
-test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl"
+# The stop control has its own workflow, on Windows.
+windows=$(sed -nE 's/^ {10}- (test\/[^ ]*_spec\.spl) *\r?$/\1/p' .github/workflows/stop-control.yml)
 size=40
 
 [ -s "$list" ] || { echo "ERROR: $list is missing or empty" >&2; exit 2; }
 specs=$(find test -type f -name '*_spec.spl' | sort)
-groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/L /' "$list"; echo "$specs" | sed 's/^/S /'; } | awk -v size="$size" '
+groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/B /' test/specs_large.txt; sed 's/^/L /' "$list"; echo "$specs" | sed 's/^/S /'; } | awk -v size="$size" '
     { sub(/\r$/, "") }
-    /^L *(#.*)?$/ { next }
+    /^[LB] *(#.*)?$/ { next }
+    /^B / { large[$2] = 1; next }
     /^W / { windows[$2] = 1; next }
     /^L / {
         at = index($0, " | ")
         path = substr($0, 3, at - 3)
         if (!at || substr($0, at + 3) ~ /^ *$/) problem("no reason: " $0)
         else if (path in listed) problem("listed twice: " path)
-        else if (path in windows) problem("listed, but the Windows job runs it: " path)
+        else if (path in windows) problem("listed, but stop-control.yml runs it: " path)
         listed[path] = 1; next
     }
     {
@@ -38,20 +36,19 @@ groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/L /' "$list"; echo "$specs"
         if ($2 in listed || $2 in windows) next
         area = "other"
         if (match($2, /\/app\/(devhub|llm_caret|orchestrator|scv)[\/_]/)) area = substr($2, RSTART + 5, RLENGTH - 6)
+        if ($2 in large) area = "large"
         if (!(area in count)) count[area] = 0
         print area "-" int(count[area]++ / size) + 1, $2
     }
     END {
         for (path in listed) if (!(path in exists)) problem("listed, but does not exist: " path)
-        for (path in windows) if (!(path in exists)) problem("named for Windows, but does not exist: " path)
+        for (path in windows) if (!(path in exists)) problem("named in stop-control.yml, but does not exist: " path)
         if (bad) exit 1
     }
     function problem(why) { print "ERROR: " why > "/dev/stderr"; bad = 1 }
 ')
 if [ $# -eq 0 ]; then
     echo "$groups" | awk '!seen[$1]++ { printf "%s\"%s\"", (n++ ? "," : "["), $1 } END { print "]" }'
-elif [ "$1" = windows ]; then
-    echo "$windows"
 elif [ "$1" = counts ]; then
     echo "$(echo "$specs" | wc -l) specs: $(echo "$groups" | wc -l) run on Linux, $(echo "$windows" | wc -l) on Windows. NOT RUN:"
     sed -n 's/\r$//; s/^[^#].* | \([^:]*\).*/\1/p' "$list" | sort | uniq -c | sort -rn
