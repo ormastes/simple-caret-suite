@@ -19,3 +19,4 @@ network boot, optional local storage, reset, power and image maintenance.
 | REQ-FLEET-IMAGE-002 | verify imports and stored objects by SHA-256, withdraw damaged revisions, boot the declared fallback |
 | REQ-FLEET-POWER-001 | request OS shutdown per provider and never turn it into a forced power-off |
 | REQ-FLEET-POWER-002 | report off only when a controller observed it |
+| REQ-FLEET-POWER-003 | wake a seat with a wake-on-LAN packet when its provider is `wol` |
