@@ -187,7 +187,8 @@ jobs:
       - name: Check what the spec conversion refuses
         run: sh scripts/ci/native_specs_test.shs
 
-      - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
+      # Pinned: rc.90 can crash here. To raise it, change the tag below together with SIMPLE_LIBRARY.
+      - name: Download and SHA-256 verify the pinned linux-x86_64 RC compiler
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
@@ -205,11 +206,11 @@ jobs:
           if tok:
               headers["Authorization"] = f"Bearer {tok}"
           req = urllib.request.Request(
-              "https://api.github.com/repos/ormastes/simple/releases?per_page=40",
+              "https://api.github.com/repos/ormastes/simple/releases/tags/rc-1.0.0-rc.87",
               headers=headers
           )
           with urllib.request.urlopen(req, timeout=20) as resp:
-              releases = json.load(resp)
+              releases = [json.load(resp)]
 
           best_p34 = None
           best_any = None
