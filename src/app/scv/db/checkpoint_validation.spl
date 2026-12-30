@@ -259,6 +259,16 @@ fn db_checkpoint_validate_reference(initial: DbCheckpointReader, checkpoint: DbD
     # signed resolution envelopes; no historical-signature claim is made.
     Ok(reader)
 
+# A later checkpoint keeps what an earlier one held only if it is there and the same.
+# Compared after unwrap: a compiled program finds Some(struct) unequal to an equal one.
+fn db_checkpoint_keeps_batch(found: DbAcceptedBatch?, batch: DbAcceptedBatch) -> bool:
+    if found.is_none(): return false
+    found.unwrap() == batch
+
+fn db_checkpoint_keeps_record(found: DbPageRecord?, record: DbPageRecord) -> bool:
+    if found.is_none(): return false
+    found.unwrap() == record
+
 fn db_checkpoint_preserve_reference(initial: DbCheckpointReader, previous: DbDatabaseCheckpoint, next: DbDatabaseCheckpoint) -> Result<DbCheckpointReader, text>:
     val before = db_checkpoint_reader_reference(initial, previous)?
     val after = db_checkpoint_reader_reference(before.0, next)?
@@ -267,7 +277,7 @@ fn db_checkpoint_preserve_reference(initial: DbCheckpointReader, previous: DbDat
     val current = after.1
     reader = db_checkpoint_reader_reserve(reader, 0u64, old.encoded_bytes + current.encoded_bytes)?
     for batch in old.state.accepted:
-        if current.accepted.get(batch.batch_id) != Some(batch): return Err("SCVDB_CHECKPOINT_ACCEPTED_REGRESSION")
+        if not db_checkpoint_keeps_batch(current.accepted.get(batch.batch_id), batch): return Err("SCVDB_CHECKPOINT_ACCEPTED_REGRESSION")
     for row in old.state.rows:
         val found = current.rows.get(row.entity)
         if found.is_none(): return Err("SCVDB_CHECKPOINT_ROW_REGRESSION")
@@ -292,3 +302,4 @@ fn db_checkpoint_preserve_reference(initial: DbCheckpointReader, previous: DbDat
 export db_checkpoint_metadata, db_checkpoint_batch, db_checkpoint_row, db_checkpoint_reaches
 export db_checkpoint_validate_metadata, db_checkpoint_preserve_metadata
 export db_checkpoint_validate_reference, db_checkpoint_preserve_reference
+export db_checkpoint_keeps_batch, db_checkpoint_keeps_record

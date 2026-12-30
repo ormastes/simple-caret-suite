@@ -1,0 +1,35 @@
+# What a later checkpoint must keep of an earlier one: accepted batches and page records.
+use std.spec.{describe, it, expect, step}
+use app.scv.db.checkpoint_validation.{db_checkpoint_keeps_batch, db_checkpoint_keeps_record}
+use compiler.driver.scv.db_reducer.{DbAcceptedBatch}
+use compiler.driver.scv.db_pages.{DbPageKind, DbPageRecord}
+
+# Built from a number, so equal texts are not the same literal.
+fn kept_batch(id: i64, counter: u64) -> DbAcceptedBatch:
+    DbAcceptedBatch(batch_id: "batch-{id}", canonical_digest: "digest-{id}", actor: "actor-{id}",
+        actor_counter: counter, prior_revision: "revision-{id}")
+
+fn kept_record(id: i64, last: u8) -> DbPageRecord:
+    DbPageRecord(key: "scv-db/conflicts/v1/{id}", kind: DbPageKind.Row, payload: [1u8, 2u8, last])
+
+describe "What a checkpoint keeps":
+    it "accepts the same batch and the same record":
+        step("Look up equal values that were built apart")
+        val batches: Dict<text, DbAcceptedBatch> = {"batch-1": kept_batch(1, 7u64)}
+        expect(db_checkpoint_keeps_batch(batches.get("batch-1"), kept_batch(1, 7u64))).to_equal(true)
+        expect(db_checkpoint_keeps_record(Some(kept_record(1, 3u8)), kept_record(1, 3u8))).to_equal(true)
+
+    it "refuses a batch or a record that is there but differs":
+        step("Change one field of each")
+        val batches: Dict<text, DbAcceptedBatch> = {"batch-1": kept_batch(1, 8u64)}
+        expect(db_checkpoint_keeps_batch(batches.get("batch-1"), kept_batch(1, 7u64))).to_equal(false)
+        expect(db_checkpoint_keeps_batch(Some(kept_batch(2, 7u64)), kept_batch(1, 7u64))).to_equal(false)
+        expect(db_checkpoint_keeps_record(Some(kept_record(1, 4u8)), kept_record(1, 3u8))).to_equal(false)
+        expect(db_checkpoint_keeps_record(Some(kept_record(2, 3u8)), kept_record(1, 3u8))).to_equal(false)
+
+    it "refuses a batch or a record that is absent":
+        step("Look up what the later checkpoint does not have")
+        val batches: Dict<text, DbAcceptedBatch> = {}
+        val none: DbPageRecord? = None
+        expect(db_checkpoint_keeps_batch(batches.get("batch-1"), kept_batch(1, 7u64))).to_equal(false)
+        expect(db_checkpoint_keeps_record(none, kept_record(1, 3u8))).to_equal(false)

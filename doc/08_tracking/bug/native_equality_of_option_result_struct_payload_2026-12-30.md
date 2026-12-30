@@ -62,9 +62,13 @@ both sides are the same literal.
 - `host_identity_encode_wipe_v1_spec:88`, `host_identity_sign_v1_spec:40`,
   `container_exec_v3_spec:69`, `container_workspace_preparation_v3_spec:71`.
 - About 560 checks in 50 specs compare with `Ok(..)`, `Err(..)` or `Some(..)`.
-- Product: `src/app/scv/db/checkpoint_store.spl:212` and `:256` and
-  `src/app/scv/db/checkpoint_validation.spl:270` compare
-  `accepted.get(id) != Some(batch)`. A compiled SCV can refuse a valid
-  checkpoint with `SCVDB_CHECKPOINT_ACCEPTED_REGRESSION`.
+- Product, repaired here on 2026-12-30: `checkpoint_store.spl` and `checkpoint_validation.spl`
+  compared `accepted.get(id) != Some(batch)`, so a compiled SCV could refuse a valid checkpoint
+  with `SCVDB_CHECKPOINT_ACCEPTED_REGRESSION`; `remote_run_frames_v1.spl` compared with `Ok(..)`,
+  so a compiled controller could not recognise a reaped remote run. They compare after unwrap now.
+- Product, in the library of ormastes/simple (`src/compiler/80.driver/scv/`): `store.spl:699`,
+  `restore_mutation_owner_v1.spl:229`, `maintenance.spl:130`, `native_shadow.spl:183`,
+  `shadow.spl`, `stabilize.spl:122`, `integrity_checkpoint.spl:31` and `parser_lock.spl:76` compare
+  `scv_content_id_for_file(path)` with `Ok(id)`.
 - `simple_distributed_textual_databases_spec` (group scv-4): 34 checks. It compares the text of
   `.unwrap()` and `.unwrap_err()` now.

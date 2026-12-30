@@ -209,7 +209,7 @@ fn _checkpoint_current_preserved(initial: DbCheckpointReader, current: DbStoreVi
                 if not reached.1: return Err("SCVDB_CHECKPOINT_HISTORY_REGRESSION")
             reader = db_checkpoint_reader_reserve(reader, 0u64, current.state.len() as u64 * (next.catalog.records.len() as u64 + next.catalog.resolutions.len() as u64 + 1u64))?
             for batch in previous.state.accepted:
-                if next.accepted.get(batch.batch_id) != Some(batch): return Err("SCVDB_CHECKPOINT_ACCEPTED_REGRESSION")
+                if not db_checkpoint_keeps_batch(next.accepted.get(batch.batch_id), batch): return Err("SCVDB_CHECKPOINT_ACCEPTED_REGRESSION")
             for old in previous.state.rows:
                 val found = next.rows.get(old.entity)
                 if found.is_none(): return Err("SCVDB_CHECKPOINT_ROW_REGRESSION")
@@ -253,7 +253,7 @@ fn _checkpoint_current_preserved(initial: DbCheckpointReader, current: DbStoreVi
                             if old.key.starts_with("scv-db/conflicts/v1/"):
                                 val found = db_checkpoint_reader_record(reader, manifest.pages, old.key)?
                                 reader = found.0
-                                if found.1 != Some(old): return Err("SCVDB_CHECKPOINT_CONFLICT_REGRESSION")
+                                if not db_checkpoint_keeps_record(found.1, old): return Err("SCVDB_CHECKPOINT_CONFLICT_REGRESSION")
     Ok(reader)
 
 fn _checkpoint_validate(initial: DbCheckpointReader, checkpoint: DbDatabaseCheckpoint, authority: DbCheckpointAuthority) -> Result<DbCheckpointReader, text>:

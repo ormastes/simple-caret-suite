@@ -114,10 +114,14 @@ pub fn remote_run_reaped_v1(error: text, operation_id: text) -> bool:
     val fields = remote_run_reply_fields_v1(error.substring(head.byte_len(), error.byte_len()), 7, "host-service-error")
     if fields.is_err(): return false
     val parsed = fields.unwrap()
-    (remote_run_reply_int_v1(parsed, "version") == Ok(2) and
-        remote_run_reply_text_v1(parsed, "action") == Ok("host-remote-build-collect") and
-        remote_run_reply_text_v1(parsed, "operationId") == Ok(operation_id) and
-        remote_run_reply_text_v1(parsed, "error") == Ok(REMOTE_RUN_REAPED_CODE_V1))
+    # Compared after unwrap: a compiled program finds Ok(text) unequal to an equal one.
+    val version = remote_run_reply_int_v1(parsed, "version")
+    if version.is_err() or version.unwrap() != 2: return false
+    val expected = [("action", "host-remote-build-collect"), ("operationId", operation_id), ("error", REMOTE_RUN_REAPED_CODE_V1)]
+    for (key, wanted) in expected:
+        val got = remote_run_reply_text_v1(parsed, key)
+        if got.is_err() or got.unwrap() != wanted: return false
+    true
 
 # The dispatch owner hands a remote-build Host refusal to the caller as the ENCODED V6 reply (outcome host-refused);
 # this is its error text: the reply error (or the generic non-zero code), a newline and the payload that names the code.
