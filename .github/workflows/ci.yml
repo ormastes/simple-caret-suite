@@ -84,6 +84,7 @@ jobs:
     timeout-minutes: 30
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
+      complete: ${{ steps.groups.outputs.complete }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -180,6 +181,8 @@ jobs:
         run: |
           set -eu
           groups=$(sh scripts/ci/spec_groups.shs)
+          sorted() { printf %s "$1" | tr -d '[]' | tr , '\n' | sort -u; }
+          all=$(sorted "$groups")
           if [ -n "$ONLY" ]; then
             groups=""
             for group in $ONLY; do
@@ -191,12 +194,17 @@ jobs:
           echo "$groups"
           sh scripts/ci/spec_groups.shs counts | tee -a "$GITHUB_STEP_SUMMARY"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          # All of them by name, to choose the order, is a full run too.
+          if [ "$(sorted "$groups")" = "$all" ]; then echo "complete=true"; else echo "complete=false"; fi >> "$GITHUB_OUTPUT"
 
       - name: Enforce default file -> obj builds (no phased/whole-program scripts)
         run: sh scripts/check/check-no-phased-build-scripts.shs
 
       - name: Check what the spec conversion refuses
         run: sh scripts/ci/native_specs_test.shs
+
+      - name: Check the verdict of the last job
+        run: sh scripts/ci/all_groups_passed.shs --selftest
 
       - name: Download and SHA-256 verify the released compiler
         id: sdk
@@ -374,3 +382,29 @@ jobs:
           sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)"
           -p MemoryMax=13G -p MemorySwapMax=20G -p OOMPolicy=continue
           env PATH="$PATH" HOME="$HOME" sh scripts/ci/run_specs.shs "${{ matrix.group }}"
+
+  # The one job that says "all specs are green". A matrix job has no such name, and
+  # GitHub counts skipped jobs as passed. Red for a part of the groups and for an
+  # attestation that replaced the specs.
+  all-groups:
+    name: Every spec group succeeded
+    needs: [verify-scv-attestation, build-and-test, specs]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Every spec group ran and succeeded
+        env:
+          ATTESTATION: ${{ needs.verify-scv-attestation.result }}
+          SKIP_CI: ${{ needs.verify-scv-attestation.outputs.skip_ci }}
+          SKIP_REASON: ${{ needs.verify-scv-attestation.outputs.reason }}
+          CHECKS: ${{ needs.build-and-test.result }}
+          COMPLETE: ${{ needs.build-and-test.outputs.complete }}
+          SPECS: ${{ needs.specs.result }}
+        run: sh scripts/ci/all_groups_passed.shs
