@@ -68,7 +68,17 @@ both sides are the same literal.
   so a compiled controller could not recognise a reaped remote run. They compare after unwrap now.
 - Product, in the library of ormastes/simple (`src/compiler/80.driver/scv/`): `store.spl:699`,
   `restore_mutation_owner_v1.spl:229`, `maintenance.spl:130`, `native_shadow.spl:183`,
-  `shadow.spl`, `stabilize.spl:122`, `integrity_checkpoint.spl:31` and `parser_lock.spl:76` compare
+  `shadow.spl:47,66,79`, `integrity.spl:55,636,771`, `stabilize.spl:122`, `integrity_checkpoint.spl:31` and `parser_lock.spl:76` compare
   `scv_content_id_for_file(path)` with `Ok(id)`.
+  Measured with rc.87: the id of one file, taken twice, is unequal to `Ok(id)` and equal after
+  unwrap. So a compiled SCV restores no file: `ERROR corrupt chunk: sha256_...`. That is
+  `scv_structural_storage_v1_spec:86`, still red until the library or the compiler is repaired.
+- Also wrong with rc.87: `Some(8765) == port` for an `i64?` (repaired in `ide.spl`), and an enum
+  payload that holds a list of structs, directly or in a struct (`DbOperation.Create`,
+  `UpdateFields`, `Tombstone`, `AppendObservation`). `Some(text)` is right.
+  Comparing those payloads one by one, bound by `match`, is wrong too; which part differs is not
+  known.
+  Two checks of `simple_distributed_textual_databases_spec` stay red for it: the decoded patch
+  and the decoded operations. The decoded patch encodes to the same bytes.
 - `simple_distributed_textual_databases_spec` (group scv-4): 34 checks. It compares the text of
   `.unwrap()` and `.unwrap_err()` now.

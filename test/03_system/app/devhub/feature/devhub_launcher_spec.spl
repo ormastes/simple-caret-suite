@@ -88,6 +88,20 @@ describe "bin/devhub starts the native DevHub program":
         expect(out).to_equal("")
         expect(err).to_contain("unsupported DevHub launch mode: invalid")
 
+    it "refuses --mode without a mode":
+        val (out, err, code) = launch(PACKAGED, "", "--mode")
+        expect(code).to_equal(2)
+        expect(out).to_equal("")
+        expect(err).to_contain("--mode requires ordinary or loading")
+
+    it "takes the mode from DEVHUB_MODE unless --mode names one":
+        val from_setting = launch(PACKAGED, "export DEVHUB_MODE=loading;", "--version")
+        expect(from_setting.2).to_equal(78)
+        expect(from_setting.0).to_equal("")
+        val from_option = launch(PACKAGED, "export DEVHUB_MODE=loading;", "--mode ordinary --version")
+        expect(from_option.2).to_equal(0)
+        expect(from_option.0.trim()).to_equal("devhub 0.1.0")
+
     it "becomes the program, so that a supervisor holds its process number":
         val program = "{PLACE}-number"
         val made = process_run("/bin/sh", ["-c", "mkdir -p build/test-artifacts; printf '%s\\n' '#!/bin/sh' 'echo $$' > {program}; chmod +x {program}"])

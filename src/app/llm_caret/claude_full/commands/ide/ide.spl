@@ -109,8 +109,10 @@ fn isCodeFamilyIDE(name: text) -> bool:
 
 fn findIdeByPort(ides: [IdeInfo], portText: text) -> IdeInfo:
     val port = portText.parse_i64()
+    if port.is_none(): return IdeInfo.new("", 0, "", false, [], "", false)
     for ide in ides:
-        if Some(ide.port) == port:
+        # Compared after unwrap: a compiled program finds Some(number) unequal to an equal one.
+        if ide.port == port.unwrap():
             return ide
     IdeInfo.new("", 0, "", false, [], "", false)
 

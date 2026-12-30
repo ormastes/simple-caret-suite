@@ -1,0 +1,16 @@
+# @tag:feature:llm_caret
+# An IDE is found by the port the user typed. A compiled program finds Some(number)
+# unequal to an equal one, so the lookup compares the numbers themselves.
+
+use std.spec.{describe, it, expect, step}
+use app.llm_caret.claude_full.commands.ide.ide.{IdeInfo, findIdeByPort}
+
+describe "Finding an IDE by its port":
+    it "returns the IDE with that port, and an empty one for another port or no number":
+        step("Look up a known port, an unknown port and a text that is no number")
+        val ides = [
+            IdeInfo.new("first", 8764, "", true, [], "", false),
+            IdeInfo.new("second", 8765, "", true, [], "", false)]
+        expect(findIdeByPort(ides, "8765").name).to_equal("second")
+        expect(findIdeByPort(ides, "8766").name).to_equal("")
+        expect(findIdeByPort(ides, "port").name).to_equal("")
