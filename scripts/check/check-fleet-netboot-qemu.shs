@@ -10,15 +10,29 @@
 # usage: check-fleet-netboot-qemu.shs [--keep]
 #   SIMPLE_BIN       Simple launcher                       (default bin/simple)
 #   FLEET_LAB_ROOT   unpacked packages: qemu-system-x86, ovmf, ipxe, tgt,
-#                    busybox-static, open-iscsi, linux-image/modules
+#                    busybox-static, open-iscsi, linux-image/modules;
+#                    / when they are installed
+#   FLEET            built fleet command, instead of SIMPLE_BIN
+#   LAB_SCENARIO     shell file to run instead of the checks below, with the
+#                    functions site, seat_on, seat_wait, ok and fail
+#   FLEET_LAB_KVER   kernel version, when there are several
 # exit 0 PASS, 1 FAIL, 2 ERROR (nothing was checked)
 set -u
+error() { echo "ERROR - nothing was checked: $*"; exit 2; }
+if [ -n "${LAB_SCENARIO:-}" ]; then
+  case "$LAB_SCENARIO" in
+    /*) ;;
+    *) LAB_SCENARIO="$(pwd)/$LAB_SCENARIO" ;;
+  esac
+  [ -r "$LAB_SCENARIO" ] && [ ! -d "$LAB_SCENARIO" ] || error "LAB_SCENARIO is not readable: $LAB_SCENARIO"
+fi
 repo=$(cd "$(dirname "$0")/../.." && pwd); cd "$repo" || exit 2
 SIMPLE_BIN=${SIMPLE_BIN:-bin/simple}; R=${FLEET_LAB_ROOT:-}
 keep=0; [ "${1:-}" = --keep ] && keep=1
-error() { echo "ERROR - nothing was checked: $*"; exit 2; }
 [ -n "$R" ] || error "set FLEET_LAB_ROOT"
-KVER=$(ls "$R/usr/lib/modules" 2>/dev/null | head -1)
+KVER=${FLEET_LAB_KVER:-$(ls "$R/usr/lib/modules" 2>/dev/null | head -1)}
+if [ -n "${FLEET:-}" ]; then set -- "$FLEET"; else set -- "$SIMPLE_BIN" run src/app/orchestrator/fleet/main.spl; fi
+command="$*"
 for f in usr/bin/qemu-system-x86_64 usr/sbin/tgtd usr/sbin/tgtadm usr/sbin/iscsistart usr/bin/busybox usr/lib/ipxe/ipxe.efi \
     usr/share/OVMF/OVMF_CODE_4M.fd usr/share/OVMF/OVMF_VARS_4M.fd "boot/vmlinuz-$KVER"; do [ -e "$R/$f" ] || error "missing $R/$f"; done
 [ -w /dev/kvm ] || error "/dev/kvm is not writable"
@@ -31,7 +45,7 @@ cleanup() { for p in $pids; do kill -9 "$p" 2>/dev/null; done; [ $keep = 1 ] && 
 trap cleanup EXIT; trap 'exit 1' INT TERM
 fail() { echo "FAIL - $*"; tail -n 25 "$W"/seat-0*.log "$W"/serve*.log 2>/dev/null | tr -d '\033' | cut -c1-200; keep=1; exit 1; }
 checks=0; ok() { checks=$((checks + 1)); echo "ok $checks - $*"; }
-fleet() { c=$1; shift; "$SIMPLE_BIN" run src/app/orchestrator/fleet/main.spl "$c" "$F" "$@" 2>> "$W/cli.err" | grep -a "kind: fleet" | tee -a "$W/cli.log"; }
+fleet() { c=$1; shift; $command "$c" "$F" "$@" 2>> "$W/cli.err" | grep -a "kind: fleet" | tee -a "$W/cli.log"; }
 want() { p=$1; shift; out=$(fleet "$@"); case "$out" in *"$p"*) ;; *) fail "$* : expected '$p', got: $out $(grep -a '^error' "$W/cli.err" | tail -2)";; esac; }
 seat_wait() { n=0; while [ "$(grep -ac "$2" "$W/$1.log")" -lt "$3" ]; do n=$((n + 1)); [ $n -gt "${4:-180}" ] && fail "$1 never printed '$2' ($3 times)"; sleep 1; done; }
 
@@ -82,7 +96,7 @@ site() { # number profile extra-host-lines...
   for n in seat-os game-a; do want admitted fleet-image-import "$W/$n.sdn"; want active fleet-image-promote $n 1 active; done
   "$R/usr/sbin/tgtd" -f --iscsi portal=127.0.0.1:$PI > "$W/tgtd$s.log" 2>&1 & pids="$pids $!"
   "$R/usr/bin/busybox" httpd -f -p 127.0.0.1:$PA -h "$F/objects" & pids="$pids $!"
-  "$SIMPLE_BIN" run src/app/orchestrator/fleet/main.spl fleet-serve "$F" 127.0.0.1 $PS --plaintext-boot-network > "$W/serve$s.log" 2>&1 & pids="$pids $!"
+  $command fleet-serve "$F" 127.0.0.1 $PS --plaintext-boot-network > "$W/serve$s.log" 2>&1 & pids="$pids $!"
   n=0; until "$R/usr/bin/busybox" nc -w 1 127.0.0.1 $PS < /dev/null > /dev/null 2>&1; do n=$((n + 1)); [ $n -gt 60 ] && fail "boot service did not listen"; sleep 1; done
   printf '#!ipxe\ndhcp || reboot\nchain http://10.0.2.2:%s/boot/${net0/mac:hexhyp}.ipxe || reboot\n' "$PS" > "$W/tftp/autoexec.ipxe"; }
 cp "$R/usr/lib/ipxe/ipxe.efi" "$W/tftp/"
@@ -94,6 +108,8 @@ seat_on() { # number extra-args
     -netdev "user,id=n,tftp=$W/tftp,bootfile=ipxe.efi" -device "virtio-net-pci,netdev=n,mac=52:54:00:77:00:0$s,bootindex=1,romfile=" \
     -fw_cfg "name=opt/simple/agentkey,file=$W/seat-0$s.key" -device virtio-rng-pci \
     -monitor "tcp:127.0.0.1:$((PS + 3)),server,nowait" -serial "file:$W/serial$s" "$@" > "$W/qemu$s.log" 2>&1 & eval "vm$s=$!"; pids="$pids $!"; }
+
+if [ -n "${LAB_SCENARIO:-}" ]; then . "$LAB_SCENARIO"; exit $?; fi
 
 # --- seat-01: diskless, patron writes, unclean restart, drain, reset ------------
 site 1 diskless

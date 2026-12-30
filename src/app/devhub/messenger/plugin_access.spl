@@ -44,6 +44,13 @@
 
 use app.devhub.messenger.config.{MessengerTarget}
 use app.devhub.messenger.policy.{target_is_read_only, check_read, check_agent_body_access}
+use std.common.code_mode.contracts.{ToolDescriptorV1, ToolCatalogSnapshotV1}
+use std.common.code_mode.plugin_adapter.{
+    CodeModePluginToolContributionV1,
+    cm_plugin_tool_contribution_new,
+    cm_descriptor_from_plugin_contribution,
+    cm_catalog_from_plugin_descriptors
+}
 
 
 val MESSENGER_READ_PORT_ABI = "messenger.read.v1"
@@ -269,3 +276,48 @@ fn _in_ops(ops: [text], want: text) -> bool:
         if op == want:
             return true
     false
+
+
+# ----------------------------------------------------------------------------
+# Code Mode lazy plugin catalog projection (std.common.code_mode)
+# ----------------------------------------------------------------------------
+
+pub fn devhub_messenger_plugins_code_mode_snapshot(workspace_handle: text) -> ToolCatalogSnapshotV1:
+    """Lazily project currently registered read-only messenger plugins into a
+    shared ToolCatalogSnapshotV1 without touching filesystem, environment, or
+    network at import or discovery time. Unregistered/dormant adapters produce
+    zero descriptors until registered at command time."""
+    val ws = if workspace_handle != "": workspace_handle else: "ws:default"
+    var descriptors: [ToolDescriptorV1] = []
+    for port in messenger_registered_adapters():
+        if not port.read_only or port.abi != MESSENGER_READ_PORT_ABI:
+            continue
+        for op in port.capabilities:
+            if not _in_ops(MESSENGER_READ_OPS, op):
+                continue
+            val base_contrib = cm_plugin_tool_contribution_new(
+                op,
+                op,
+                port.provider_kind,
+                "DevHub messenger read-only plugin verb '" + op + "' via " + port.provider_id,
+                "read_only",
+                port.provider_id + ":" + op
+            )
+            val contrib = CodeModePluginToolContributionV1(
+                schema: base_contrib.schema,
+                id: base_contrib.id,
+                name: base_contrib.name,
+                namespace: base_contrib.namespace,
+                summary: base_contrib.summary,
+                input_schema_json: base_contrib.input_schema_json,
+                output_schema_json: base_contrib.output_schema_json,
+                effect: "read_only",
+                approval: "auto_read_only",
+                placement: "plugin_host",
+                required_grants: port.permissions,
+                command_ref: base_contrib.command_ref,
+                symbol_ref: base_contrib.symbol_ref,
+                dormant_activation_event: "onTool:" + port.provider_id + ":" + op
+            )
+            descriptors.push(cm_descriptor_from_plugin_contribution(port.provider_id, contrib))
+    cm_catalog_from_plugin_descriptors("devhub-messenger-plugins-v1", ws, descriptors)

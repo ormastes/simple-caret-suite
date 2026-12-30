@@ -1,11 +1,20 @@
+#![allow(primitive_api)]
+# reason: Opt-in Code Mode helpers expose boolean flags matching std.mcp_sdk.server.app and std.common.code_mode.
 """Stdio MCP protocol adapter over the canonical messaging MCP service."""
 
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{env_get_opt}
+use std.common.code_mode.mcp_adapter.{cm_args_enable_code_mode, cm_env_enables_code_mode}
 use std.mcp_sdk.core.json.{LB, RB, jp, js}
-use std.mcp_sdk.server.app.{mcp_server_init, mcp_server_tool, mcp_serve, mcp_server_reset}
+use std.mcp_sdk.server.app.{
+    mcp_server_init, mcp_server_tool, mcp_serve, mcp_server_reset,
+    mcp_server_enable_code_mode, mcp_server_set_code_mode_policy, mcp_server_set_tool_read_only
+}
 use std.mcp_sdk.transport.transport.{Transport}
 use app.llm_caret.messaging.adapter.server.auth.{AuthPrincipal}
 use app.llm_caret.messaging.application.task_service.{TaskState}
 use app.llm_caret.messaging.domain.model.{MessageOrigin}
+use app.llm_caret.messaging.mcp.code_mode.{caret_messaging_code_mode_handle}
 use app.llm_caret.messaging.mcp.server.{MessagingMcpServer}
 use app.llm_caret.messaging.mcp.types.{ChatTool, ChatToolRequest, ChatToolResult, empty_chat_result}
 
@@ -241,7 +250,29 @@ fn on_task_update(a: text) -> text: call(ChatTool.TaskUpdate, a)
 fn on_publish_artifact(a: text) -> text: call(ChatTool.PublishArtifact, a)
 fn on_get_context(a: text) -> text: call(ChatTool.GetContext, a)
 
-fn register_messaging_tools():
+fn messaging_code_mode_requested(args: [text]) -> bool:
+    if cm_args_enable_code_mode(args):
+        return true
+    val env_cm = env_get_opt("SIMPLE_MCP_CODE_MODE") ?? ""
+    val env_profile = env_get_opt("SIMPLE_MCP_PROFILE") ?? ""
+    val env_tool_set = env_get_opt("SIMPLE_MCP_TOOL_SET") ?? ""
+    cm_env_enables_code_mode(env_cm, env_profile, env_tool_set)
+
+fn _mark_messaging_tool_effects():
+    mcp_server_set_tool_read_only("chat_join", false)
+    mcp_server_set_tool_read_only("chat_leave", false)
+    mcp_server_set_tool_read_only("chat_send", false)
+    mcp_server_set_tool_read_only("chat_read", true)
+    mcp_server_set_tool_read_only("chat_mark_read", false)
+    mcp_server_set_tool_read_only("chat_who", true)
+    mcp_server_set_tool_read_only("chat_open_private", false)
+    mcp_server_set_tool_read_only("chat_notify_all", false)
+    mcp_server_set_tool_read_only("chat_assign", false)
+    mcp_server_set_tool_read_only("chat_task_update", false)
+    mcp_server_set_tool_read_only("chat_publish_artifact", false)
+    mcp_server_set_tool_read_only("chat_get_context", true)
+
+fn register_messaging_tools_with_code_mode(code_mode: bool):
     mcp_server_reset()
     mcp_server_init("llm-caret-messaging", "0.1.0")
     mcp_server_tool("chat_join", "Join a canonical room", membership_schema, on_join)
@@ -256,6 +287,26 @@ fn register_messaging_tools():
     mcp_server_tool("chat_task_update", "Update canonical task state", task_update_schema, on_task_update)
     mcp_server_tool("chat_publish_artifact", "Publish a canonical task artifact", artifact_schema, on_publish_artifact)
     mcp_server_tool("chat_get_context", "Read bounded canonical agent context", context_schema, on_get_context)
+    _mark_messaging_tool_effects()
+    mcp_server_set_code_mode_policy(PROTOCOL_WORKSPACE, false)
+    mcp_server_enable_code_mode(code_mode)
+
+fn register_messaging_tools():
+    register_messaging_tools_with_code_mode(messaging_code_mode_requested([]))
+
+fn protocol_code_mode_call(tool_name: text, args_raw: text, allow_mutating: bool) -> Result<text, text>:
+    match PROTOCOL_SERVER:
+        case Some(server):
+            val principal = AuthPrincipal(
+                authenticated: PROTOCOL_IDENTITY != "",
+                identity_id: PROTOCOL_IDENTITY,
+                workspace_id: PROTOCOL_WORKSPACE,
+                scopes: PROTOCOL_SCOPES,
+                expires_at: 3600000
+            )
+            caret_messaging_code_mode_handle(server, principal, PROTOCOL_WORKSPACE, tool_name, args_raw, allow_mutating)
+        case None:
+            Err(result_text(empty_chat_result(503, "messaging_not_configured")))
 
 fn close_protocol_server():
     match PROTOCOL_SERVER:
@@ -282,9 +333,11 @@ fn serve_messaging_mcp(database_path: text, identity_id: text, workspace_id: tex
     PROTOCOL_IDENTITY = identity_id
     PROTOCOL_WORKSPACE = workspace_id
     PROTOCOL_SCOPES = scopes
-    register_messaging_tools()
+    register_messaging_tools_with_code_mode(messaging_code_mode_requested(get_cli_args()))
     mcp_serve(MessagingStdioTransport.new())
     close_protocol_server()
     Ok(())
 
-export register_messaging_tools, configure_messaging_mcp_memory, serve_messaging_mcp
+export register_messaging_tools, register_messaging_tools_with_code_mode
+export messaging_code_mode_requested, protocol_code_mode_call
+export configure_messaging_mcp_memory, serve_messaging_mcp
