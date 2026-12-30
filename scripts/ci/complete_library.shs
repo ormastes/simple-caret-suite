@@ -28,3 +28,15 @@ if [ "$old/$new" = 2/0 ]; then
 elif [ "$old/$new" != 0/2 ] || git -C _simple_stdlib diff --quiet -- "$json"; then
     echo "::error::the two number lines of $json have changed: remove or correct this step"; exit 1
 fi
+
+# TEMPORARY, remove when the pin has commit d050f956639 of ormastes/simple: on Linux
+# process_run_timeout runs `exec -- <command>` with /bin/sh. The sh of Debian and Ubuntu
+# does not know the `--`, so a native program starts nothing and gets exit code 127.
+process=src/lib/nogc_sync_mut/io/process_ops.spl
+file=_simple_stdlib/$process
+if grep -qF 'shift 2; exec -- \"$@\" >' "$file"; then
+    sed 's/shift 2; exec -- /shift 2; exec /' "$file" > "$file.new"
+    mv "$file.new" "$file"
+elif git -C _simple_stdlib diff --quiet -- "$process"; then
+    echo "::error::$process no longer needs this step, or has another form: remove or correct it"; exit 1
+fi
