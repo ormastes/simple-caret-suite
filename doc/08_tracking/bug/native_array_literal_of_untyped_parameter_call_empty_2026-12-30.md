@@ -2,7 +2,7 @@
 
 - **Id:** native_array_literal_of_untyped_parameter_call_empty_2026-12-30
 - **Severity:** P1: a wrong result without any message
-- **Status:** open, in the compiler (ormastes/simple)
+- **Status:** not in rc.87, which CI uses; open in rc.89 (ormastes/simple)
 
 rc.89 (Linux, `compile --format=native`) builds this program without a message:
 

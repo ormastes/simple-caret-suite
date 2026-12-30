@@ -39,5 +39,13 @@ numbers.
 
 Still wrong, because the fault is in the library: `json_serialize` writes `12` as
 `4622945017495814144.0` (rc.87). The proxy uses it for the parts of a message with an
-image, so a number inside such a part is sent on wrong. `serializer.spl` lines 101 and 154
-and `json_to_number` in `types.spl` need the typed pair, or the compiler the fix.
+image, so a number inside such a part is sent on wrong. With the typed pair at lines 101
+and 154 of `serializer.spl`, a trial copy of the library writes `42` for 42 (rc.87).
+`json_to_number` in `types.spl` returns `any?` and stays wrong with the same change: that
+needs the compiler.
+
+These specs make replies with ids through `json_stringify`, so they are expected to fail
+until the library or the compiler has the fix (not run yet with rc.87):
+`github_issue_bridge_spec`, `github_provider_spec`, `gateway_github_v1_spec`,
+`scv_db_github_binding_it_spec`, `scv_db_github_bridge_owner_it_spec` and
+`scv_db_receipt_protection_it_spec`.
