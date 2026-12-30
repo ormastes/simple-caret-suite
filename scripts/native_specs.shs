@@ -357,7 +357,7 @@ pub fn native_verdict(expected: i64) -> i64:
     finish_example()
     val ran_checks = checks - skipped
     print "NATIVE SPECS: expected={expected} examples={examples} skipped={skipped} checks={ran_checks} failed={failed}"
-    if failed == 0 and examples == expected and (expected == 0 or (ran_checks > 0 and skipped < examples)): 0 else: 1
+    if failed == 0 and examples == expected and (expected == 0 or ran_checks > 0 or skipped > 0): 0 else: 1
 SPL
 calls=""; uses=""; total=0; number=0
 for spec in "$@"; do

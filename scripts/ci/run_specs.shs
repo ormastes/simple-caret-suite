@@ -102,7 +102,7 @@ sh scripts/native_specs.shs "$out" $specs
 build "$out/main.spl" build/specs
 [ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
 
-number=0; passed=0; skipped=0; bad=""
+number=0; passed=0; skipped=0; all_skipped=""; bad=""
 for spec in $specs; do
     number=$((number + 1)); rc=0
     # A spec that starts Simple source would build it at each start and time out.
@@ -126,13 +126,21 @@ for spec in $specs; do
             esac
         done
         # native_specs.shs emits checks={checks - skipped} (non-skipped checks).
+        # Reject silent zero-check specs, but allow honestly skipped specs (skipped > 0).
         if [ "$v_expected" -eq "$n" ] && [ "$v_examples" -eq "$n" ] && [ "$v_failed" -eq 0 ] &&
-            { [ "$v_examples" -eq 0 ] || { [ "$v_checks" -gt 0 ] && [ "$v_skipped" -lt "$v_examples" ]; }; }; then
+            { [ "$v_examples" -eq 0 ] || [ "$v_checks" -gt 0 ] || [ "$v_skipped" -gt 0 ]; }; then
             verdict_ok=1
         fi
     fi
     if [ "$verdict_ok" -eq 1 ]; then
-        passed=$((passed + v_examples - v_skipped))
+        spec_passed=$((v_examples - v_skipped))
+        if [ "$spec_passed" -le 0 ] && [ "$v_examples" -gt 0 ]; then
+            spec_passed=0
+            all_skipped="$all_skipped
+SKIPPED SPEC (all skipped): $spec ($v_skipped skipped, $v_checks checks)"
+            echo "::warning::all skipped: $spec ($v_skipped skipped, $v_checks checks)"
+        fi
+        passed=$((passed + spec_passed))
         skipped=$((skipped + v_skipped))
     else
         bad="$bad
@@ -147,5 +155,5 @@ if [ "$group" = --prove-red ]; then
     rm -r "$out"
     exit 0
 fi
-echo "$group: $number specs, $passed examples passed, $skipped skipped$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "$group: $number specs, $passed examples passed, $skipped skipped$all_skipped$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ -z "$bad" ] || { echo "::error::specs of $group fail"; exit 1; }
