@@ -50,7 +50,9 @@ if [ "$(uname -s)" = Linux ]; then
     # The compiler links OpenSSL only if it finds the headers here.
     [ -f /usr/include/openssl/ssl.h ] || { echo "ERROR: install libssl-dev" >&2; exit 2; }
     export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
+    exe=""
 else
+    exe=.exe # the linker adds it, and the compiler looks for the name it was given
     # With src/lib here, the compiler takes this folder for a checkout of itself and
     # on Windows does not look for the C runtime it brings along.
     SIMPLE_ASSET_ROOT=$(cd "$(dirname "$SIMPLE_BIN")/.." && { pwd -W 2>/dev/null || pwd; })
@@ -68,7 +70,7 @@ if [ "$group" = --convert ]; then
     exit "$bad"
 fi
 
-compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1; }
+compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2$exe" > "$2.log" 2>&1; }
 
 build() { # <source file> <program>
     rc=0; compile "$1" "$2" || rc=$?
@@ -118,18 +120,17 @@ esac
 
 if [ -f build/decode.spl ]; then
     build build/decode.spl build/decode
-    [ "$(./build/decode | tr -d '\r')" = decoded ] || { echo "::error::native code does not decode the packed shader tables"; exit 1; }
+    [ "$("./build/decode$exe" | tr -d '\r')" = decoded ] || { echo "::error::native code does not decode the packed shader tables"; exit 1; }
 fi
 sh scripts/native_specs.shs "$out" $specs
 build "$out/main.spl" build/specs
-[ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
 
 number=0; passed=0; skipped=0; all_skipped=""; bad=""
 for spec in $specs; do
     number=$((number + 1)); rc=0
     # A spec that starts Simple source would build it at each start and time out.
     env -u SIMPLE_ASSET_ROOT -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB NATIVE_SPEC=$number \
-        timeout 900 ./build/specs > build/spec.out 2>&1 || rc=$?
+        timeout 900 "./build/specs$exe" > build/spec.out 2>&1 || rc=$?
     cat build/spec.out
     tr -d '\r' < build/spec.out > build/spec.out.lf
     # Counted in the spec. The exit code alone would let a program that stops early pass.
