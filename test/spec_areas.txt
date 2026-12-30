@@ -5,6 +5,7 @@
 #                memory of the runner)
 #   compiler     imports the compiler itself
 #   with_<app>   starts src/app/<app>/main.spl; CI builds that program first
+#   windows      runs in stop-control.yml, on Windows
 test/01_unit/app/devhub/wa_src_lane8_retirement_spec.spl | compiler
 test/01_unit/app/llm_caret/agent_workspace_spec.spl | large_d
 test/01_unit/app/llm_caret/agent_worktree_release_spec.spl | large_d
@@ -213,3 +214,7 @@ test/03_system/app/scv/feature/scv_restore_mutation_owner_v1_spec.spl | large_f
 test/03_system/app/scv/feature/scv_restore_spec.spl | large_f
 test/03_system/app/scv/feature/scv_spec.spl | large_f
 test/03_system/app/scv/feature/scv_tags_immutability_spec.spl | large_f
+# These end real cmd.exe children under ConPTY.
+test/01_unit/app/llm_caret/pane_backend_spec.spl | windows
+test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl | windows
+test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl | windows

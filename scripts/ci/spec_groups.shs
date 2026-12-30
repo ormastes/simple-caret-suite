@@ -12,8 +12,9 @@ set -eu
 LC_ALL=C; export LC_ALL
 cd "$(dirname "$0")/../.."
 list=test/specs_not_in_ci.txt
-# The stop control has its own workflow, on Windows.
-windows=$(sed -nE 's/^ {10}- (test\/[^ ]*_spec\.spl) *\r?$/\1/p' .github/workflows/stop-control.yml)
+# The group windows is built and run by stop-control.yml, not with the others.
+windows=$(sed -nE 's/^([^#][^ ]*) \| windows *\r?$/\1/p' test/spec_areas.txt)
+[ -n "$windows" ] || { echo "ERROR: test/spec_areas.txt has no spec for Windows" >&2; exit 2; }
 size=40
 
 [ -s "$list" ] || { echo "ERROR: $list is missing or empty" >&2; exit 2; }
@@ -28,7 +29,7 @@ groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/B /' test/spec_areas.txt; s
         path = substr($0, 3, at - 3)
         if (!at || substr($0, at + 3) ~ /^ *$/) problem("no reason: " $0)
         else if (path in listed) problem("listed twice: " path)
-        else if (path in windows) problem("listed, but stop-control.yml runs it: " path)
+        else if (path in windows) problem("listed, but runs on Windows: " path)
         listed[path] = 1; next
     }
     {
@@ -44,13 +45,14 @@ groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/B /' test/spec_areas.txt; s
     END {
         for (path in listed) if (!(path in exists)) problem("listed, but does not exist: " path)
         for (path in own) if (!(path in exists)) problem("in spec_areas.txt, but does not exist: " path)
-        for (path in windows) if (!(path in exists)) problem("named in stop-control.yml, but does not exist: " path)
         if (bad) exit 1
     }
     function problem(why) { print "ERROR: " why > "/dev/stderr"; bad = 1 }
 ')
 if [ $# -eq 0 ]; then
     echo "$groups" | awk '!seen[$1]++ { printf "%s\"%s\"", (n++ ? "," : "["), $1 } END { print "]" }'
+elif [ "$1" = windows ]; then
+    echo "$windows"
 elif [ "$1" = counts ]; then
     echo "$(echo "$specs" | wc -l) specs: $(echo "$groups" | wc -l) run on Linux, $(echo "$windows" | wc -l) on Windows. NOT RUN:"
     sed -n 's/\r$//; s/^[^#].* | \([^:]*\).*/\1/p' "$list" | sort | uniq -c | sort -rn

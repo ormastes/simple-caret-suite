@@ -1,7 +1,7 @@
 name: Stop control
 
-# These specs end real cmd.exe children under ConPTY. Each builds more than a
-# thousand modules, which takes hours on the Windows runner.
+# These specs end real cmd.exe children under ConPTY. They import nearly the same
+# modules, more than a thousand, which take hours on the Windows runner: one build.
 on:
   push:
     branches: [main]
@@ -11,6 +11,8 @@ on:
       - .github/workflows/stop-control.yml
       - scripts/native_specs.shs
       - scripts/ci/run_specs.shs
+      - scripts/ci/spec_groups.shs
+      - test/spec_areas.txt
       - src/app/llm_caret/a2ui/cs_session_store.spl
       - src/app/llm_caret/cs_*.spl
       - src/app/llm_caret/pane_backend.spl
@@ -29,17 +31,10 @@ concurrency:
 
 jobs:
   stop-control:
-    name: Stop control spec
+    name: Stop control specs
     runs-on: windows-2025
+    # 290 for the build, 15 for the run of each spec, 15 for the steps before.
     timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      matrix:
-        # scripts/ci/spec_groups.shs reads this list.
-        spec:
-          - test/01_unit/app/llm_caret/pane_backend_spec.spl
-          - test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
-          - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
     defaults:
       run:
         shell: bash
@@ -102,7 +97,7 @@ jobs:
           # The compiler of the release does not find this folder by itself.
           echo "SIMPLE_LLVM_MINGW_ROOT=$(cygpath -m "$root/$name")" >> "$GITHUB_ENV"
 
-      # The spec takes over an hour to compile. This shows in seconds that a program links.
+      # The specs take hours to compile. This shows in seconds that a program links.
       - name: Link a small program
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
@@ -111,7 +106,7 @@ jobs:
         run: |
           mkdir -p build
           printf 'fn main() -> i64:\n    print "linked"\n    0\n' > build/link.spl
-          SIMPLE_COMPILER_TRACE=1 timeout 900 "$SIMPLE_BIN" compile build/link.spl --format=native -o build/link.exe > build/link.log 2>&1 || { tail -n 60 build/link.log; exit 1; }
+          SIMPLE_COMPILER_TRACE=1 timeout 600 "$SIMPLE_BIN" compile build/link.spl --format=native -o build/link.exe > build/link.log 2>&1 || { tail -n 60 build/link.log; exit 1; }
           test "$(./build/link.exe | tr -d '\r')" = linked
 
       # The larger specs import over 1,400 modules; the page file of the runner is too
@@ -165,8 +160,8 @@ jobs:
           Get-CimInstance Win32_OperatingSystem | Format-List TotalVirtualMemorySize, FreeVirtualMemory
           Get-PSDrive C | Format-List Free
 
-      - name: Build the spec natively and run it
+      - name: Build the specs natively and run them
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
-          BUILD_SECONDS: 19800
-        run: sh scripts/ci/run_specs.shs "${{ matrix.spec }}"
+          BUILD_SECONDS: 17400
+        run: sh scripts/ci/run_specs.shs windows
