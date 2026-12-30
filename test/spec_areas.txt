@@ -3,13 +3,15 @@
 #   large_*      imports 600 modules or more; specs that share modules are together,
 #                so that no group imports more than about 1,540 (2,424 used up the
 #                memory of the runner)
+#   graphics     imports the shader tables of engine2d (backend_vulkan_*_spirv), which
+#                take the compiler more memory than all other modules
 #   compiler     imports the compiler itself
 #   with_<app>   starts src/app/<app>/main.spl; CI builds that program first
 #   windows      runs in stop-control.yml, on Windows
 test/01_unit/app/devhub/wa_src_lane8_retirement_spec.spl | compiler
 test/01_unit/app/llm_caret/agent_workspace_spec.spl | large_d
 test/01_unit/app/llm_caret/agent_worktree_release_spec.spl | large_d
-test/01_unit/app/llm_caret/composer_textarea_ime_spec.spl | large_c
+test/01_unit/app/llm_caret/composer_textarea_ime_spec.spl | graphics
 test/01_unit/app/llm_caret/cs_browser_command_routing_spec.spl | large_a
 test/01_unit/app/llm_caret/cs_container_image_gc_v1_spec.spl | large_b
 test/01_unit/app/llm_caret/cs_container_lifecycle_v1_spec.spl | large_a
@@ -17,13 +19,13 @@ test/01_unit/app/llm_caret/cs_container_podman_record_spec.spl | large_a
 test/01_unit/app/llm_caret/cs_container_spec.spl | large_a
 test/01_unit/app/llm_caret/cs_dashboard_log_wrap_spec.spl | large_a
 test/01_unit/app/llm_caret/cs_dashboard_spec.spl | large_a
-test/01_unit/app/llm_caret/cs_launch_modal_spec.spl | large_b
-test/01_unit/app/llm_caret/cs_main_spec.spl | large_b
+test/01_unit/app/llm_caret/cs_launch_modal_spec.spl | graphics
+test/01_unit/app/llm_caret/cs_main_spec.spl | graphics
 test/01_unit/app/llm_caret/cs_monitor_and_broadcast_spec.spl | large_b
 test/01_unit/app/llm_caret/cs_orchestrator_register_worker_inventory_spec.spl | large_d
 test/01_unit/app/llm_caret/cs_orchestrator_windows_v1_spec.spl | large_b
 test/01_unit/app/llm_caret/cso_01_config_parity_spec.spl | large_b
-test/01_unit/app/llm_caret/gui_native_model_spec.spl | large_c
+test/01_unit/app/llm_caret/gui_native_model_spec.spl | graphics
 test/01_unit/app/llm_caret/main_spec.spl | large_a
 test/01_unit/app/llm_caret/multimodal_proxy_spec.spl | large_a
 test/01_unit/app/llm_caret/outliving_process_spec.spl | large_c
@@ -54,7 +56,7 @@ test/01_unit/app/orchestrator/remote_run_frames_v1_spec.spl | large_d
 test/01_unit/app/orchestrator/remote_run_plan_v1_spec.spl | large_a
 test/01_unit/app/orchestrator/remote_run_settle_v1_spec.spl | large_d
 test/01_unit/app/scv/scv_main_dispatch_spec.spl | large_f
-test/02_integration/app/caret_a2ui_live_shell_spec.spl | large_b
+test/02_integration/app/caret_a2ui_live_shell_spec.spl | graphics
 test/02_integration/app/caret_ide_a2ui_hotswap_spec.spl | large_b
 test/02_integration/app/caret_kimi_cli_alias_spec.spl | large_d
 test/02_integration/app/llm_caret/cs_orchestrator_stop_reap_spec.spl | large_d
@@ -128,24 +130,24 @@ test/03_system/app/llm_caret/agent_team_workspace_system_spec.spl | large_d
 test/03_system/app/llm_caret/caret_agent_infra_acceptance_spec.spl | large_e
 test/03_system/app/llm_caret/caret_observer_silent_child_live_spec.spl | large_c
 test/03_system/app/llm_caret/caret_suite_tmux_window_system_spec.spl | large_d
-test/03_system/app/llm_caret/caret_terminal_bytes_live_spec.spl | large_b
+test/03_system/app/llm_caret/caret_terminal_bytes_live_spec.spl | graphics
 test/03_system/app/llm_caret/caret_workbench_detach_spec.spl | large_b
 test/03_system/app/llm_caret/caret_workbench_e2e_spec.spl | large_e
-test/03_system/app/llm_caret/caret_workbench_generation_spec.spl | large_b
+test/03_system/app/llm_caret/caret_workbench_generation_spec.spl | graphics
 test/03_system/app/llm_caret/caret_workbench_prod_spec.spl | large_e
 test/03_system/app/llm_caret/cs_container_launch_live_spec.spl | large_d
 test/03_system/app/llm_caret/cs_hook_launch_delivery_spec.spl | large_a
 test/03_system/app/llm_caret/cs_launch_dialogs_pty_spec.spl | large_d
 test/03_system/app/llm_caret/cs_live_agents_system_spec.spl | large_b
 test/03_system/app/llm_caret/cs_monitor_hook_progress_spec.spl | large_c
-test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl | large_c
+test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl | graphics
 test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | large_b
-test/03_system/app/llm_caret/feature/caret_multi_subscription_login_spec.spl | large_b
+test/03_system/app/llm_caret/feature/caret_multi_subscription_login_spec.spl | graphics
 test/03_system/app/llm_caret/feature/caret_smux_multi_launch_spec.spl | large_d
-test/03_system/app/llm_caret/feature/llm_caret_gui_backends_spec.spl | large_f
+test/03_system/app/llm_caret/feature/llm_caret_gui_backends_spec.spl | graphics
 test/03_system/app/llm_caret/feature/llm_caret_session_lifecycle_spec.spl | large_a
 test/03_system/app/llm_caret/feature/llm_caret_tui_hidden_feature_spec.spl | large_a
-test/03_system/app/llm_caret/feature/orchestrator_caret_windows_macos_spec.spl | large_c
+test/03_system/app/llm_caret/feature/orchestrator_caret_windows_macos_spec.spl | graphics
 test/03_system/app/llm_caret/feature/provider_launch_authority_spec.spl | large_e
 test/03_system/app/llm_caret/feature/smux_capability_client_spec.spl | large_e
 test/03_system/app/llm_caret/feature/smux_capability_socket_spec.spl | large_d
