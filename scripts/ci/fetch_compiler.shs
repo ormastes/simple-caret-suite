@@ -1,21 +1,17 @@
 #!/bin/sh
-# Downloads the released Simple compiler for a platform: for Linux the pinned one of
-# pins.shs, else the newest that has a package. Checks its SHA-256 and writes `bin=<path>` and
-# `sdk_dir=<path>` to $GITHUB_OUTPUT. Needs gh and GH_TOKEN.
+# Downloads the released Simple compiler that pins.shs names for a platform. Checks its
+# SHA-256 and writes `bin=<path>` and `sdk_dir=<path>` to $GITHUB_OUTPUT. Needs gh and GH_TOKEN.
 #
 # usage: sh scripts/ci/fetch_compiler.shs linux-x86_64|windows-x86_64
 set -eu
 platform=$1
 dir=$(mktemp -d)
 mkdir "$dir/sdk" "$dir/cache"
-case $platform in linux-*) tag=$SIMPLE_COMPILER_LINUX ;; *) tag="" ;; esac
-[ -n "$tag" ] || tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq "
-    [ .[] | select(.tag_name | startswith(\"rc-1.0.0-rc.\"))
-          | ([.assets[].name]) as \$n
-          | select(any(\$n[]; test(\"^simple-bootstrap-.*-$platform[.]spk\$\")))
-          | select(any(\$n[]; test(\"^simple-bootstrap-.*-$platform[.]spk[.]sha256\$\")))
-          | .tag_name ][0] // empty")
-[ -n "$tag" ] || { echo "ERROR: no release has a $platform compiler" >&2; exit 1; }
+case $platform in
+    linux-*) tag=$SIMPLE_COMPILER_LINUX ;;
+    windows-*) tag=$SIMPLE_COMPILER_WINDOWS ;;
+    *) echo "ERROR: no compiler is pinned for $platform" >&2; exit 1 ;;
+esac
 echo "Using $tag"
 gh release download "$tag" --repo ormastes/simple --dir "$dir/cache" \
     --pattern "simple-bootstrap-*-$platform.spk" --pattern "simple-bootstrap-*-$platform.spk.sha256"
