@@ -10,6 +10,7 @@ test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | star
 test/01_unit/app/orchestrator/host_identity_encode_wipe_v1_spec.spl | waits for the next release candidate: line 88; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/01_unit/app/orchestrator/host_identity_sign_v1_spec.spl | waits for the next release candidate: line 40; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
+test/02_integration/app/devhub/messenger/dense_storage_unreadable_path_spec.spl | waits for the next release candidate: its one example, moved from dense_storage_file_negatives_spec, reads a directory; see native_file_read_of_directory_aborts_2026-12-30.md
 test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 93
 test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
 test/02_integration/app/scv_build_retention_store_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 99, 100, 101
@@ -19,6 +20,7 @@ test/03_system/app/devhub/feature/devhub_electron_launch_spec.spl | needs someth
 test/03_system/app/devhub/feature/devhub_owned_process_spec.spl | needs something CI has not: DEVHUB_OWNED_PROCESS_PROBE_BIN is unset
 test/03_system/app/devhub/feature/gh_shim_backend_routing_spec.spl | tests files of the Simple repository, which has this spec too: bin/gh; its line 284 (devhub gh --help) is checked in devhub_launcher_spec.spl
 test/03_system/app/devhub/feature/minio_binary_put_spec.spl | needs something CI has not: DEVHUB_MINIO_BINARY_BIN is unset
+test/03_system/app/devhub/feature/shared_mail_sdn_acceptance_spec.spl | tests files of the Simple repository, which has this spec too: tools/mail-cli/lib/config.shs; line 43, 98, 115, 131
 test/03_system/app/devhub/messenger/native_binary_messaging_mcp_worker_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 39, 43, 47, 49, 50
 test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
 test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl

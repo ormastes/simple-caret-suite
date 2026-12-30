@@ -120,6 +120,12 @@ test/02_integration/app/scv_verify_backends_spec.spl | with_scv
 test/02_integration/app/scv_wasm_executor_spec.spl | with_scv
 test/01_unit/app/devhub/wiki_backend_routing_spec.spl | with_devhub
 test/03_system/app/devhub/feature/devhub_cli_process_spec.spl | with_devhub
+test/03_system/app/devhub/feature/devhub_confluence_emulated_spec.spl | with_devhub
+test/03_system/app/devhub/feature/devhub_gh_parity_emulated_spec.spl | with_devhub
+test/03_system/app/devhub/feature/devhub_jira_dc_pagination_spec.spl | with_devhub
+test/03_system/app/devhub/feature/devhub_jira_emulated_spec.spl | with_devhub
+test/03_system/app/devhub/feature/devhub_mail_emulated_spec.spl | with_devhub
+test/03_system/app/devhub/feature/devhub_minio_emulated_spec.spl | with_devhub
 test/03_system/app/devhub/feature/devhub_launcher_spec.spl | with_devhub
 test/03_system/app/devhub/feature/devhub_terminal_ui_spec.spl | with_devhub
 test/03_system/app/devhub/messenger/messenger_read_verbs_damaged_store_spec.spl | with_devhub

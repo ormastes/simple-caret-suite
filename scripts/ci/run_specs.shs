@@ -96,7 +96,9 @@ build() { # <source file> <program>
 }
 
 # These specs start src/app/<app>/main.spl. It is built once: bin/simple stands in
-# for the compiler and starts the program for `run <that file>`, nothing else.
+# for the compiler and starts the program for `run <that file>`. With devhub it also
+# starts the HTTP server of test/fixtures/devhub/emulated; nothing else.
+emulator=test/fixtures/devhub/emulated/emu_http_server.spl
 case $group in with_*)
     app=${group#with_}; app=${app%-*}
     # Not build/scv: the compiler keeps its snapshots there.
@@ -106,12 +108,16 @@ case $group in with_*)
 #!/bin/sh
 case "\$1 \$2" in
     "run src/app/$app/main.spl" | "run $PWD/src/app/$app/main.spl") shift 2; exec "$PWD/build/app-$app" "\$@" ;;
+    "run $emulator") exec "$PWD/build/emulator" ;;
 esac
 echo "bin/simple of CI only runs src/app/$app/main.spl, not: \$*" >&2
 exit 2
 SH
     chmod +x bin/simple
-    if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"; fi ;;
+    if [ "$app" = devhub ]; then
+        export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"
+        build "$emulator" build/emulator
+    fi ;;
 esac
 
 if [ -f build/decode.spl ]; then
@@ -125,8 +131,9 @@ build "$out/main.spl" build/specs
 number=0; passed=0; skipped=0; all_skipped=""; bad=""
 for spec in $specs; do
     number=$((number + 1)); rc=0
+    stand_in=""; ! grep -q 'emulated\.emu_harness' "$spec" || stand_in="SIMPLE_BINARY=$PWD/bin/simple"
     # A spec that starts Simple source would build it at each start and time out.
-    env -u SIMPLE_ASSET_ROOT -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB NATIVE_SPEC=$number \
+    env -u SIMPLE_ASSET_ROOT -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB ${stand_in:+"$stand_in"} NATIVE_SPEC=$number \
         timeout 900 "./build/specs$exe" > build/spec.out 2>&1 || rc=$?
     cat build/spec.out
     tr -d '\r' < build/spec.out > build/spec.out.lf
