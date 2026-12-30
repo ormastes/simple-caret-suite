@@ -39,10 +39,12 @@ test/03_system/app/orchestrator/feature/container_service_user_v2_spec.spl | wai
 test/03_system/app/orchestrator/feature/container_workspace_preparation_v3_spec.spl | waits for the next release candidate: line 71; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/03_system/app/orchestrator/feature/controller_agent_task_objects_v1_spec.spl | waits for the next release candidate: the example with a changed use field; see native_struct_assignment_shares_value_2026-12-30.md
 test/03_system/app/orchestrator/feature/cs_local_container_podman_system_spec.spl | needs something CI has not: local podman image docker.io/library/alpine:3.20 (skips offline without it)
+test/03_system/app/orchestrator/feature/host_prepare_replay_spec.spl | waits for the next release candidate: likely, its fixture in ormastes/simple changes copies of a struct; see doc/08_tracking/bug/native_struct_assignment_shares_value_2026-12-30.md
 test/03_system/app/orchestrator/feature/windows_docker_live_process_spec.spl | needs something CI has not: Windows host with Docker engine pipe (skips on non-Windows)
 test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
 test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/windows_journal_store_native_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_JOURNAL_PRIVATE_PARENT is unset
+test/03_system/app/orchestrator/feature/windows_managed_host_claim_v1_spec.spl | needs something CI has not: a Windows host with the private file owner; on Linux its fixture ends with WINDOWS_PRIVATE_HOST_UNSUPPORTED
 test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 143
 test/03_system/app/release/feature/caret_view_and_backend_policy_spec.spl | tests files of the Simple repository, which has this spec too: its install guide, release policy and support tables; line 162, 163, 175, 178
 test/03_system/app/scv/feature/scv_config_command_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find

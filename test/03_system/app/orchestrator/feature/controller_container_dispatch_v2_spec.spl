@@ -41,26 +41,26 @@ describe "versioned controller host helper and reply integrity":
         expect(fixture.dispatch.execution.plan.continuity_mode).to_equal("service-incarnation-v1")
         expect(fixture.dispatch.execution.plan.physical_host_id == fixture.dispatch.execution.plan.native_machine_id).to_equal(false)
         expect(fixture.dispatch.binding.host_intent.fence.boot_id).to_equal(container_scope_fence_id_v2(fixture.helper.scope).unwrap())
-        var changed = fixture.dispatch
+        var changed = controller_container_wire_fixture_v2("windows-docker-process").dispatch
         changed.execution.plan.operation_id = "other-operation"
         expect(controller_dispatch_request_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.dispatch
+        changed = controller_container_wire_fixture_v2("windows-docker-process").dispatch
         changed.binding.workload_uid = "other-workload"
         changed.operation.payload_digest = sha256_text(controller_assignment_bytes_v1(changed.binding).unwrap())
         expect(controller_dispatch_request_encode_v2(changed).unwrap_err()).to_equal("controller-dispatch-workload-operation-mismatch")
-        changed = fixture.dispatch
+        changed = controller_container_wire_fixture_v2("windows-docker-process").dispatch
         changed.execution.plan.native_machine_id = "windows-machine-guid-v1:other"
         expect(controller_dispatch_request_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.dispatch
+        changed = controller_container_wire_fixture_v2("windows-docker-process").dispatch
         changed.execution.plan.continuity_id = "windows-service-incarnation-v1:other"
         expect(controller_dispatch_request_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.dispatch
+        changed = controller_container_wire_fixture_v2("windows-docker-process").dispatch
         changed.execution.plan.physical_host_id = "other-alias"
         expect(controller_dispatch_request_encode_v2(changed).is_err()).to_equal(true)
-        var host = fixture.host
+        var host = controller_container_wire_fixture_v2("windows-docker-process").host
         host.execution.plan.operation_id = "other-operation"
         expect(host_execute_request_encode_v2(host).is_err()).to_equal(true)
-        host = fixture.host
+        host = controller_container_wire_fixture_v2("windows-docker-process").host
         host.execution.plan.provider_generation = 4
         expect(host_execute_request_encode_v2(host).is_err()).to_equal(true)
 
@@ -83,16 +83,16 @@ describe "versioned controller host helper and reply integrity":
     it "rejects prepared receipt tampering and immutable host intent disagreement":
         step("rejects prepared receipt tampering and immutable host intent disagreement")
         val fixture = controller_container_wire_fixture_v2("linux-podman")
-        var changed = fixture.host
+        var changed = controller_container_wire_fixture_v2("linux-podman").host
         changed.receipt.prepared_revision = 99
         expect(host_execute_request_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.host
+        changed = controller_container_wire_fixture_v2("linux-podman").host
         changed.receipt.receipt_digest = "e".repeat(64)
         expect(host_execute_request_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.host
+        changed = controller_container_wire_fixture_v2("linux-podman").host
         changed.receipt.operation_id = "other-operation"
         expect(host_execute_request_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.host
+        changed = controller_container_wire_fixture_v2("linux-podman").host
         changed.intent.plan_digest = "d".repeat(64)
         expect(host_execute_request_encode_v2(changed).is_err()).to_equal(true)
         val wire = host_execute_request_encode_v2(fixture.host).unwrap()
@@ -107,20 +107,20 @@ describe "versioned controller host helper and reply integrity":
         expect(host_helper_plan_digest_v1(restored).unwrap()).to_equal(sha256_text(bytes))
         expect(restored.parent_operation_id).to_equal(fixture.dispatch.binding.host_operation.id)
         expect(restored.parent_assignment_digest).to_equal(sha256_text(controller_assignment_bytes_v1(fixture.dispatch.binding).unwrap()))
-        var helper = fixture.helper
+        var helper = controller_container_wire_fixture_v2("linux-podman").helper
         helper.operation_id = helper.parent_operation_id
         expect(host_helper_plan_bytes_v1(helper).is_err()).to_equal(true)
-        helper = fixture.helper
+        helper = controller_container_wire_fixture_v2("linux-podman").helper
         helper.parent_budget_digest = ""
         expect(host_helper_plan_bytes_v1(helper).is_err()).to_equal(true)
         expect(host_helper_plan_decode_v1(controller_container_wire_without_v2(bytes, "parentBudgetDigest")).is_err()).to_equal(true)
-        helper = fixture.helper
+        helper = controller_container_wire_fixture_v2("linux-podman").helper
         helper.parent_budget_digest = "e".repeat(64)
         expect(host_helper_plan_digest_v1(helper).unwrap() == host_helper_plan_digest_v1(fixture.helper).unwrap()).to_equal(false)
-        helper = fixture.helper
+        helper = controller_container_wire_fixture_v2("linux-podman").helper
         helper.operation_id = "another-helper-operation"
         expect(host_helper_plan_digest_v1(helper).unwrap() == host_helper_plan_digest_v1(fixture.helper).unwrap()).to_equal(false)
-        helper = fixture.helper
+        helper = controller_container_wire_fixture_v2("linux-podman").helper
         helper.helper_kind = "unknown-worker"
         expect(host_helper_plan_bytes_v1(helper).is_err()).to_equal(true)
 
@@ -158,10 +158,10 @@ describe "versioned controller host helper and reply integrity":
         expect(controller_execution_reply_decode_v2(controller_container_wire_field_v2(wire, "kind", SdnValue.String("completed"))).is_err()).to_equal(true)
         expect(controller_execution_reply_decode_v2(controller_container_wire_field_v2(wire, "version", SdnValue.Int(1))).is_err()).to_equal(true)
         expect(controller_execution_reply_decode_v2(controller_container_wire_field_v2(wire, "target", SdnValue.String("remote-daemon"))).is_err()).to_equal(true)
-        var changed = fixture.reply
+        var changed = controller_container_wire_fixture_v2("linux-podman").reply
         changed.host_response = changed.host_response + "changed"
         expect(controller_execution_reply_encode_v2(changed).is_err()).to_equal(true)
-        changed = fixture.reply
+        changed = controller_container_wire_fixture_v2("linux-podman").reply
         changed.status = "completed"
         expect(controller_execution_reply_encode_v2(changed).is_err()).to_equal(true)
         val head = wire.slice(0, wire.len() - 2)
@@ -171,11 +171,11 @@ describe "versioned controller host helper and reply integrity":
     it "enforces nested and outer UTF8 byte ceilings without truncation":
         step("enforces nested and outer UTF8 byte ceilings without truncation")
         val fixture = controller_container_wire_fixture_v2("linux-podman")
-        var changed = fixture.dispatch
+        var changed = controller_container_wire_fixture_v2("linux-podman").dispatch
         changed.execution.request_bytes = "é".repeat(524289)
         expect(str_len(changed.execution.request_bytes)).to_equal(1048578)
         expect(controller_dispatch_request_encode_v2(changed).is_err()).to_equal(true)
-        var host = fixture.host
+        var host = controller_container_wire_fixture_v2("linux-podman").host
         host.execution.request_bytes = changed.execution.request_bytes
         expect(host_execute_request_encode_v2(host).is_err()).to_equal(true)
         val oversized_packet = "é".repeat(1048577)

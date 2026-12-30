@@ -115,32 +115,32 @@ describe "one existing parent operation bounds aggregate helper resources":
     it "refuses coherent payload rebinding to another parent operation assignment or controller envelope":
         step("Refuses coherent payload rebinding to another parent operation assignment or controller envelope")
         val original = parent_budget_fixture_v1()
-        var changed = original
+        var changed = parent_budget_fixture_v1()
         changed.budget.parent_operation_id = "other-parent"
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-parent-reference-mismatch").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.parent_operation_digest = "c".repeat(64)
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-parent-reference-mismatch").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.parent_assignment_digest = "d".repeat(64)
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-parent-reference-mismatch").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.controller_operation.payload_digest = "f".repeat(64)
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
 
     it "separates authorized alias native machine service incarnation and native boot fences":
         step("Separates authorized alias native machine service incarnation and native boot fences")
         val original = parent_budget_fixture_v1()
-        var changed = original
+        var changed = parent_budget_fixture_v1()
         changed.budget.scope.physical_host_id = "other-alias"
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-scope-mismatch").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.scope.native_machine_id = "windows-machine-guid-v1:other"
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-scope-mismatch").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.scope.continuity_id = "windows-service-incarnation-v1:other"
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-scope-mismatch").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.scope.continuity_mode = "native-boot-incarnation-v1"
         changed.budget.scope.boot_id = "same-id"
         changed.budget.scope.continuity_id = "same-id"
@@ -155,53 +155,53 @@ describe "one existing parent operation bounds aggregate helper resources":
     it "requires positive aggregate ceilings at least as large as already retained parent charges":
         step("Requires positive aggregate ceilings at least as large as already retained parent charges")
         val original = parent_budget_fixture_v1()
-        var changed = original
+        var changed = parent_budget_fixture_v1()
         changed.budget.maximum_cpu_millis = 1999
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-below-retained-parent").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.maximum_memory_bytes = 3999
         expect(parent_budget_fixture_matches_v1(parent_budget_rebind_v1(changed)).unwrap_err() == "parent-budget-below-retained-parent").to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.maximum_cpu_millis = 0
         expect(controller_parent_budget_bytes_v1(changed.budget).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.budget.maximum_memory_bytes = -1
         expect(controller_parent_budget_bytes_v1(changed.budget).is_err()).to_equal(true)
 
     it "binds budget operation action controller scope memory deadline and policy metadata":
         step("Binds budget operation action controller scope memory deadline and policy metadata")
         val original = parent_budget_fixture_v1()
-        var changed = original
+        var changed = parent_budget_fixture_v1()
         changed.operation.host_id = original.binding.host_operation.host_id
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.operation = "host_execute_v1"
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.memory_bytes = 11999
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.duration_ms = 201
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.duration_ms = 0
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.principal = "other-user"
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.project = "other-project"
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.environment_digest = "e".repeat(64)
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.policy_revision = 2
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.revocation_epoch = 1
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = parent_budget_fixture_v1()
         changed.operation.session_generation = 4
         expect(parent_budget_fixture_matches_v1(changed).is_err()).to_equal(true)
 
