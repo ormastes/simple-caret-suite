@@ -35,12 +35,13 @@ describe "Provider List":
         step("Verify: should list all providers")
         # @req: REQ-APP-LLM-CARET-001
         val providers = list_providers()
-        # oracle: 13 — the 7 original providers plus kimi, glm, deepseek, slang,
+        # oracle: 14 — the 7 original providers plus agy_cli, kimi, glm, deepseek, slang,
         # slang_local and local_torch. kimi/glm/deepseek/slang reuse the
         # OpenAI-compatible transport rather than adding adapters; slang_local is
         # the one that does not, because it has no transport at all — it runs
         # slang's engine in this process.
-        expect(providers.len()).to_equal(13)
+        expect(providers.len()).to_equal(14)
+        expect(providers.contains("agy_cli")).to_equal(true)
 
     it "should include dummy":
         step("Verify: should include dummy")
