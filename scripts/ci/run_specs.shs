@@ -62,15 +62,19 @@ fi
 
 build() { # <source file> <program>
     timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && {
-        (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
+        if [ -r /proc/self/cgroup ]; then
+            (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
+        fi
         return
     }
-    echo "::error::$1 does not build for $group (exit $?)"
-    ! grep -qs '^oom_kill [1-9]' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events" ||
+    rc=$?
+    echo "::error::$1 does not build for $group (exit $rc)"
+    if [ -r /proc/self/cgroup ] && grep -qs '^oom_kill [1-9]' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events"; then
         echo "::error::the compiler needed more memory than the limit in ci.yml: make the group $group smaller"
+    fi
     # Each error once, without the snapshot folder and the prefix that differ.
-    grep -E 'rror' "$2.log" | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
-        sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100
+    (grep -E 'rror' "$2.log" || true) | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
+        sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100 || true
     tail -n 5 "$2.log"
     exit 1
 }
@@ -98,29 +102,50 @@ sh scripts/native_specs.shs "$out" $specs
 build "$out/main.spl" build/specs
 [ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
 
-number=0; examples=0; bad=""
+number=0; passed=0; skipped=0; bad=""
 for spec in $specs; do
     number=$((number + 1)); rc=0
     # A spec that starts Simple source would build it at each start and time out.
     env -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB NATIVE_SPEC=$number \
         timeout 900 ./build/specs > build/spec.out 2>&1 || rc=$?
     cat build/spec.out
+    tr -d '\r' < build/spec.out > build/spec.out.lf
     # Counted in the spec. The exit code alone would let a program that stops early pass.
     n=$(grep -cE '^ +(it|slow_it)[ (]' "$spec")
-    if [ "$rc" -eq 0 ] && grep -qE "^NATIVE SPECS: expected=$n examples=$n skipped=[0-9]+ checks=[0-9]+ failed=0\$" build/spec.out; then
-        examples=$((examples + n))
+    last_verdict=$(grep '^NATIVE SPECS:' build/spec.out.lf | tail -n 1 || true)
+    verdict_ok=0
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$last_verdict" | grep -qE '^NATIVE SPECS: expected=[0-9]+ examples=[0-9]+ skipped=[0-9]+ checks=[0-9]+ failed=[0-9]+$'; then
+        v_expected=""; v_examples=""; v_skipped=""; v_checks=""; v_failed=""
+        for tok in $last_verdict; do
+            case $tok in
+                expected=*) v_expected=${tok#expected=} ;;
+                examples=*) v_examples=${tok#examples=} ;;
+                skipped=*)  v_skipped=${tok#skipped=} ;;
+                checks=*)   v_checks=${tok#checks=} ;;
+                failed=*)   v_failed=${tok#failed=} ;;
+            esac
+        done
+        # native_specs.shs emits checks={checks - skipped} (non-skipped checks).
+        if [ "$v_expected" -eq "$n" ] && [ "$v_examples" -eq "$n" ] && [ "$v_failed" -eq 0 ] &&
+            { [ "$v_examples" -eq 0 ] || { [ "$v_checks" -gt 0 ] && [ "$v_skipped" -lt "$v_examples" ]; }; }; then
+            verdict_ok=1
+        fi
+    fi
+    if [ "$verdict_ok" -eq 1 ]; then
+        passed=$((passed + v_examples - v_skipped))
+        skipped=$((skipped + v_skipped))
     else
         bad="$bad
-FAILED SPEC $spec: exit $rc, $(grep '^NATIVE SPECS:' build/spec.out || echo 'no verdict')"
+FAILED SPEC $spec: exit $rc, ${last_verdict:-no verdict}"
     fi
 done
 if [ "$group" = --prove-red ]; then
     [ "$rc" -eq 1 ] || { echo "::error::the wrong expectation ended with $rc, not 1"; exit 1; }
-    grep -Fx "FAILED $wrong:$line" build/spec.out
-    grep -E "^NATIVE SPECS: expected=$n examples=$n .* failed=1\$" build/spec.out
+    grep -Fx "FAILED $wrong:$line" build/spec.out.lf
+    grep -E "^NATIVE SPECS: expected=$n examples=$n .* failed=1\$" build/spec.out.lf
     [ -n "$bad" ] || { echo "::error::a wrong expectation was not reported"; exit 1; }
     rm -r "$out"
     exit 0
 fi
-echo "$group: $number specs, $examples examples passed$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+echo "$group: $number specs, $passed examples passed, $skipped skipped$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ -z "$bad" ] || { echo "::error::specs of $group fail"; exit 1; }
