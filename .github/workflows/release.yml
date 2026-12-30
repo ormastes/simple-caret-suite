@@ -16,6 +16,11 @@ on:
         required: false
         type: string
         default: ''
+      simple_rc_sha256:
+        description: 'Needed with a tag that pins.shs does not name: the SHA-256 of its .spk for each platform, with spaces between'
+        required: false
+        type: string
+        default: ''
       publish:
         description: 'Publish GitHub Release (always true on v* tag push; default false on workflow_dispatch)'
         required: false
@@ -135,6 +140,7 @@ jobs:
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
+          SHA256_BY_HAND: ${{ inputs.simple_rc_sha256 }}
           INPUT_RC_TAG: ${{ inputs.simple_rc_tag || env.SIMPLE_COMPILER_LINUX }}
         run: |
           set -eu
@@ -553,6 +559,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SHA256_BY_HAND: ${{ inputs.simple_rc_sha256 }}
           INPUT_RC_TAG: ${{ inputs.simple_rc_tag || (matrix.os_family == 'linux' && env.SIMPLE_COMPILER_LINUX) || (matrix.os_family == 'windows' && env.SIMPLE_COMPILER_WINDOWS) || env.SIMPLE_COMPILER_MACOS }}
           PLATFORM: ${{ matrix.platform }}
           ASSET_REGEX: ${{ matrix.asset_regex }}

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks a downloaded compiler package against the SHA-256 in pins.shs, which has to run
-# before. A release can be started with another tag chosen by hand: the log says then
-# that nothing is pinned for it.
+# before. Who starts a release with another tag has to give the SHA-256 of its packages
+# in $SHA256_BY_HAND, with spaces between.
 # usage: sh scripts/ci/check_compiler.shs <package.spk> <tag>
 set -eu
 case $1 in
@@ -10,10 +10,13 @@ case $1 in
     *-darwin-arm64.spk) pinned=$SIMPLE_COMPILER_MACOS; want=$SIMPLE_COMPILER_MACOS_SHA256 ;;
     *) pinned=none ;;
 esac
-if [ "$2" != "$pinned" ]; then
-    echo "::warning::no SHA-256 is pinned for ${1##*/} of $2, only the one of that release was checked"
-    exit
-fi
+by=pinned
+if [ "$2" != "$pinned" ]; then by="given by hand"; want=${SHA256_BY_HAND:-}; fi
+[ -n "$want" ] || { echo "::error::no SHA-256 is pinned for ${1##*/} of $2: give it as simple_rc_sha256"; exit 1; }
 if command -v sha256sum > /dev/null 2>&1; then got=$(sha256sum < "$1"); else got=$(shasum -a 256 < "$1"); fi
-[ "${got%% *}" = "$want" ] || { echo "::error::${1##*/} has SHA-256 ${got%% *}, pinned is $want"; exit 1; }
-echo "${1##*/} has the pinned SHA-256"
+got=${got%% *}
+[ "${#got}" -eq 64 ] || { echo "::error::cannot read $1"; exit 1; }
+case " $want " in
+    *" $got "*) echo "${1##*/} has the SHA-256 $by" ;;
+    *) echo "::error::${1##*/} has SHA-256 $got, $by: $want"; exit 1 ;;
+esac
