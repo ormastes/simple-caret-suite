@@ -1,0 +1,10 @@
+strings |id, value|
+
+bug_descriptions |bug_id, line_num, content|
+    cs_clock_tick_rebuilds_whole_frame_2026-12-31, 0, "The live loop of cs marks the frame dirty when the header clock moves to the next second and then builds every row again, although only the header line changed. Output is already small: cs_live_paint writes only changed rows (about 348 bytes per write over 21 hours). The cost is the work and the temporary texts of a whole frame each second. Wanted: on a clock change alone, build only the header row and keep the other rows of the previous frame."
+
+bugs_active |id, severity, status, title, file, line, reproducible_by, created_at, updated_at, valid|
+    cs_clock_tick_rebuilds_whole_frame_2026-12-31, P3, open, "cs builds the whole frame once a second because the header clock changed", src/app/llm_caret/cs_main.spl, 1657, , 2026-12-31, 2026-12-31, true
+
+bug_investigation_logs |bug_id, line_num, content|
+    cs_clock_tick_rebuilds_whole_frame_2026-12-31, 0, "2026-12-31 linux x86_64: a nearly idle cs (built 2026-12-30 08:37, compiled at the default level) held 23.5 GB of memory and swap after 21.8 hours. Four samples over 90 s: one write per second and about 245 KB of memory never given back per second. The frame functions alone, copied unchanged into a small native program, keep 92 KB per tick at 80x24, 115 KB at 120x40 and 167 KB at 200x50 without agents. The texts are not freed because of the compiler (ormastes/simple, caret_cs_jit_lane_never_frees_rss_growth_2026-11-14); cs itself keeps no history. A header-only rebuild would avoid most of these temporaries on idle ticks. That effect is expected, not measured."
