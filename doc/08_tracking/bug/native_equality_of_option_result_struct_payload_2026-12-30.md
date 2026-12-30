@@ -66,3 +66,7 @@ both sides are the same literal.
   `src/app/scv/db/checkpoint_validation.spl:270` compare
   `accepted.get(id) != Some(batch)`. A compiled SCV can refuse a valid
   checkpoint with `SCVDB_CHECKPOINT_ACCEPTED_REGRESSION`.
+- **SCV cannot read back what it stored.** Built with rc.87, restore, `export-manifest` and `fsck`
+  answer `corrupt chunk` for every file: the library compares `scv_content_id_for_file(path)` with
+  `Ok(chunk)` in 13 places of `src/compiler/80.driver/scv`. The stored content is right (measured with
+  library `da5dcbb` on Linux x86_64). So nothing may be released with rc.87.
