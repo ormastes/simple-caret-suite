@@ -1,27 +1,29 @@
 #!/bin/sh
-# Downloads the newest released Simple compiler for a platform, checks its
-# SHA-256 and writes `bin=<path>` to $GITHUB_OUTPUT. Needs gh and GH_TOKEN.
+# Downloads the Simple compiler for the tests of a platform, checks its SHA-256 and
+# writes `bin=<path>` and `sdk_dir=<path>` to $GITHUB_OUTPUT. Needs gh and GH_TOKEN.
+#
+# Never "the newest candidate": rc.90 crashes on this code, and rc.91 is not usable
+# (undeclared return types, tuples in `any`). rc.87 has no package for Windows.
+# The checksums are of the .spk files, taken on 2026-12-30.
 #
 # usage: sh scripts/ci/fetch_compiler.shs linux-x86_64|windows-x86_64
 set -eu
 platform=$1
+case $platform in
+    linux-x86_64)   tag=rc-1.0.0-rc.87 sum=081498a4f4fd6daa4c945f5c933a6969653ec55eb86abc00de298ba019cb14e9 ;;
+    windows-x86_64) tag=rc-1.0.0-rc.86 sum=c28ccb6422d3493a0cad5384760a50c2ae6bd5b7830fe987be91337eebddf5bf ;;
+    *) echo "ERROR: no compiler is chosen for $platform" >&2; exit 1 ;;
+esac
 dir=$(mktemp -d)
 mkdir "$dir/sdk" "$dir/cache"
-tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq "
-    [ .[] | select(.tag_name | startswith(\"rc-1.0.0-rc.\"))
-          | ([.assets[].name]) as \$n
-          | select(any(\$n[]; test(\"^simple-bootstrap-.*-$platform[.]spk\$\")))
-          | select(any(\$n[]; test(\"^simple-bootstrap-.*-$platform[.]spk[.]sha256\$\")))
-          | .tag_name ][0] // empty")
-[ -n "$tag" ] || { echo "ERROR: no release has a $platform compiler" >&2; exit 1; }
 echo "Using $tag"
 gh release download "$tag" --repo ormastes/simple --dir "$dir/cache" \
-    --pattern "simple-bootstrap-*-$platform.spk" --pattern "simple-bootstrap-*-$platform.spk.sha256"
-(cd "$dir/cache" && sha256sum -c ./*.sha256)
+    --pattern "simple-bootstrap-*-$platform.spk"
+echo "$sum *$(echo "$dir"/cache/*.spk)" | sha256sum -c -
 tar -xzf "$dir"/cache/*.spk -C "$dir/sdk" --strip-components=1
 bin=$(find "$dir/sdk" -maxdepth 3 -type f \( -name simple -o -name simple.exe \) | head -n 1)
 [ -n "$bin" ] || { echo "ERROR: no compiler in the package" >&2; exit 1; }
 chmod +x "$bin"
 if command -v cygpath >/dev/null 2>&1; then bin=$(cygpath -m "$bin"); fi
 "$bin" --version
-echo "bin=$bin" >> "$GITHUB_OUTPUT"
+printf '%s\n' "bin=$bin" "sdk_dir=$dir/sdk" >> "$GITHUB_OUTPUT"
