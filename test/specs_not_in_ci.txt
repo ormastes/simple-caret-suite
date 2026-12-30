@@ -9,6 +9,7 @@ test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | star
 test/01_unit/app/orchestrator/host_identity_encode_wipe_v1_spec.spl | waits for the next release candidate: line 88; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/01_unit/app/orchestrator/host_identity_sign_v1_spec.spl | waits for the next release candidate: line 40; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
+test/01_unit/app/scv/gateway_publish_client_v2_spec.spl | waits for the next release candidate: line 320, 321; see native_untyped_lambda_parameter_reads_first_field_2026-12-30.md
 test/01_unit/app/scv/github_issue_bridge_spec.spl | waits for the next release candidate: its fixture makes JSON with literals of calls; see native_array_literal_of_untyped_parameter_call_empty_2026-12-30.md
 test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 93
 test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
