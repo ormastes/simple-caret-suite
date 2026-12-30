@@ -688,6 +688,13 @@ jobs:
         shell: bash
         run: sh scripts/ci/complete_library.shs
 
+      - name: Stop if this compiler gives wrong values
+        if: steps.sdk.outputs.skipped != 'true'
+        shell: bash
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: sh scripts/ci/check_compiler_values.shs "$SIMPLE_BIN" _simple_stdlib/src
+
       - name: Compile check, attempt native entrypoint builds, and package when buildable
         id: native
         if: steps.sdk.outputs.skipped != 'true'

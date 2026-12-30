@@ -206,6 +206,9 @@ jobs:
       - name: Check the verdict of the last job
         run: sh scripts/ci/all_groups_passed.shs --selftest
 
+      - name: Check what stops a release with a faulty compiler
+        run: sh scripts/ci/check_compiler_values.shs --selftest
+
       - name: Download and SHA-256 verify the released compiler
         id: sdk
         env:
