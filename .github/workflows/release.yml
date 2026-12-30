@@ -12,7 +12,7 @@ on:
         type: string
         default: ''
       simple_rc_tag:
-        description: 'ormastes/simple RC tag of the compiler (e.g. rc-1.0.0-rc.76); there is no default'
+        description: 'ormastes/simple RC tag of the compiler (rc-1.0.0-rc.<number>, newer than 91); there is no default'
         required: true
         type: string
       publish:
@@ -45,15 +45,13 @@ jobs:
           INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
         run: |
           stop() { echo "::error::$1"; exit 1; }
-          case $INPUT_RC_TAG in
-            '') stop "No compiler chosen. Start this workflow by hand and give simple_rc_tag." ;;
-            *[!0-9A-Za-z.-]*) stop "simple_rc_tag has characters that no tag has." ;;
-            rc-1.0.0-rc.87) stop "rc.87 calls equal Results different: a Caret built with it answers 'corrupt chunk' on restore." ;;
-            rc-1.0.0-rc.90) stop "rc.90 crashes when it compiles this code." ;;
-            rc-1.0.0-rc.91) stop "rc.91 is not usable: undeclared return types and tuples in any are wrong." ;;
-            rc-*) ;;
-            *) stop "simple_rc_tag has to be a tag that starts with rc-." ;;
+          [ -n "$INPUT_RC_TAG" ] || stop "No compiler chosen. Start this workflow by hand and give simple_rc_tag."
+          n=${INPUT_RC_TAG#rc-1.0.0-rc.}
+          case $n in
+            "$INPUT_RC_TAG" | '' | 0* | *[!0-9]*) stop "simple_rc_tag has to be rc-1.0.0-rc.<number>." ;;
           esac
+          # Up to 91 all are known to be faulty or not measured.
+          [ "$n" -gt 91 ] || stop "No release with rc.91 or older: they are faulty or not measured. A Caret built with rc.87 answers 'corrupt chunk' on restore."
 
       - name: Checkout repository
         uses: actions/checkout@v4
