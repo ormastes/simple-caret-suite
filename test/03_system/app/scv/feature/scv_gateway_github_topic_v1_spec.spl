@@ -217,7 +217,7 @@ fn _topic_gw_landing_worker_v1(gh_port: text, packed: text) -> i64:
     val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
         headers: [("Authorization", "Bearer " + tok),
             ("Content-Type", "application/sdn")], body: req_body)
-    val bread = \p2, r2:
+    val bread = fn(p2: ScvGithubReadPolicyV1, r2: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
         val j = _topic_http_get_v1(gh_port, "/repositories/4242/git/ref/" + r2.selector[5:])?
         val (pr, pe) = json_parse_strict_with_error(j)
         if pe != "" or json_get_type(pr) != "object": return Err("GithubJson")
@@ -245,7 +245,7 @@ fn _topic_pull_json_item_v1(topic_ref: text, candidate_oid: text, mode: text, nu
 fn _topic_github_server_v1(remote: text, topic_ref: text, candidate_oid: text,
         mode: text, calls_path: text) -> SimpleHttpServer:
     var router = Router.new()
-    router.set_not_found(\http:
+    router.set_not_found(fn(http: HttpRequest) -> HttpResponse:
         if calls_path != "":
             val prev = if file_exists(calls_path): file_read(calls_path) else: ""
             val _ = file_write(calls_path, prev + http.path + "\n")

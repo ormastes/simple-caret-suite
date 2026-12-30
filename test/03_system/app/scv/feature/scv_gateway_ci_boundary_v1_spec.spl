@@ -145,7 +145,7 @@ fn _ci_sys_stub_exec(exit_code: i64) -> ScvCiCheckExecutorV1:
     )
 
 fn _ci_sys_bare_read(remote: text) -> fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
-    \pol, rreq:
+    fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
         val (out, _err, code) = process_run_bounded("git",
             ["--no-replace-objects", "-C", remote, "rev-parse", "--verify", rreq.selector], 30000, 65536)
         if code != 0: return Err("ref_missing")

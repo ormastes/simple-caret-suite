@@ -15,7 +15,7 @@ use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_create, dir_remove_all}
 use std.nogc_sync_mut.io.path_identity.{path_final_existing}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2, ScvGatewayGithubPublishRequestV2}
-use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1, ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1}
+use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1, ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1, ScvGithubReadRequestV1}
 use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitCandidateRequest, db_git_candidate_restore_with_mode, db_git_candidate_cleanup}
 use app.scv.gateway_commands_v1.{scv_gateway_command_v1}
 use app.scv.gateway_publish_commands_v2.{scv_gateway_publish_command_v2}
@@ -291,7 +291,7 @@ describe "SCV Gateway v2 publish client CLI and TLS proxy policy":
         val http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + tok), ("Content-Type", "application/sdn")],
             body: wire)
-        val ok_read = \_p, rreq:
+        val ok_read = fn(_p: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             Ok(ScvGithubReadResultV1(repository_id: "repo-42",
                 github_repository_id: "4242", kind: ScvGithubReadKindV1.Ref,
                 selector: rreq.selector, oid: base_head, tree_oid: "",

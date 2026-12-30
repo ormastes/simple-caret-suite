@@ -207,7 +207,7 @@ fn _gh_pub_bare_git_read_v2(remote: text, policy: ScvGithubReadPolicyV1,
 fn _gh_pub_github_server_v2(remote: text, served_repo_id: text,
         seen_path_out: text) -> SimpleHttpServer:
     var router = Router.new()
-    router.set_not_found(\http:
+    router.set_not_found(fn(http: HttpRequest) -> HttpResponse:
         if not http.path.starts_with("/repositories/4242/git/ref/"):
             return HttpResponse(status: HttpStatus.NotFound,
                 body: "{\"message\":\"Not Found\"}",
@@ -840,7 +840,7 @@ describe "SCV GitHub gateway publication preparation v2":
         val _ = file_write(seen_path, "")
         var denied = fixture.scope
         denied.can_write = false
-        val bare_read = \pol, rreq:
+        val bare_read = fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             val _ = file_write(seen_path, rreq.selector)
             _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)
         expect(scv_gateway_github_publish_prepare_v2(fixture.policy, denied,
@@ -874,7 +874,7 @@ describe "SCV GitHub gateway publication preparation v2":
         val fixture = _gh_pub_with_outbox_v2(shared, "req-policy-id-4")
         val seen_path = fixture.root + "/policy-seen.txt"
         val _ = file_write(seen_path, "")
-        val bare_read = \pol, rreq:
+        val bare_read = fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             val _ = file_write(seen_path, rreq.selector)
             _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)
         var changed = fixture.policy
@@ -895,7 +895,7 @@ describe "SCV GitHub gateway publication preparation v2":
             fixture.request, bare_read, \: false).unwrap()
         val seen_path = fixture.root + "/acquire-seen.txt"
         val _ = file_write(seen_path, "")
-        val track_read = \pol, rreq:
+        val track_read = fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             val _ = file_write(seen_path, rreq.selector)
             _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)
         expect(scv_gateway_github_publish_candidate_for_outbox_v2(fixture.policy,
@@ -956,7 +956,7 @@ describe "SCV GitHub gateway publication preparation v2":
             listen_port: 0, bearer_token_env: "SCV_TEST_TOKEN", github: fixture.policy.github)
         val seen_path = fixture.root + "/unauth-seen.txt"
         val _ = file_write(seen_path, "")
-        val bare_read = \pol, rreq:
+        val bare_read = fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             val _ = file_write(seen_path, rreq.selector)
             _gh_pub_bare_git_read_v2(fixture.remote, pol, rreq)
         val request_body = scv_gateway_publish_request_encode_v2("prepare",

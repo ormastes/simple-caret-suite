@@ -29,9 +29,10 @@ array of structs end with SIGSEGV, with typed parameters too. `rs.map(..)` is ri
 
 ## Effect here
 
-`gateway_publish_client_v2_spec` fails at lines 320 and 321: its reader returns
-the wrong selector, and the gateway refuses with `SCV_GH_PUBLISH_BASE_STALE`.
+`gateway_publish_client_v2_spec` failed at lines 320 and 321: its reader returned
+the wrong selector, and the gateway refused with `SCV_GH_PUBLISH_BASE_STALE`. In
+the product the stage runner of `src/app/scv/gateway_ci_runner_v1.spl` could take
+`limits.timeout_ms` for `limits.max_output_bytes`.
 
-Product, found by reading: the stage runner in `src/app/scv/gateway_ci_runner_v1.spl:67`
-is such a lambda. Its `limits.max_output_bytes` can take the value of
-`limits.timeout_ms`, which bounds the kept output of a CI stage wrongly.
+Both, and the lambdas of six other specs that read a later field, now declare
+their parameter types. No other untyped lambda in `src` reads a field of a struct.

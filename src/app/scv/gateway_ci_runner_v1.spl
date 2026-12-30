@@ -64,7 +64,8 @@ pub fn scv_ci_isolated_env_v1(workspace: text) -> [text]:
     ]
 
 pub fn scv_ci_process_executor_v1() -> ScvCiCheckExecutorV1:
-    ScvCiCheckExecutorV1(run_stage: \workspace, stage, argv, env_pairs, limits:
+    ScvCiCheckExecutorV1(run_stage: fn(workspace: text, stage: text, argv: [text], env_pairs: [text],
+            limits: ScvCiRunLimitsV1) -> Result<ScvCiStageOutcomeV1, text>:
         if argv.len() == 0:
             return Err("SCV_CI_EMPTY_CMD")
         if not dir_is_real_no_follow(workspace):

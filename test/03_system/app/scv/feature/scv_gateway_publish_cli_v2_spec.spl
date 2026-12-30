@@ -339,7 +339,7 @@ describe "SCV GitHub publication v2 native CLI and host policy":
         step("Bind loopback SimpleHttpServer for POST /scv/v2/publish and drive real CLI client worker")
         var listener = TcpListener.bind("127.0.0.1:0").unwrap()
         val pub_port = listener.local_addr().unwrap().split(":")[1]
-        val live_read = \pol, rreq:
+        val live_read = fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             val (oid_out, _oid_err, oid_code) = process_run_bounded("git",
                 ["--no-replace-objects", "-C", remote, "rev-parse", "--verify", rreq.selector],
                 30000, 65536)
