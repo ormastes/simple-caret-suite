@@ -99,6 +99,20 @@ jobs:
           echo "${LLVM_MINGW_PIN_SHA256}  $root/$name.zip" | sha256sum -c -
           "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$root/$name.zip")" -C "$(cygpath -w "$root")"
           test -x "$root/$name/bin/clang.exe"
+          # The compiler of the release does not find this folder by itself.
+          echo "SIMPLE_LLVM_MINGW_ROOT=$(cygpath -m "$root/$name")" >> "$GITHUB_ENV"
+
+      # The spec takes over an hour to compile. This shows in seconds that a program links.
+      - name: Link a small program
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+          SIMPLE_HOME: ${{ github.workspace }}/_simple_stdlib
+          SIMPLE_LIB: ${{ github.workspace }}/_simple_stdlib/src
+        run: |
+          mkdir -p build
+          printf 'fn main() -> i64:\n    print "linked"\n    0\n' > build/link.spl
+          SIMPLE_COMPILER_TRACE=1 timeout 900 "$SIMPLE_BIN" compile build/link.spl --format=native -o build/link.exe > build/link.log 2>&1 || { tail -n 60 build/link.log; exit 1; }
+          test "$(./build/link.exe | tr -d '\r')" = linked
 
       # The larger specs import over 1,400 modules; the page file of the runner is too
       # small to compile them. Only this system call adds one without a restart.
