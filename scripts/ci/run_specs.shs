@@ -179,3 +179,4 @@ if [ "$group" = --prove-red ]; then
 fi
 echo "$group: $number specs, $passed examples passed, $skipped skipped$all_skipped$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ -z "$bad" ] || { echo "::error::specs of $group fail"; exit 1; }
+[ "$passed" -gt 0 ] || { echo "::error::no example of $group ran"; exit 1; }

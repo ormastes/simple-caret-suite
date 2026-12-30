@@ -42,7 +42,7 @@ groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/B /' test/spec_areas.txt; s
         if ($2 in own) area = own[$2]
         if (!(area in count)) count[area] = 0
         # One group for the specs of one program, so that it is built once.
-        print area "-" (area ~ /^with_/ ? 1 : int(count[area]++ / size) + 1), $2
+        print area "-" (area ~ /^with_/ ? 1 : int((count[area]++) / size) + 1), $2
     }
     END {
         for (path in listed) if (!(path in exists)) problem("listed, but does not exist: " path)
