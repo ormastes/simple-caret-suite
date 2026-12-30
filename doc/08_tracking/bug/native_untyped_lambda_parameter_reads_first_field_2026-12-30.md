@@ -31,3 +31,7 @@ array of structs end with SIGSEGV, with typed parameters too. `rs.map(..)` is ri
 
 `gateway_publish_client_v2_spec` fails at lines 320 and 321: its reader returns
 the wrong selector, and the gateway refuses with `SCV_GH_PUBLISH_BASE_STALE`.
+
+Product, found by reading: the stage runner in `src/app/scv/gateway_ci_runner_v1.spl:67`
+is such a lambda. Its `limits.max_output_bytes` can take the value of
+`limits.timeout_ms`, which bounds the kept output of a CI stage wrongly.
