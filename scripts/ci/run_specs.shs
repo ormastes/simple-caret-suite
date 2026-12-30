@@ -48,7 +48,10 @@ fi
 out=test/helpers/native_specs
 
 build() { # <source file> <program>
-    timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && return
+    timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && {
+        (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
+        return
+    }
     echo "::error::$1 does not build for $group (exit $?)"
     ! grep -qs '^oom_kill [1-9]' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events" ||
         echo "::error::the compiler needed more memory than the limit in ci.yml: make the group $group smaller"
