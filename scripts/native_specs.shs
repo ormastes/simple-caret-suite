@@ -395,7 +395,7 @@ while [ -n "$again" ]; do
         mkdir -p "$(dirname "$to")"; cp "$from" "$to"; again=1
     done
 done
-find "$out" -name '*.spl' -exec sed -i -E "s/^( *(export +)?(lazy +)?use +(lazy +)?)test\\.(support|fixtures|helpers)\\./\\1$module.shared.\\5./; s/($module)\\.shared\\.helpers\\.native_specs\\./\\1./" {} +
+find "$out" -name '*.spl' -exec sed -i -E "s/^( *(export +)?(lazy +)?use +(lazy +)?)test\\.(support|fixtures|helpers)\\./\\1$module.shared.\\5./; s/($module)\\.shared\\.helpers\\.${module##*.}\\./\\1./" {} +
 # Their std.spec `fail` is the one of the harness: it is counted, and the
 # compiler takes the private `fail` of a library module for it.
 [ ! -d "$out/shared" ] || for used in $(grep -rlE '(^ *|: )fail\(.*\) *$' "$out/shared" --include='*.spl'); do
