@@ -27,6 +27,8 @@ case $group in
     *) specs=$(sh scripts/ci/spec_groups.shs "$group") ;;
 esac
 export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+# These load the shader tables, which the compiler cannot take as they are.
+case $group in browser-* | graphics-* | windows) sh scripts/ci/pack_spirv_tables.shs _simple_stdlib build/decode.spl ;; esac
 # The modules this repository imports but does not hold. Nothing here is replaced.
 for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_stdlib/src/plugins _simple_stdlib/src/os/smf _simple_os/apps/smux; do
     case $from in
@@ -60,14 +62,24 @@ if [ "$group" = --convert ]; then
     exit "$bad"
 fi
 
+compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1; }
+
 build() { # <source file> <program>
-    timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && {
+    rc=0; compile "$1" "$2" || rc=$?
+    # rc.89 can read a freed record of a module without code and crash (ormastes/simple:
+    # stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22, fixed by
+    # 034129badcf). Remove this with the first compiler that has the fix.
+    if [ "$rc" -eq 139 ]; then
+        tail -n 3 "$2.log"
+        echo "::warning::$1: the compiler crashed (exit 139), second attempt" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        rc=0; compile "$1" "$2" || rc=$?
+    fi
+    [ "$rc" -ne 0 ] || {
         if [ -r /proc/self/cgroup ]; then
             (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
         fi
         return
     }
-    rc=$?
     echo "::error::$1 does not build for $group (exit $rc)"
     if [ -r /proc/self/cgroup ] && grep -qs '^oom_kill [1-9]' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events"; then
         echo "::error::the compiler needed more memory than the limit in ci.yml: make the group $group smaller"
@@ -98,6 +110,10 @@ SH
     if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"; fi ;;
 esac
 
+if [ -f build/decode.spl ]; then
+    build build/decode.spl build/decode
+    [ "$(./build/decode | tr -d '\r')" = decoded ] || { echo "::error::native code does not decode the packed shader tables"; exit 1; }
+fi
 sh scripts/native_specs.shs "$out" $specs
 build "$out/main.spl" build/specs
 [ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs

@@ -5,6 +5,7 @@
 #                memory of the runner)
 #   graphics     imports the shader tables of engine2d (backend_vulkan_*_spirv), which
 #                take the compiler more memory than all other modules
+#   browser      imports the browser engine
 #   compiler     imports the compiler itself
 #   with_<app>   starts src/app/<app>/main.spl; CI builds that program first
 #   windows      runs in stop-control.yml, on Windows
@@ -144,7 +145,7 @@ test/03_system/app/llm_caret/cs_tui_gui_agent_interaction_system_spec.spl | grap
 test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | large_b
 test/03_system/app/llm_caret/feature/caret_multi_subscription_login_spec.spl | graphics
 test/03_system/app/llm_caret/feature/caret_smux_multi_launch_spec.spl | large_d
-test/03_system/app/llm_caret/feature/llm_caret_gui_backends_spec.spl | graphics
+test/03_system/app/llm_caret/feature/llm_caret_gui_backends_spec.spl | browser
 test/03_system/app/llm_caret/feature/llm_caret_session_lifecycle_spec.spl | large_a
 test/03_system/app/llm_caret/feature/llm_caret_tui_hidden_feature_spec.spl | large_a
 test/03_system/app/llm_caret/feature/orchestrator_caret_windows_macos_spec.spl | graphics

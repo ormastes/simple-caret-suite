@@ -1,0 +1,68 @@
+#!/bin/sh
+# usage: sh scripts/ci/pack_spirv_tables.shs <folder with src/lib> <source file to write>
+#
+# TEMPORARY, for the copy of the graphics library in CI only: writes its shader
+# byte tables as hex text, and stops when one byte differs. The compiler (rc.89)
+# needs more than 30 GB for one of the larger tables; ormastes/simple:
+# doc/08_tracking/bug/p3a_spirv_blob_module_compile_peak_rss_12_to_30gb_2026-11-30.md
+# Remove this script and its calls with the first compiler that has the fix.
+# From ormastes/simple-ide, whose CI proves that all shaders decode to their bytes.
+#
+# The program it writes prints "decoded" if native code reads all 256 byte values.
+set -eu
+dir=$1/src/lib/gc_async_mut/gpu/engine2d
+new=$(mktemp); trap 'rm -f "$new"' EXIT
+decoder() { # <function name>
+    cat <<SPL
+
+fn $1(digits: text) -> [u8]:
+    var bytes: [u8] = []
+    var high: i64 = -1
+    for each in digits:
+        val code: i64 = each.char_code_at(0)
+        val digit: i64 = if code < 58: code - 48 else: code - 55
+        if high < 0:
+            high = digit
+        else:
+            bytes.push((high * 16 + digit) as u8)
+            high = -1
+    bytes
+SPL
+}
+bytes() { # <file>: the bytes of all tables, in order, as hex digits
+    awk '/^    \[\r?$/ { table = 1; next } /^    \]\r?$/ { table = 0 }
+         table { sub(/#.*/, ""); gsub(/0x|[ ,\r]/, ""); printf "%s", toupper($0) }
+         /^    _spirv_hex_[a-z0-9_]*\("/ { split($0, part, "\""); printf "%s", part[2] }' "$1"
+}
+packed=0; count=0
+for file in "$dir"/backend_vulkan_*spirv*.spl; do
+    before=$(bytes "$file")
+    [ -n "$before" ] || continue
+    # A name per module: private functions of one name in two modules can mix.
+    fn=_spirv_hex_$(basename "$file" .spl)
+    awk -v fn="$fn" '
+        /^    \[\r?$/ { table = 1; hex = ""; next }
+        table && /^    \]\r?$/ { table = 0; printf "    %s(\"%s\")\n", fn, hex; next }
+        table { sub(/#.*/, ""); gsub(/0x|[ ,\r]/, ""); hex = hex toupper($0); next }
+        { print }' "$file" > "$new"
+    decoder "$fn" >> "$new"
+    case $before in *[!0-9A-F]*) echo "ERROR: $file has a table of another form" >&2; exit 1 ;; esac
+    [ "$before" = "$(bytes "$new")" ] && [ $((${#before} % 2)) -eq 0 ] || { echo "ERROR: the bytes of $file changed" >&2; exit 1; }
+    cat "$new" > "$file"; packed=$((packed + 1)); count=$((count + ${#before} / 2))
+done
+[ "$packed" -gt 0 ] || { echo "ERROR: no shader table in $dir" >&2; exit 1; }
+{
+    decoder decode | sed 1d
+    printf '\nfn main() -> i64:\n    val bytes = decode("%s")\n' "$(awk 'BEGIN { for (i = 0; i < 256; i++) printf "%02X", i }')"
+    cat <<'SPL'
+    var i: i64 = 0
+    while i < bytes.len() and (bytes[i] as i64) == i:
+        i = i + 1
+    if i != 256 or bytes.len() != 256:
+        print "wrong at {i} of {bytes.len()}"
+        return 1
+    print "decoded"
+    0
+SPL
+} > "$2"
+echo "Shader tables packed: $packed modules, $count bytes compared, all the same"
