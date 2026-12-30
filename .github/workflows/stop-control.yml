@@ -135,8 +135,19 @@ jobs:
               }
           }
           '@
-          $status = [PageFile]::Add([PageFile]::Device('C:') + '\specs.sys', 32GB)
-          if ($status -ne 0) { throw ('NtCreatePagingFile: 0x{0:X8}' -f $status) }
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name, AllocatedBaseSize
+          $added = $false
+          foreach ($drive in 'D:', 'C:') {
+              foreach ($name in '\pagefile.sys', '\specs.sys') {
+                  if ($added) { continue }
+                  $path = [PageFile]::Device($drive) + $name
+                  $status = [PageFile]::Add($path, 32GB)
+                  '{0}{1} ({2}): 0x{3:X8}' -f $drive, $name, $path, $status
+                  $added = $status -eq 0
+              }
+          }
+          if (-not $added) { throw 'NtCreatePagingFile added no page file' }
           Get-CimInstance Win32_OperatingSystem | Format-List TotalVirtualMemorySize, FreeVirtualMemory
           Get-PSDrive C | Format-List Free
 
