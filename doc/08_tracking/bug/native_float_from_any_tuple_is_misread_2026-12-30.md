@@ -37,15 +37,13 @@ schema. They now read the typed pair. A native program with the same functions a
 `std.common.json` gives right results with rc.87 for whole, half, negative and largest
 numbers.
 
-Still wrong, because the fault is in the library: `json_serialize` writes `12` as
-`4622945017495814144.0` (rc.87). The proxy uses it for the parts of a message with an
-image, so a number inside such a part is sent on wrong. With the typed pair at lines 101
-and 154 of `serializer.spl`, a trial copy of the library writes `42` for 42 (rc.87).
-`json_to_number` in `types.spl` returns `any?` and stays wrong with the same change: that
-needs the compiler.
+`json_serialize` and `json_stringify` of the library read numbers this way too: with rc.87
+`42` is written as `4631107791820423168.0`. The proxy uses `json_serialize` for the parts
+of a message with an image, and the specs of the SCV bridge make replies with ids with
+`json_stringify`. Until the library pin has a compiler with the fix,
+`scripts/ci/complete_library.shs` puts the typed pair into lines 101 and 154 of
+`serializer.spl`, for CI and releases; a trial with rc.87 then writes `42`.
 
-These specs make replies with ids through `json_stringify`, so they are expected to fail
-until the library or the compiler has the fix (not run yet with rc.87):
-`github_issue_bridge_spec`, `github_provider_spec`, `gateway_github_v1_spec`,
-`scv_db_github_binding_it_spec`, `scv_db_github_bridge_owner_it_spec` and
-`scv_db_receipt_protection_it_spec`.
+`json_to_number` returns `any?` and stays wrong with a typed pair: 1 comes out as
+575897802350002176 and is not equal to 1.0. That needs the compiler. Only
+`claude_cli_spec` uses it here (lines 719 and 720), so that spec waits; no product file does.
