@@ -1,4 +1,6 @@
 name: CI
+# A run of some groups says so in its title: it is no proof for the others.
+run-name: ${{ inputs.groups && format('CI, only {0}', inputs.groups) || '' }}
 
 on:
   push:
@@ -8,6 +10,10 @@ on:
   schedule:
     - cron: '30 3 * * 1'
   workflow_dispatch:
+    inputs:
+      groups:
+        description: 'Only these spec groups, with spaces between (empty: all)'
+        default: ''
 
 permissions:
   contents: read
@@ -170,9 +176,19 @@ jobs:
       # Fails if test/specs_not_in_ci.txt lists a spec that is gone.
       - name: Every spec runs or is listed with a reason
         id: groups
+        env:
+          ONLY: ${{ inputs.groups }}
         run: |
           set -eu
           groups=$(sh scripts/ci/spec_groups.shs)
+          if [ -n "$ONLY" ]; then
+            groups=""
+            for group in $ONLY; do
+              sh scripts/ci/spec_groups.shs "$group" > /dev/null
+              groups="$groups${groups:+,}\"$group\""
+            done
+            groups="[$groups]"
+          fi
           echo "$groups"
           sh scripts/ci/spec_groups.shs counts | tee -a "$GITHUB_STEP_SUMMARY"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"

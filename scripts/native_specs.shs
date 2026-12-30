@@ -21,7 +21,7 @@
 set -eu
 LC_ALL=C; export LC_ALL
 
-convert() { # <module prefix> <run function> <spec>
+convert() { # <module prefix> <run function, "" for a module without examples> <spec>
     awk -v prefix="$1" -v run="$2" -v file="$3" '
     # Index of the bracket that closes the one at `at`, 0 if none.
     function closing(s, at,    i, c, depth, quote) {
@@ -163,7 +163,7 @@ convert() { # <module prefix> <run function> <spec>
     {
         sub(/\r$/, "")
         # Examples inside `fn main()` are moved to the top level.
-        if (/^fn main\(\)( -> \(\))?: *$/) { in_main = 1; $0 = "" }
+        if (run != "" && /^fn main\(\)( -> \(\))?: *$/) { in_main = 1; $0 = "" }
         else if (in_main && /^[^ ]/) in_main = 0
         else if (in_main) {
             sub(/^    /, "")
@@ -220,7 +220,7 @@ convert() { # <module prefix> <run function> <spec>
                 emit(s); continue
             }
             if (std_spec(s)) {
-                if (s !~ /^use std\.(nogc_sync_mut\.)?spec(\.[{][a-z_, ]*[}]|\.step|\.[*])?$/) stop("unknown import: " s)
+                if (s !~ /^use std\.(nogc_sync_mut\.)?spec(\.[{][a-z_, ]*[}]|\.step|\.expect|\.[*])?$/) stop("unknown import: " s)
                 if (sub(/.*[{]/, "", s)) {
                     sub(/[}].*/, "", s); gsub(/ /, "", s); count = split(s, words, ",")
                     for (i = 1; i <= count; i++) if (!(words[i] in known) && words[i] !~ /^(describe|context|it|slow_it|before_each|after_each|step)$/) stop("unknown import from std.spec: " words[i])
@@ -260,6 +260,7 @@ convert() { # <module prefix> <run function> <spec>
                 emit(s)
             }
         }
+        if (run == "") { if (blocks) stop("examples in a shared module"); exit }
         if (!examples) stop("no examples")
         print body
         print "pub fn " run "():"
@@ -376,10 +377,6 @@ use $module.$name.{run_$name}"
         run_$name()
         return native_verdict($n)"
 done
-for used in $(sed -nE "s/^use $module\.shared\.evidence\.([a-z_]+)\..*/\1/p" "$out"/*.spl | sort -u); do
-    mkdir -p "$out/shared/evidence"
-    cp "src/lib/nogc_sync_mut/spec/evidence/format/$used.spl" "$out/shared/evidence/"
-done
 # Every module of test/ that is used, until no new one turns up.
 again=1
 while [ -n "$again" ]; do
@@ -397,11 +394,20 @@ while [ -n "$again" ]; do
     done
 done
 find "$out" -name '*.spl' -exec sed -i -E "s/^( *(export +)?(lazy +)?use +(lazy +)?)test\\.(support|fixtures|helpers)\\./\\1$module.shared.\\5./; s/($module)\\.shared\\.helpers\\.${module##*.}\\./\\1./" {} +
+# Those that use std.spec are converted like a spec.
+[ ! -d "$out/shared" ] || for used in $(grep -rlE '^use std\.(nogc_sync_mut\.)?spec|(^ *|: )expect\(' "$out/shared" --include='*.spl'); do
+    (cd "$out/shared"; convert "$module" "" "${used#"$out"/shared/}") > "$used.new"
+    mv "$used.new" "$used"
+done
+for used in $(sed -nE "s/^use $module\.shared\.evidence\.([a-z_]+)\..*/\1/p" $(find "$out" -name '*.spl') | sort -u); do
+    mkdir -p "$out/shared/evidence"
+    cp "src/lib/nogc_sync_mut/spec/evidence/format/$used.spl" "$out/shared/evidence/"
+done
 # Their `fail` and `assert` are counted like those of a spec. An assert over
 # several lines or with a message stays: it stops the program.
 [ ! -d "$out/shared" ] || for used in $(grep -rlE '(^ *|: )(fail|assert)\(.*\) *$' "$out/shared" --include='*.spl'); do
     place=${used#"$out"/shared/}
-    ! grep -vE '^use std\.(nogc_sync_mut\.)?spec\.' "$used" | grep -qE '^(pub )?fn (fail|assert)\(|^use .*[{, .](fail|assert)[,} ]*$' || continue
+    ! grep -qE '^(pub )?fn (fail|assert)\(|^use .*[{, .](fail|assert)[,} ]*$' "$used" || continue
     awk -v place="$place" -v uses="use $module.harness.{native_check, native_fail}" '
         /^use / && !done++ { print uses }
         match($0, /^( *|.*: )fail\(.*\) *$/) { sub(/fail\(/, "native_fail("); sub(/\) *$/, ", \"" place ":" NR "\")") }
