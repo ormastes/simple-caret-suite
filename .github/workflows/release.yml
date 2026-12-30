@@ -12,10 +12,9 @@ on:
         type: string
         default: ''
       simple_rc_tag:
-        description: 'Optional ormastes/simple RC tag (e.g. rc-1.0.0-rc.76); defaults to latest matching RC'
-        required: false
+        description: 'ormastes/simple RC tag of the compiler (e.g. rc-1.0.0-rc.76); there is no default'
+        required: true
         type: string
-        default: ''
       publish:
         description: 'Publish GitHub Release (always true on v* tag push; default false on workflow_dispatch)'
         required: false
@@ -40,6 +39,22 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       rc_tag: ${{ steps.sdk.outputs.rc_tag }}
     steps:
+      # No default, so a v* tag alone builds nothing: start this workflow by hand on the tag.
+      - name: Check the chosen compiler
+        env:
+          INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          case $INPUT_RC_TAG in
+            '') stop "No compiler chosen. Start this workflow by hand and give simple_rc_tag." ;;
+            *[!0-9A-Za-z.-]*) stop "simple_rc_tag has characters that no tag has." ;;
+            rc-1.0.0-rc.87) stop "rc.87 calls equal Results different: a Caret built with it answers 'corrupt chunk' on restore." ;;
+            rc-1.0.0-rc.90) stop "rc.90 crashes when it compiles this code." ;;
+            rc-1.0.0-rc.91) stop "rc.91 is not usable: undeclared return types and tuples in any are wrong." ;;
+            rc-*) ;;
+            *) stop "simple_rc_tag has to be a tag that starts with rc-." ;;
+          esac
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -145,26 +160,18 @@ jobs:
               headers["Authorization"] = f"Bearer {tok}"
 
           rc_override = os.environ.get("INPUT_RC_TAG", "").strip()
-          if rc_override:
-              url = f"https://api.github.com/repos/ormastes/simple/releases/tags/{rc_override}"
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  releases = [json.load(resp)]
-          else:
-              req = urllib.request.Request(
-                  "https://api.github.com/repos/ormastes/simple/releases?per_page=40",
-                  headers=headers,
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  releases = json.load(resp)
+          if not rc_override:
+              raise SystemExit("ERROR: simple_rc_tag is empty, there is no default compiler")
+          url = f"https://api.github.com/repos/ormastes/simple/releases/tags/{rc_override}"
+          req = urllib.request.Request(url, headers=headers)
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              releases = [json.load(resp)]
 
           best_p34 = None
           best_any = None
           pat = re.compile(r"^simple-bootstrap-(?!.*-phase[1-4]-).*-linux-x86_64\.spk$")
           for rel in releases:
               tag = rel.get("tag_name", "")
-              if not rc_override and not tag.startswith("rc-1.0.0-rc."):
-                  continue
               assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
               spk = next((n for n in assets if pat.match(n)), None)
               if not spk or f"{spk}.sha256" not in assets:
@@ -558,18 +565,12 @@ jobs:
               headers["Authorization"] = f"Bearer {tok}"
 
           rc_override = os.environ.get("INPUT_RC_TAG", "").strip()
-          if rc_override:
-              url = f"https://api.github.com/repos/ormastes/simple/releases/tags/{rc_override}"
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  releases = [json.load(resp)]
-          else:
-              req = urllib.request.Request(
-                  "https://api.github.com/repos/ormastes/simple/releases?per_page=40",
-                  headers=headers,
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  releases = json.load(resp)
+          if not rc_override:
+              raise SystemExit("ERROR: simple_rc_tag is empty, there is no default compiler")
+          url = f"https://api.github.com/repos/ormastes/simple/releases/tags/{rc_override}"
+          req = urllib.request.Request(url, headers=headers)
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              releases = [json.load(resp)]
 
           pat = re.compile(os.environ["ASSET_REGEX"])
           plat = os.environ["PLATFORM"]
@@ -577,8 +578,6 @@ jobs:
           best_any = None
           for rel in releases:
               tag = rel.get("tag_name", "")
-              if not rc_override and not tag.startswith("rc-1.0.0-rc."):
-                  continue
               assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
               spk = next((n for n in sorted(assets) if pat.match(n)), None)
               if not spk or f"{spk}.sha256" not in assets:
