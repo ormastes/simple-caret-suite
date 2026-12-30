@@ -253,6 +253,8 @@ convert() { # <module prefix> <run function, "" for a module without examples> <
                 word = s; sub(/^ */, "", word); sub(/[^a-z_].*/, "", word)
                 if (!(word in own) && s ~ /^ *(describe|context|it|slow_it|before_each|after_each|before_all|after_all|let|given|planned|skip_it|scenario|feature)( *\(| +["A-Za-z])/) stop("unknown block " word)
                 s = converted(s)
+                # An example has no return type: to the compiler `()` is a value.
+                if (in_block && !literal) sub(/return \(\) *$/, "return", s)
                 # A return inside a function literal is not the example that ends.
                 if (literal && s !~ /^ *(#.*)?$/ && indent(s) <= literal) literal = 0
                 if (inside == 2 && !literal && s !~ /^ *#/ && s ~ /(^|[^A-Za-z_])return( |$)/) stop("early return in an example that shares values")
