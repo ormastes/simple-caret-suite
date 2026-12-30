@@ -9,7 +9,9 @@ use app.scv.gateway_ci_boundary_v1.{
     scv_ci_submission_encode_v1, scv_ci_submission_decode_v1,
     scv_ci_limits_validate_v1, scv_ci_release_gate_verify_v1,
     scv_ci_reconnect_auto_push_allowed_v1, scv_ci_pipeline_status_project_v1,
-    scv_ci_pipeline_status_encode_v1, scv_ci_pipeline_status_decode_v1
+    scv_ci_pipeline_status_encode_v1, scv_ci_pipeline_status_decode_v1,
+    scv_ci_local_pending_decode_v1, scv_ci_intake_receipt_decode_v1,
+    scv_ci_run_receipt_decode_v1, scv_ci_approval_receipt_decode_v1
 }
 use app.scv.gateway_ci_runner_v1.{scv_ci_denied_env_keys_v1, scv_ci_isolated_env_v1}
 use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_parse_v2}
@@ -234,3 +236,12 @@ describe "SCV CI boundary pure model and policy v1":
 
         val missing_ver = _ci_unit_base_config() + "require_ci_approval: true\n"
         expect(scv_gateway_publish_config_parse_v2(missing_ver.bytes()).is_err()).to_equal(true)
+
+    it "names the encoding as the error if a record is no SDN":
+        for broken in ["version: \"unterminated\n".bytes(), [0xffu8, 0xfeu8]]:
+            expect(scv_ci_submission_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ENCODING")
+            expect(scv_ci_local_pending_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ENCODING")
+            expect(scv_ci_intake_receipt_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ENCODING")
+            expect(scv_ci_run_receipt_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ENCODING")
+            expect(scv_ci_approval_receipt_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ENCODING")
+            expect(scv_ci_pipeline_status_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ENCODING")
