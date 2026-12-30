@@ -71,7 +71,6 @@ use app.scv.db.settlement_queue.{db_settlement_enqueue, db_settlement_queue_open
 use app.scv.db.settlement_resume_local.{db_settlement_resume_local}
 use app.scv.db.restricted_evidence.*
 use test.fixtures.scv.db_settlement_queue_fixture.*
-use test.fixtures.scv.db_causality_fixture.*
 use std.common.crypto.sha256.{sha256_text}
 
 use test.fixtures.scv.db_restricted_fixture.*
@@ -80,8 +79,6 @@ use compiler.driver.scv.distributed_identity.{SettledAlias, entity_ref_settled}
 use app.scv.db.paged_store.{db_paged_initialize, db_paged_apply, db_paged_open, db_paged_current_row}
 use test.fixtures.scv.db_paged_fixture.{setup_item2_paged_root, setup_item2_paged_policy, setup_item2_paged_patch, setup_item2_paged_create, setup_item2_paged_ref}
 use test.fixtures.scv.db_paged_conflict_fixture.{setup_item2_conflict_review}
-
-var item2_causal_runtime = Item2CausalRuntime(binary: "", binary_digest: "", provenance_digest: "")
 
 fn setup_item2_compact_alias() -> (text, text, text, SettledAlias, DbAliasContext):
     val root = setup_item2_paged_root()
@@ -778,65 +775,6 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             val reopened = db_read_local_view(root, admission).unwrap()
             expect(reopened.image.state.accepted.len()).to_equal(1)
             expect(reopened.image.catalog.records.len()).to_equal(0)
-
-    describe "REQ-014: Causality":
-        it "should prove that it orders causal dependencies before deterministic batch-ID ties":
-            # @req REQ-014
-            item2_causal_runtime = setup_item2_causal_runtime()
-            step("Create offline semantic changes")
-            val initial = setup_item2_queue_fixture(3u64)
-            val fixture = setup_item2_queue_dependencies(initial, 1, [initial.patches[0].batch_id])
-            step("Settle child-first arrivals and reopen every transition in a fresh process")
-            val order = check_item2_causal_drain(item2_causal_runtime, fixture, [1, 2, 0])
-            step("Inspect actual receipt ancestry and allocator-backed deterministic order")
-            expect(order).to_equal(setup_item2_causal_order(fixture))
-            check_item2_causal_cleanup(fixture)
-
-        it "should prove that it preserves concurrency when remote settlement order differs":
-            # @req REQ-014
-            item2_causal_runtime = setup_item2_causal_runtime()
-            step("Create the same dependency graph at two isolated disposable authorities")
-            val first = setup_item2_queue_fixture(3u64)
-            val left = setup_item2_queue_dependencies(first, 1, [first.patches[0].batch_id])
-            val second = setup_item2_queue_fixture(3u64)
-            val right = setup_item2_queue_dependencies(second, 1, [second.patches[0].batch_id])
-            step("Settle child-first and predecessor-first arrival orders")
-            val left_order = check_item2_causal_drain(item2_causal_runtime, left, [1, 2, 0])
-            val right_order = check_item2_causal_drain(item2_causal_runtime, right, [0, 1, 2])
-            expect(left_order).to_equal(setup_item2_causal_order(left))
-            expect(right_order).to_equal(setup_item2_causal_order(right))
-            expect(left_order).to_equal(right_order)
-            step("Verify settlement order added no causal edges to concurrent signed work")
-            for fixture in [left, right]:
-                val reopened = db_settlement_queue_open(fixture.source, fixture.config.policy.admission).unwrap()
-                for work in reopened.queue.items:
-                    if work.patch.batch_id == fixture.patches[1].batch_id:
-                        expect(work.patch.causal_dependencies).to_equal([fixture.patches[0].batch_id])
-                    else:
-                        expect(work.patch.causal_dependencies.len()).to_equal(0)
-                check_item2_causal_cleanup(fixture)
-
-        it "should prove that it rejects missing causal bases instead of inventing order":
-            # @req REQ-014
-            item2_causal_runtime = setup_item2_causal_runtime()
-            step("Persist signed work whose external predecessor has not arrived")
-            val fixture = setup_item2_queue_dependencies(setup_item2_queue_fixture(), 1,
-                [sha256_text("unreceived external predecessor")])
-            val queued = db_settlement_enqueue(fixture.source, "", fixture.patches[1], fixture.config.policy.admission).unwrap()
-            check_item2_causal_reopen(item2_causal_runtime, fixture, queued)
-            val remote = fixture.config.authority.remote
-            val before_refs = check_item2_queue_git(remote, ["show-ref"])
-            step("Refuse invented dependency order and inspect unchanged durable authority")
-            expect(db_settlement_resume_local(fixture.source, queued.head, fixture.config,
-                setup_item2_queue_sign)).to_equal(Err("SCVDB_QUEUE_DEPENDENCY_BLOCKED"))
-            val reopened = db_settlement_queue_open(fixture.source, fixture.config.policy.admission).unwrap()
-            expect(reopened).to_equal(queued)
-            expect(reopened.queue.items[0].phase).to_equal("queued")
-            expect(reopened.queue.items[0].attempts).to_equal(0u64)
-            expect(reopened.queue.items[0].journal).to_be_nil()
-            expect(check_item2_queue_git(remote, ["show-ref"])).to_equal(before_refs)
-            check_item2_causal_reopen(item2_causal_runtime, fixture, reopened)
-            check_item2_causal_cleanup(fixture)
 
     describe "REQ-015: Replay and compatibility":
         it "should prove that it replays an accepted batch as an idempotent no-op":

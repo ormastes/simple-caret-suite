@@ -12,6 +12,8 @@
 # *_SHA256: of simple-bootstrap-*-<platform>.spk in that
 #   release. Its own .sha256 does not tell whether somebody has replaced both files.
 # SIMPLE_LIBRARY: the same commit as in simple-ide. Move all of them together.
+# SIMPLE_OS_SMUX: the smux of ormastes/simple-os. Its main had a type error on 2026-12-30
+#   that kept three groups from building; e946879b3 repairs it.
 set -eu
 cat >> "$GITHUB_ENV" <<'PINS'
 SIMPLE_COMPILER_LINUX=rc-1.0.0-rc.87
@@ -22,4 +24,5 @@ SIMPLE_COMPILER_WINDOWS_SHA256=c28ccb6422d3493a0cad5384760a50c2ae6bd5b7830fe987b
 SIMPLE_COMPILER_MACOS=rc-1.0.0-rc.88
 SIMPLE_COMPILER_MACOS_SHA256=5ad03aa99f18c7dac4788190c4b7f58027cd95373fc2efecd6070ce0d5cea072
 SIMPLE_LIBRARY=da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+SIMPLE_OS_SMUX=9aa6704e1dc0a4b72fad5765e0439cbd09478bbc
 PINS
