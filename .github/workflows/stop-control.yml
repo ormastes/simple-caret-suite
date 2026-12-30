@@ -5,9 +5,7 @@ name: Stop control
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
-    paths:
+    paths: &files
       - .github/workflows/stop-control.yml
       - scripts/native_specs.shs
       - scripts/ci/run_specs.shs
@@ -23,6 +21,9 @@ on:
       - test/01_unit/app/llm_caret/pane_backend_spec.spl
       - test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
       - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
+  pull_request:
+    branches: [main]
+    paths: *files
   workflow_dispatch:
 
 permissions:
