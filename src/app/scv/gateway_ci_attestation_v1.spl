@@ -328,7 +328,9 @@ pub fn scv_ci_attestation_encode_v1(att: ScvCiSignedAttestationV1) -> Result<tex
 pub fn scv_ci_attestation_decode_v1(bytes: [u8]) -> Result<ScvCiSignedAttestationV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
         max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 28)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ATTEST_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "signed_attestation", [
         "version", "record_type", "attestation_id", "signer_key_id",
         "signer_public_key_hex", "intake_id", "operation_id", "repository_id",
@@ -409,7 +411,9 @@ pub fn scv_ci_trusted_keys_encode_v1(keys: [ScvCiSignerPublicKeyV1]) -> Result<t
 pub fn scv_ci_trusted_keys_decode_v1(bytes: [u8]) -> Result<[ScvCiSignerPublicKeyV1], text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 5,
         max_nodes: 256, max_rows: 0, max_cells: 0, max_columns: 8)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ATTEST_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "trusted_keys", ["version", "record_type", "keys"])?
     if scv_config_int_v1(fields["version"], "version", 1, 1)? != 1:
         return Err("SCV_CI_ATTEST_ENCODING")

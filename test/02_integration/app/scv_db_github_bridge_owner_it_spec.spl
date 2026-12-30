@@ -28,7 +28,7 @@ struct Item2GithubOwnedFixture:
 
 var _item2_owned_root = ""
 var _item2_owned_revision = ""
-var _item2_owned_clock = 10u64
+var _item2_owned_clock: u64 = 10
 var _item2_owned_mode = "normal"
 var _item2_owned_remote_body = ""
 var _item2_owned_effects = 0

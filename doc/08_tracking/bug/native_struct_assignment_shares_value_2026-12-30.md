@@ -130,11 +130,12 @@ small program built with rc.87 (Linux aarch64) also shares a list inside a copie
 (`var c = a; c.sub.list[0] = ..`) and a struct from `.unwrap()`
 (`val x = made().unwrap(); var w = x; w.id = ..`).
 
-- These make a new value for each case now and expect the same as before: `placement_spec`,
-  `host_signed_prepare_spec`, `host_primary_attach_record_v1_spec`,
-  `windows_simple_container_adapter_recovery_v2_spec`, `controller_workload_fence_spec`,
-  `controller_container_dispatch_v2_spec` and `controller_parent_budget_spec`. All pass in the
-  interpreter; CI has not run them yet.
-- `host_prepare_replay_spec` waits: the copies are in its fixture, which is in ormastes/simple.
+- `placement_spec`, `host_signed_prepare_spec`, `host_primary_attach_record_v1_spec` and
+  `windows_simple_container_adapter_recovery_v2_spec` make a new value for each case now and
+  expect the same as before. CI has not run them yet.
+- Group orchestrator-1 of the same run: `container_primary_attach_v1_spec`,
+  `container_terminal_session_v1_spec`, `controller_container_dispatch_v2_spec`,
+  `controller_parent_budget_spec` and `controller_workload_fence_spec` do the same.
+- `host_prepare_replay_spec` runs in CI and may fail for this until the compiler is a later one: the copies are in its fixture, which is in ormastes/simple.
 
 ormastes/simple commit f31da591256 copies most of the forms. rc.87 does not contain it, rc.90 does.

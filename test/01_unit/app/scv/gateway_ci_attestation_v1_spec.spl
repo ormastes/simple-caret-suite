@@ -174,3 +174,8 @@ describe "SCV CI signed attestation v1 (G10)":
             TEST_BASE, intake.tree_sha256, TEST_BASE, "pol-v1", [pub_a], 1500)
         expect(wrong_cand.skip_ci).to_equal(false)
         expect(wrong_cand.reason).to_equal("SCV_CI_ATTEST_CANDIDATE_MISMATCH")
+
+    it "names the encoding as the error if an attestation or a key list is no SDN":
+        for broken in ["version: \"unterminated\n".bytes(), [0xffu8, 0xfeu8]]:
+            expect(scv_ci_attestation_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ATTEST_ENCODING")
+            expect(scv_ci_trusted_keys_decode_v1(broken).unwrap_err()).to_equal("SCV_CI_ATTEST_ENCODING")

@@ -42,13 +42,6 @@ fn execute_shape_fixture() -> HostExecuteRequestV1:
         receipt: host_reservation_receipt_v1(intent, operation).unwrap(), plan: plan,
         request_bytes: opaque, signed: signed, approval: approval)
 
-# A canonical object of exactly `size` bytes; the host refuses any other kind of body.
-fn execute_body_of(size: i64) -> text:
-    val empty = str_len(sdn_encode_canonical(SdnValue.Dict({"opaque": SdnValue.String("")})) + "\n")
-    val rest = size - empty
-    val odd = if rest % 2 == 1: "x" else: ""
-    sdn_encode_canonical(SdnValue.Dict({"opaque": SdnValue.String("é".repeat(rest / 2) + odd)})) + "\n"
-
 describe "host execute request envelope shape and integrity":
     it "round trips exact envelope bytes without claiming signed authorization":
         step("Round trips exact envelope bytes without claiming signed authorization")
@@ -144,11 +137,11 @@ describe "host execute request envelope shape and integrity":
     it "enforces request and envelope limits in UTF8 bytes":
         step("Check multibyte bodies immediately below and above the byte ceiling")
         var request = execute_shape_fixture()
-        # UTF-8 byte ceiling, not a count of scalar characters.
-        request.request_bytes = execute_body_of(1048575)
+        # UTF-8 byte ceiling, not a count of scalar characters. The body has to be an object.
+        request.request_bytes = sdn_encode_canonical(SdnValue.Dict({"kk": SdnValue.String("é".repeat(524283))})) + "\n"
         expect(str_len(request.request_bytes) == 1048575).to_equal(true)
         expect(host_execute_request_encode_v1(request).is_ok()).to_equal(true)
-        request.request_bytes = execute_body_of(1048579)
+        request.request_bytes = sdn_encode_canonical(SdnValue.Dict({"kk": SdnValue.String("é".repeat(524285))})) + "\n"
         expect(str_len(request.request_bytes) == 1048579).to_equal(true)
         expect(host_execute_request_encode_v1(request).unwrap_err() == "host-execute-request-body-size").to_equal(true)
         request.request_bytes = "\"text\"\n"

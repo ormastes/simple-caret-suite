@@ -14,6 +14,7 @@ test/02_integration/app/devhub/messenger/dense_storage_unreadable_path_spec.spl 
 test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 93
 test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
 test/02_integration/app/scv_build_retention_store_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 99, 100, 101
+test/02_integration/app/scv_crash_harness_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-scv-crash-harness.shs; line 29, 37, 44
 test/02_integration/app/scv_db_bridge_store_it_spec.spl | waits for the next release candidate: line 71 to 107; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 148, 158
 test/03_system/app/devhub/feature/devhub_electron_launch_spec.spl | needs something CI has not: Electron installed in tools/electron-shell
@@ -41,7 +42,6 @@ test/03_system/app/orchestrator/feature/container_terminal_session_v1_spec.spl |
 test/03_system/app/orchestrator/feature/container_workspace_preparation_v3_spec.spl | waits for the next release candidate: line 71; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/03_system/app/orchestrator/feature/controller_agent_task_objects_v1_spec.spl | waits for the next release candidate: the example with a changed use field; see native_struct_assignment_shares_value_2026-12-30.md
 test/03_system/app/orchestrator/feature/cs_local_container_podman_system_spec.spl | needs something CI has not: local podman image docker.io/library/alpine:3.20 (skips offline without it)
-test/03_system/app/orchestrator/feature/host_prepare_replay_spec.spl | waits for the next release candidate: likely, its fixture in ormastes/simple changes copies of a struct; see doc/08_tracking/bug/native_struct_assignment_shares_value_2026-12-30.md
 test/03_system/app/orchestrator/feature/windows_docker_live_process_spec.spl | needs something CI has not: Windows host with Docker engine pipe (skips on non-Windows)
 test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
 test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
@@ -50,10 +50,10 @@ test/03_system/app/orchestrator/feature/windows_managed_host_claim_v1_spec.spl |
 test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 143
 test/03_system/app/release/feature/caret_view_and_backend_policy_spec.spl | tests files of the Simple repository, which has this spec too: its install guide, release policy and support tables; line 162, 163, 175, 178
 test/03_system/app/scv/feature/scv_config_command_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
-test/03_system/app/scv/feature/scv_db_causality_runtime_spec.spl | needs something CI has not: SIMPLE_QUALIFIED_RUNTIME, a self-hosted simple with `run`; its three examples, moved from simple_distributed_textual_databases_spec, reopen the queue in a new process
 test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | starts Simple source, which the released compiler builds anew at each start: it starts src/app/scv/gateway_main.spl
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/plan_main.spl
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/review_main.spl
+test/03_system/app/scv/feature/simple_distributed_textual_databases_causality_spec.spl | needs something CI has not: a qualified self-hosted runtime with its provenance record, which reopens each transition in a new process; line 28, 40, 64
 test/03_system/tools/llm/llm_caret_claude_cli_full_parity_implementation_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-llm-caret-full-parity-*.shs, and the Claude source tree they compare with; line 160, 172, 188
 test/03_system/tools/llm/llm_caret_claude_cli_traceability_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-llm-caret-claude-cli-trace.shs; line 219
