@@ -82,8 +82,15 @@ compiler and runs it.
   that start any other program are listed as not run.
 - A job needs exit code 0 and a verdict line that counts every example. CI also
   builds one spec with a wrong expectation and requires it to fail.
-- The specs of the stop control run on Windows, in their own workflow because
-  their build takes hours. All others run on Linux.
+- **The Windows specs have never passed in CI:** those of the stop control and of
+  the `.cmd` launchers. Their workflow, `stop-control.yml`, has had no green run,
+  and it starts only when its files change. A commit without a red Stop control is
+  therefore no proof for them. State and causes:
+  `doc/08_tracking/bug/windows_specs_have_no_passing_run_2026-12-30.md`.
+  All other specs that run, run on Linux.
+- The job `Every spec group succeeded` is green only after a run of all Linux
+  groups. It is red if somebody started only some groups, and if a signed SCV
+  attestation replaced the specs.
 - An example that calls `pending` or `skip` is printed as `SKIPPED` and counted
   separately, not as a pass.
 
