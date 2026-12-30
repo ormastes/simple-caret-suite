@@ -84,4 +84,16 @@ printf 'use std.spec.*\n\nif a():\n    describe "d":\n        it "a":\n         
 sh scripts/native_specs.shs "$dir/out" "$dir/guarded_spec.spl" > /dev/null
 grep -qF "native_skip_examples(2, \"$dir/guarded_spec.spl:4\")" "$dir"/out/*guarded.spl || { echo "FAIL: skipped examples are not counted"; exit 1; }
 grep -q 'return native_verdict(2)' "$dir/out/main.spl" || { echo "FAIL: skipped examples are not expected"; exit 1; }
-echo "PASS: $number forms and the count of skipped examples"
+
+# In a module the specs share, an assert is counted; one with a message stays.
+mkdir -p "$dir/test/fixtures"
+printf 'fn a(reason: text, b: [i64]):\n    assert(b.contains(1))\n    assert(f(b, "x, y") == 2)\n    assert(false, reason)\n    assert(b[0] == 1, "one")\n' > "$dir/test/fixtures/shared.spl"
+printf 'use std.spec.*\nuse test.fixtures.shared.*\ndescribe "d":\n    it "a":\n        a("", [1])\n        expect(1).to_equal(1)\n' > "$dir/shared_spec.spl"
+script=$PWD/scripts/native_specs.shs
+(cd "$dir" && sh "$script" shared_out shared_spec.spl > /dev/null)
+said=$(sed -n '/native_check(\|assert(/s/^ *//p' "$dir/shared_out/shared/fixtures/shared.spl")
+[ "$said" = 'native_check(b.contains(1), "fixtures/shared.spl:2")
+native_check(f(b, "x, y") == 2, "fixtures/shared.spl:3")
+assert(false, reason)
+assert(b[0] == 1, "one")' ] || { echo "FAIL: asserts of a shared module: $said"; exit 1; }
+echo "PASS: $number forms, the count of skipped examples and the asserts of a shared module"

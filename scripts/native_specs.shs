@@ -411,9 +411,20 @@ done
     place=${used#"$out"/shared/}
     ! grep -qE '^(pub )?fn (fail|assert)\(|^use .*[{, .](fail|assert)[,} ]*$' "$used" || continue
     awk -v place="$place" -v uses="use $module.harness.{native_check, native_fail}" '
+        # Whether an assert has a message: a comma outside quotes and inner brackets.
+        function message(s,    i, c, quote, depth) {
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (quote) { if (c == "\\") i++; else if (c == "\"") quote = 0 }
+                else if (c == "\"") quote = 1
+                else if (c ~ /[[({]/) depth++
+                else if (c ~ /[])}]/) depth--
+                else if (c == "," && depth == 1) return 1
+            }
+        }
         /^use / && !done++ { print uses }
         match($0, /^( *|.*: )fail\(.*\) *$/) { sub(/fail\(/, "native_fail("); sub(/\) *$/, ", \"" place ":" NR "\")") }
-        /^ *assert\(.*\) *$/ && !/, "[^"]*"\) *$/ { sub(/assert\(/, "native_check("); sub(/\) *$/, ", \"" place ":" NR "\")") }
+        /^ *assert\(.*\) *$/ && !message($0) { sub(/assert\(/, "native_check("); sub(/\) *$/, ", \"" place ":" NR "\")") }
         { print }' "$used" > "$used.new" && mv "$used.new" "$used"
 done
 cat > "$out/main.spl" <<SPL
