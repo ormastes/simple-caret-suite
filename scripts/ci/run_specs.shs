@@ -66,18 +66,19 @@ build() { # <source file> <program>
 # for the compiler and starts the program for `run <that file>`, nothing else.
 case $group in with_*)
     app=${group#with_}; app=${app%-*}
-    build "src/app/$app/main.spl" "build/$app"
+    # Not build/scv: the compiler keeps its snapshots there.
+    build "src/app/$app/main.spl" "build/app-$app"
     [ ! -e bin/simple ] || { echo "ERROR: bin/simple exists" >&2; exit 2; }
     cat > bin/simple <<SH
 #!/bin/sh
 case "\$1 \$2" in
-    "run src/app/$app/main.spl" | "run $PWD/src/app/$app/main.spl") shift 2; exec "$PWD/build/$app" "\$@" ;;
+    "run src/app/$app/main.spl" | "run $PWD/src/app/$app/main.spl") shift 2; exec "$PWD/build/app-$app" "\$@" ;;
 esac
 echo "bin/simple of CI only runs src/app/$app/main.spl, not: \$*" >&2
 exit 2
 SH
     chmod +x bin/simple
-    if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/devhub" DEVHUB_SYSTEM_BIN="$PWD/build/devhub"; fi ;;
+    if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"; fi ;;
 esac
 
 sh scripts/native_specs.shs "$out" $specs
