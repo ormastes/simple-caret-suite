@@ -44,6 +44,11 @@ use std.io_runtime.{dir_list_or_empty}
 use app.llm_caret.infra_mail.{mail_tool_schemas, mail_list, mail_read, mail_send}
 use app.llm_caret.infra_storage.{storage_tool_schemas, storage_ls, storage_get, storage_put}
 use app.llm_caret.infra_wiki.{wiki_tool_schemas, wiki_search, wiki_read, wiki_write}
+use std.common.code_mode.contracts.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, ToolParamV1,
+    cm_param, cm_tool_descriptor_from_mcp
+}
+use std.common.code_mode.catalog.{cm_catalog_build}
 
 # ============================================================================
 # JSON helpers (inlined - self contained)
@@ -264,6 +269,122 @@ fn tool_schemas() -> [text]:
     for name in ["bash", "read_file", "write_file", "edit_file", "list_dir", "glob"]:
         base.push(_LB() + q + "name" + q + ": " + q + name + q + ", " + q + "description" + q + ": " + q + "workspace tool " + name + q + ", " + q + "input_schema" + q + ": " + obj_schema + _RB())
     base + mail_tool_schemas() + storage_tool_schemas() + wiki_tool_schemas()
+
+fn _caret_tool_descriptor(
+    namespace_alias: text,
+    name: text,
+    summary: text,
+    read_only: bool,
+    params: [ToolParamV1]
+) -> ToolDescriptorV1:
+    val base = cm_tool_descriptor_from_mcp(
+        "llm-caret-tools",
+        namespace_alias,
+        name,
+        summary,
+        "{\"type\":\"object\",\"properties\":{},\"required\":[]}",
+        read_only,
+        false,
+        read_only,
+        false,
+        ["caret", namespace_alias]
+    )
+    ToolDescriptorV1(
+        provider_instance_id: base.provider_instance_id,
+        operation_id: base.operation_id,
+        tool_name: base.tool_name,
+        namespace_alias: base.namespace_alias,
+        simple_fn_name: base.simple_fn_name,
+        summary: base.summary,
+        tags: base.tags,
+        params: params,
+        input_schema_json: base.input_schema_json,
+        output_schema_json: base.output_schema_json,
+        effect: base.effect,
+        approval: base.approval,
+        placement: base.placement,
+        required_grants: base.required_grants,
+        timeout_ms: base.timeout_ms,
+        max_result_bytes: base.max_result_bytes,
+        binding_kind: base.binding_kind,
+        binding_ref: base.binding_ref,
+        read_only: base.read_only,
+        destructive: base.destructive,
+        idempotent: base.idempotent,
+        open_world: base.open_world
+    )
+
+# Project Caret's 15 permission-gated tools into the shared Code Mode catalog
+# (9 read-only tools auto-allowed; 6 mutating tools gated by explicit approval).
+pub fn caret_tools_code_mode_snapshot(workspace_handle: text) -> ToolCatalogSnapshotV1:
+    val ws = if workspace_handle != "": workspace_handle else: "ws:default"
+    var descs: [ToolDescriptorV1] = []
+    # Read-only tools (auto-allowed by PermissionPolicy)
+    descs.push(_caret_tool_descriptor("workspace", "read_file", "Read a workspace file with line numbers and offset/limit", true, [
+        cm_param("path", "string", "Workspace-relative or workspace-guarded file path", true),
+        cm_param("offset", "integer", "1-based starting line number", false),
+        cm_param("limit", "integer", "Maximum number of lines to return", false)
+    ]))
+    descs.push(_caret_tool_descriptor("workspace", "list_dir", "List entries in a workspace directory", true, [
+        cm_param("path", "string", "Directory path inside workspace", false)
+    ]))
+    descs.push(_caret_tool_descriptor("workspace", "glob", "Match entries in a workspace directory using '*' glob patterns", true, [
+        cm_param("pattern", "string", "Glob pattern to match", true),
+        cm_param("path", "string", "Directory path inside workspace", false)
+    ]))
+    descs.push(_caret_tool_descriptor("mail", "mail_list", "List messages in a configured mailbox", true, [
+        cm_param("mailbox", "string", "Mailbox name", false),
+        cm_param("limit", "integer", "Maximum messages to list", false)
+    ]))
+    descs.push(_caret_tool_descriptor("mail", "mail_read", "Read a mail message by UID", true, [
+        cm_param("uid", "string", "Message UID", true)
+    ]))
+    descs.push(_caret_tool_descriptor("storage", "storage_ls", "List objects in configured object storage", true, [
+        cm_param("bucket", "string", "Bucket name", false),
+        cm_param("prefix", "string", "Key prefix filter", false)
+    ]))
+    descs.push(_caret_tool_descriptor("storage", "storage_get", "Read an object from configured object storage", true, [
+        cm_param("bucket", "string", "Bucket name", false),
+        cm_param("key", "string", "Object key", true),
+        cm_param("max_bytes", "integer", "Optional maximum byte limit", false)
+    ]))
+    descs.push(_caret_tool_descriptor("wiki", "wiki_search", "Search wiki pages in workspace or configured wiki backend", true, [
+        cm_param("query", "string", "Search query string", true)
+    ]))
+    descs.push(_caret_tool_descriptor("wiki", "wiki_read", "Read a wiki page by identifier", true, [
+        cm_param("page_id", "string", "Wiki page identifier", true)
+    ]))
+    # Mutating tools (require explicit allow_list / allow_all grant)
+    descs.push(_caret_tool_descriptor("workspace", "bash", "Run a shell command in the workspace root", false, [
+        cm_param("command", "string", "Shell command to execute", true),
+        cm_param("timeout_ms", "integer", "Execution timeout in milliseconds", false)
+    ]))
+    descs.push(_caret_tool_descriptor("workspace", "write_file", "Write file content inside the workspace root", false, [
+        cm_param("path", "string", "Target file path inside workspace", true),
+        cm_param("content", "string", "File contents to write", true)
+    ]))
+    descs.push(_caret_tool_descriptor("workspace", "edit_file", "Replace a unique text occurrence in a workspace file", false, [
+        cm_param("path", "string", "Target file path inside workspace", true),
+        cm_param("old_text", "string", "Unique text to replace", true),
+        cm_param("new_text", "string", "Replacement text", true)
+    ]))
+    descs.push(_caret_tool_descriptor("mail", "mail_send", "Send an email message via configured SMTP", false, [
+        cm_param("to", "string", "Recipient email address", true),
+        cm_param("subject", "string", "Email subject", true),
+        cm_param("body", "string", "Email body", true)
+    ]))
+    descs.push(_caret_tool_descriptor("storage", "storage_put", "Write an object to configured object storage", false, [
+        cm_param("bucket", "string", "Bucket name", false),
+        cm_param("key", "string", "Object key", true),
+        cm_param("content", "string", "Object payload", true)
+    ]))
+    descs.push(_caret_tool_descriptor("wiki", "wiki_write", "Create or update a wiki page", false, [
+        cm_param("page_id", "string", "Optional existing page identifier", false),
+        cm_param("parent", "string", "Optional parent page identifier", false),
+        cm_param("title", "string", "Page title", true),
+        cm_param("body", "string", "Page body", true)
+    ]))
+    cm_catalog_build("llm-caret-tools-v1", "policy-v1", ws, descs)
 
 # Returns "allow" | "deny" | "ask".
 pub fn permission_decision(policy: PermissionPolicy, name: text) -> text:

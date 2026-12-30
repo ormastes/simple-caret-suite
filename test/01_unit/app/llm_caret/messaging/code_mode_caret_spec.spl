@@ -1,0 +1,349 @@
+"""Unit tests for shared Code Mode (std.common.code_mode) integration in simple-caret-suite."""
+
+use std.spec.*
+use std.common.code_mode.contracts.{
+    ToolEffectClass, ToolApprovalClass, ToolBindingKind, ToolPlacement
+}
+use std.common.code_mode.catalog.{
+    cm_catalog_find, cm_catalog_filter_authorized, cm_catalog_search
+}
+use std.common.code_mode.mcp_adapter.{cm_json_extract_str}
+use std.mcp_sdk.server.app.{mcp_server_handle}
+use app.llm_caret.messaging.adapter.server.auth.{AuthPrincipal}
+use app.llm_caret.messaging.application.room_service.{create_room}
+use app.llm_caret.messaging.application.task_service.{TaskState}
+use app.llm_caret.messaging.domain.model.{
+    AgentProfile, AgentStatus, MessageOrigin, RoomKind, messaging_id
+}
+use app.llm_caret.messaging.mcp.types.{ChatTool, ChatToolRequest}
+use app.llm_caret.messaging.mcp.server.{MessagingMcpServer}
+use app.llm_caret.messaging.mcp.code_mode.{
+    caret_messaging_code_mode_snapshot, caret_messaging_code_mode_handle
+}
+use app.llm_caret.messaging.mcp.protocol.{
+    configure_messaging_mcp_memory,
+    register_messaging_tools_with_code_mode,
+    messaging_code_mode_requested
+}
+use app.llm_caret.tools.{caret_tools_code_mode_snapshot}
+use app.devhub.messenger.plugin_access.{
+    MESSENGER_READ_PORT_ABI,
+    MessengerReadPortV1,
+    messenger_register_adapter,
+    messenger_reset_adapters,
+    devhub_messenger_plugins_code_mode_snapshot
+}
+
+fn _cm_principal(scopes: [text]) -> AuthPrincipal:
+    AuthPrincipal(
+        authenticated: true,
+        identity_id: "human-cm",
+        workspace_id: "ws-cm",
+        scopes: scopes,
+        expires_at: 10000
+    )
+
+fn _cm_seeded_server() -> MessagingMcpServer:
+    val server = MessagingMcpServer.memory().unwrap()
+    val created = create_room(
+        "room-cm", "ws-cm", RoomKind.Channel, "engineering", "", "public",
+        "mention", "milestones", "bounded", "human-cm", 1
+    )
+    expect(created.accepted).to_equal(true)
+    expect(server.register_room(created.room, created.memberships)).to_equal(true)
+    server.register_profile(AgentProfile(
+        agent_id: messaging_id("agent", "caret-builder-1"),
+        display_name: "caret-builder-01",
+        aliases: ["builder"],
+        provider: "claude",
+        role_summary: "implementation",
+        capabilities: ["code"],
+        current_task_id: "",
+        status: AgentStatus.Idle,
+        owner_identity_id: "human-cm",
+        room_ids: ["room-cm"],
+        last_activity_at: 1
+    ))
+    val send_req = ChatToolRequest(
+        tool: ChatTool.Send,
+        principal: _cm_principal(["room:write"]),
+        workspace_id: "ws-cm",
+        room_id: "room-cm",
+        identity_id: "human-cm",
+        target_identity_id: "",
+        agent_id: "caret-builder-1",
+        message_id: "msg-seed-1",
+        task_id: "",
+        artifact_id: "",
+        context_bundle_id: "",
+        body: "seeded canonical room message",
+        detail: "",
+        idempotency_key: "seed-msg-key-0001",
+        after_seq: 0,
+        limit: 20,
+        occurred_at: 10,
+        task_state: TaskState.Queued,
+        origin: MessageOrigin.Human
+    )
+    expect(server.dispatch(send_req).ok).to_equal(true)
+    server
+
+fn _mcp_resp(msg: text) -> text:
+    match mcp_server_handle(msg):
+        case Some(v): v
+        case None: ""
+
+describe "Caret messaging Code Mode catalog and handler":
+    it "projects all 12 canonical Caret messaging tools with exact effect and scope classification":
+        val snap = caret_messaging_code_mode_snapshot("ws-cm")
+        expect(snap.workspace_handle).to_equal("ws-cm")
+        expect(snap.descriptors.len()).to_equal(12)
+        expect(snap.alias_collisions.len()).to_equal(0)
+
+        val read_only_names = ["chat_read", "chat_who", "chat_get_context"]
+        for name in read_only_names:
+            val found = cm_catalog_find(snap, name)
+            expect(found.is_some()).to_equal(true)
+            val d = found.unwrap()
+            expect(d.read_only).to_equal(true)
+            expect(d.effect).to_equal(ToolEffectClass.ReadOnly)
+            expect(d.approval).to_equal(ToolApprovalClass.AutoReadOnly)
+
+        val mutating_names = [
+            "chat_join", "chat_leave", "chat_send", "chat_mark_read",
+            "chat_open_private", "chat_notify_all", "chat_assign",
+            "chat_task_update", "chat_publish_artifact"
+        ]
+        for name in mutating_names:
+            val found = cm_catalog_find(snap, name)
+            expect(found.is_some()).to_equal(true)
+            val d = found.unwrap()
+            expect(d.read_only).to_equal(false)
+            expect(d.effect).to_equal(ToolEffectClass.Mutating)
+            expect(d.approval).to_equal(ToolApprovalClass.ExplicitApproval)
+
+        # Verify exact required scopes across all 12 tools
+        expect(cm_catalog_find(snap, "chat_read").unwrap().required_grants).to_equal(["room:read"])
+        expect(cm_catalog_find(snap, "chat_mark_read").unwrap().required_grants).to_equal(["room:read"])
+        expect(cm_catalog_find(snap, "chat_get_context").unwrap().required_grants).to_equal(["room:read"])
+        expect(cm_catalog_find(snap, "chat_who").unwrap().required_grants).to_equal(["profile:read"])
+        expect(cm_catalog_find(snap, "chat_join").unwrap().required_grants).to_equal(["room:write"])
+        expect(cm_catalog_find(snap, "chat_leave").unwrap().required_grants).to_equal(["room:write"])
+        expect(cm_catalog_find(snap, "chat_send").unwrap().required_grants).to_equal(["room:write"])
+        expect(cm_catalog_find(snap, "chat_notify_all").unwrap().required_grants).to_equal(["room:write"])
+        expect(cm_catalog_find(snap, "chat_open_private").unwrap().required_grants).to_equal(["dm:write"])
+        expect(cm_catalog_find(snap, "chat_assign").unwrap().required_grants).to_equal(["agent:control"])
+        expect(cm_catalog_find(snap, "chat_task_update").unwrap().required_grants).to_equal(["agent:control"])
+        expect(cm_catalog_find(snap, "chat_publish_artifact").unwrap().required_grants).to_equal(["agent:control"])
+
+    it "supports code_search, code_describe, and stale catalog rejection":
+        val server = _cm_seeded_server()
+        val princ = _cm_principal(["room:read", "profile:read"])
+
+        val search_res = caret_messaging_code_mode_handle(
+            server, princ, "ws-cm", "code_search", "{\"query\":\"chat_read\"}", false
+        )
+        expect(search_res.is_ok()).to_equal(true)
+        val search_json = search_res.unwrap()
+        expect(search_json).to_contain("chat_read")
+        val rev = cm_json_extract_str(search_json, "catalog_revision")
+        expect(rev).to_start_with("rev:llm-caret-messaging-v1:")
+
+        val desc_args = "{\"tool_ids\":[\"chat_read\",\"chat_send\"],\"catalog_revision\":\"" + rev + "\"}"
+        val desc_res = caret_messaging_code_mode_handle(
+            server, princ, "ws-cm", "code_describe", desc_args, false
+        )
+        expect(desc_res.is_ok()).to_equal(true)
+        val desc_json = desc_res.unwrap()
+        expect(desc_json).to_contain("\"tool_name\":\"chat_read\"")
+        expect(desc_json).to_contain("\"room:read\"")
+        expect(desc_json).to_contain("\"room:write\"")
+        expect(desc_json).to_contain("fn chat_read(")
+
+        val stale_res = caret_messaging_code_mode_handle(
+            server, princ, "ws-cm", "code_describe",
+            "{\"tool_id\":\"chat_read\",\"catalog_revision\":\"rev:stale:0\"}", false
+        )
+        expect(stale_res.is_err()).to_equal(true)
+        expect(stale_res.unwrap_err()).to_contain("stale_catalog")
+        server.close()
+
+    it "executes read-only chat_read, chat_who, and chat_get_context via code_run":
+        val server = _cm_seeded_server()
+        val princ = _cm_principal(["room:read", "profile:read"])
+
+        val read_src = "use tools.caret_messaging.{chat_read, chat_who}\\nval p = chat_who()\\nval h = chat_read(room_id: \\\"room-cm\\\", after_seq: 0, limit: 10)\\nreturn h"
+        val read_args = "{\"source\":\"" + read_src + "\"}"
+        val read_res = caret_messaging_code_mode_handle(
+            server, princ, "ws-cm", "code_run", read_args, false
+        )
+        expect(read_res.is_ok()).to_equal(true)
+        val read_json = read_res.unwrap()
+        expect(read_json).to_contain("canonical_history")
+        expect(read_json).to_contain("seeded canonical room message")
+
+        val ctx_src = "val c = chat_get_context(room_id: \\\"room-cm\\\", context_bundle_id: \\\"ctx-cm-1\\\", limit: 5)\\nreturn c"
+        val ctx_res = caret_messaging_code_mode_handle(
+            server, princ, "ws-cm", "code_run", "{\"source\":\"" + ctx_src + "\"}", false
+        )
+        expect(ctx_res.is_ok()).to_equal(true)
+        expect(ctx_res.unwrap()).to_contain("bounded_context_manifest")
+        server.close()
+
+    it "denies mutating tools under read-only default and enforces principal ACL scopes":
+        val server = _cm_seeded_server()
+        val full_princ = _cm_principal(["room:read", "room:write", "profile:read", "dm:write", "agent:control"])
+
+        # Mutating call denied under read-only default even when principal holds room:write
+        val mut_src = "val s = chat_send(room_id: \\\"room-cm\\\", message_id: \\\"msg-2\\\", body: \\\"blocked\\\", idempotency_key: \\\"mut-deny-key-0001\\\")\\nreturn s"
+        val denied_mut = caret_messaging_code_mode_handle(
+            server, full_princ, "ws-cm", "code_run", "{\"source\":\"" + mut_src + "\"}", false
+        )
+        expect(denied_mut.is_err()).to_equal(true)
+        expect(denied_mut.unwrap_err()).to_contain("read-only profile")
+
+        # Principal missing room:read scope cannot call chat_read
+        val profile_only = _cm_principal(["profile:read"])
+        val read_src = "val h = chat_read(room_id: \\\"room-cm\\\")\\nreturn h"
+        val denied_scope = caret_messaging_code_mode_handle(
+            server, profile_only, "ws-cm", "code_run", "{\"source\":\"" + read_src + "\"}", false
+        )
+        expect(denied_scope.is_err()).to_equal(true)
+        expect(denied_scope.unwrap_err()).to_contain("missing required grants")
+
+        # Explicit allow_mutating=true with room:write succeeds and preserves idempotency
+        val allowed_mut = caret_messaging_code_mode_handle(
+            server, full_princ, "ws-cm", "code_run", "{\"source\":\"" + mut_src + "\"}", true
+        )
+        expect(allowed_mut.is_ok()).to_equal(true)
+        expect(allowed_mut.unwrap()).to_contain("accepted")
+        server.close()
+
+    it "wires opt-in Code Mode into protocol.spl while leaving direct mode unchanged":
+        expect(messaging_code_mode_requested(["--code-mode"])).to_equal(true)
+        expect(messaging_code_mode_requested(["--profile=code-mode"])).to_equal(true)
+        expect(messaging_code_mode_requested(["--other"])).to_equal(false)
+
+        expect(configure_messaging_mcp_memory(
+            "human-proto", "proto-ws",
+            ["room:read", "room:write", "profile:read", "dm:write", "agent:control"]
+        ).is_ok()).to_equal(true)
+
+        val rb = "}"
+        # Direct mode remains 100% unchanged
+        register_messaging_tools_with_code_mode(false)
+        val direct_list = _mcp_resp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}" + rb)
+        expect(direct_list).to_contain("chat_join")
+        expect(direct_list).to_contain("chat_read")
+        expect(direct_list).to_contain("chat_get_context")
+
+        # Opt-in Code Mode exposes fixed 3-tool surface and blocks mutating chat_send
+        register_messaging_tools_with_code_mode(true)
+        val init_resp = _mcp_resp("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}" + rb)
+        expect(init_resp).to_contain("Code Mode")
+
+        val cm_list = _mcp_resp("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}" + rb)
+        expect(cm_list).to_contain("code_search")
+        expect(cm_list).to_contain("code_describe")
+        expect(cm_list).to_contain("code_run")
+        expect(cm_list.contains("chat_join")).to_equal(false)
+
+        val who_call = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"code_run\",\"arguments\":{\"source\":\"val w = chat_who()\\nreturn w\"}" + rb + rb
+        val who_resp = _mcp_resp(who_call)
+        expect(who_resp).to_contain("canonical_profiles")
+
+        val send_call = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"code_run\",\"arguments\":{\"source\":\"val s = chat_send(room_id: \\\"r1\\\", message_id: \\\"m1\\\", body: \\\"hi\\\", idempotency_key: \\\"proto-deny-0001\\\")\\nreturn s\"}" + rb + rb
+        val send_resp = _mcp_resp(send_call)
+        expect(send_resp).to_contain("read-only profile")
+
+describe "Caret permission-gated tools Code Mode catalog":
+    it "projects all 9 read-only and 6 mutating Caret tools accurately":
+        val snap = caret_tools_code_mode_snapshot("ws-caret-tools")
+        expect(snap.workspace_handle).to_equal("ws-caret-tools")
+        expect(snap.descriptors.len()).to_equal(15)
+        expect(snap.alias_collisions.len()).to_equal(0)
+
+        val ro_tools = [
+            "read_file", "list_dir", "glob",
+            "mail_list", "mail_read",
+            "storage_ls", "storage_get",
+            "wiki_search", "wiki_read"
+        ]
+        for name in ro_tools:
+            val found = cm_catalog_find(snap, name)
+            expect(found.is_some()).to_equal(true)
+            val d = found.unwrap()
+            expect(d.read_only).to_equal(true)
+            expect(d.effect).to_equal(ToolEffectClass.ReadOnly)
+
+        val mut_tools = [
+            "bash", "write_file", "edit_file",
+            "mail_send", "storage_put", "wiki_write"
+        ]
+        for name in mut_tools:
+            val found = cm_catalog_find(snap, name)
+            expect(found.is_some()).to_equal(true)
+            val d = found.unwrap()
+            expect(d.read_only).to_equal(false)
+            expect(d.effect).to_equal(ToolEffectClass.Mutating)
+
+        val ro_only = cm_catalog_filter_authorized(snap, ["workspace_read"], false)
+        expect(ro_only.descriptors.len()).to_equal(9)
+
+        val all_allowed = cm_catalog_filter_authorized(snap, ["workspace_read"], true)
+        expect(all_allowed.descriptors.len()).to_equal(15)
+
+        val mail_hits = cm_catalog_search(snap, "", "mail", "", 20)
+        expect(mail_hits.total_matches).to_equal(3)
+
+describe "DevHub messenger plugins lazy Code Mode catalog":
+    it "starts empty before adapter registration and projects registered read-only plugins lazily":
+        messenger_reset_adapters()
+        val empty_snap = devhub_messenger_plugins_code_mode_snapshot("ws-devhub")
+        expect(empty_snap.workspace_handle).to_equal("ws-devhub")
+        expect(empty_snap.descriptors.len()).to_equal(0)
+
+        val sqlite_port = MessengerReadPortV1(
+            abi: MESSENGER_READ_PORT_ABI,
+            provider_id: "messenger.sqlite3_database",
+            provider_kind: "sqlite3_database",
+            semantic_version: "1.0.0",
+            interface_version: 1,
+            capabilities: ["list_rooms", "list_members", "history", "fetch_message"],
+            permissions: ["messenger:read"],
+            read_only: true,
+            unavailable_reason: ""
+        )
+        val sqlcipher_port = MessengerReadPortV1(
+            abi: MESSENGER_READ_PORT_ABI,
+            provider_id: "messenger.sqlcipher4_database",
+            provider_kind: "sqlcipher4_database",
+            semantic_version: "1.0.0",
+            interface_version: 1,
+            capabilities: ["list_rooms", "history"],
+            permissions: ["messenger:read", "messenger:cipher_read"],
+            read_only: true,
+            unavailable_reason: ""
+        )
+        expect(messenger_register_adapter(sqlite_port)).to_equal(true)
+        expect(messenger_register_adapter(sqlcipher_port)).to_equal(true)
+
+        val snap = devhub_messenger_plugins_code_mode_snapshot("ws-devhub")
+        expect(snap.descriptors.len()).to_equal(6)
+        expect(snap.alias_collisions.len()).to_equal(0)
+
+        val found_sqlite = cm_catalog_find(snap, "messenger.sqlite3_database:list_rooms")
+        expect(found_sqlite.is_some()).to_equal(true)
+        val d_sqlite = found_sqlite.unwrap()
+        expect(d_sqlite.read_only).to_equal(true)
+        expect(d_sqlite.effect).to_equal(ToolEffectClass.ReadOnly)
+        expect(d_sqlite.approval).to_equal(ToolApprovalClass.AutoReadOnly)
+        expect(d_sqlite.binding_kind).to_equal(ToolBindingKind.PluginTool)
+        expect(d_sqlite.placement).to_equal(ToolPlacement.PluginHost)
+        expect(d_sqlite.required_grants).to_equal(["messenger:read"])
+
+        val found_cipher = cm_catalog_find(snap, "messenger.sqlcipher4_database:history")
+        expect(found_cipher.is_some()).to_equal(true)
+        expect(found_cipher.unwrap().required_grants).to_equal(["messenger:read", "messenger:cipher_read"])
+
+        messenger_reset_adapters()

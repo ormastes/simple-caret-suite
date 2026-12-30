@@ -1,0 +1,453 @@
+#![allow(primitive_api)]
+# reason: Caret messaging Code Mode handler exposes allow_mutating boolean flag matching std.common.code_mode.mcp_adapter.cm_handle_mcp_tool_call.
+"""Shared Code Mode adapter for the 12 canonical LLM Caret messaging MCP tools."""
+
+use std.common.code_mode.contracts.{
+    ToolDescriptorV1, ToolCatalogSnapshotV1, ToolParamV1,
+    cm_param, cm_tool_descriptor_from_mcp
+}
+use std.common.code_mode.catalog.{cm_catalog_build}
+use std.common.code_mode.mcp_adapter.{
+    cm_handle_mcp_tool_call, cm_json_extract_str, cm_json_extract_int, cm_json_str
+}
+use app.llm_caret.messaging.adapter.server.auth.{AuthPrincipal}
+use app.llm_caret.messaging.application.task_service.{TaskState}
+use app.llm_caret.messaging.domain.model.{MessageOrigin}
+use app.llm_caret.messaging.mcp.server.{MessagingMcpServer}
+use app.llm_caret.messaging.mcp.types.{ChatTool, ChatToolRequest, ChatToolResult, empty_chat_result}
+
+var _CM_ACTIVE_SERVER: MessagingMcpServer? = None
+var _CM_ACTIVE_PRINCIPAL: AuthPrincipal? = None
+var _CM_ACTIVE_WORKSPACE: text = "default"
+
+fn _caret_cm_schema(required: [text]) -> text:
+    var quoted: [text] = []
+    for field in required:
+        quoted.push("\"" + field + "\"")
+    val props = "\"workspace_id\":{\"type\":\"string\"},\"identity_id\":{\"type\":\"string\"}," +
+        "\"room_id\":{\"type\":\"string\"},\"target_identity_id\":{\"type\":\"string\"}," +
+        "\"agent_id\":{\"type\":\"string\"},\"message_id\":{\"type\":\"string\"}," +
+        "\"task_id\":{\"type\":\"string\"},\"artifact_id\":{\"type\":\"string\"}," +
+        "\"context_bundle_id\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}," +
+        "\"detail\":{\"type\":\"string\"},\"idempotency_key\":{\"type\":\"string\"}," +
+        "\"after_seq\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}," +
+        "\"occurred_at\":{\"type\":\"integer\"},\"task_state\":{\"type\":\"string\"}," +
+        "\"origin\":{\"type\":\"string\"}"
+    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{" +
+        props + "},\"required\":[" + quoted.join(",") + "]}"
+
+fn _caret_cm_descriptor(
+    name: text,
+    summary: text,
+    read_only: bool,
+    scope: text,
+    params: [ToolParamV1],
+    required_fields: [text]
+) -> ToolDescriptorV1:
+    val base = cm_tool_descriptor_from_mcp(
+        "llm-caret-messaging",
+        "caret_messaging",
+        name,
+        summary,
+        _caret_cm_schema(required_fields),
+        read_only,
+        false,
+        read_only,
+        false,
+        ["caret", "messaging", scope]
+    )
+    ToolDescriptorV1(
+        provider_instance_id: base.provider_instance_id,
+        operation_id: base.operation_id,
+        tool_name: base.tool_name,
+        namespace_alias: base.namespace_alias,
+        simple_fn_name: base.simple_fn_name,
+        summary: base.summary,
+        tags: base.tags,
+        params: params,
+        input_schema_json: base.input_schema_json,
+        output_schema_json: base.output_schema_json,
+        effect: base.effect,
+        approval: base.approval,
+        placement: base.placement,
+        required_grants: [scope],
+        timeout_ms: base.timeout_ms,
+        max_result_bytes: base.max_result_bytes,
+        binding_kind: base.binding_kind,
+        binding_ref: base.binding_ref,
+        read_only: base.read_only,
+        destructive: base.destructive,
+        idempotent: base.idempotent,
+        open_world: base.open_world
+    )
+
+pub fn caret_messaging_code_mode_snapshot(workspace_handle: text) -> ToolCatalogSnapshotV1:
+    val ws = if workspace_handle != "": workspace_handle else: "default"
+    var descs: [ToolDescriptorV1] = []
+    descs.push(_caret_cm_descriptor(
+        "chat_join",
+        "Join a canonical room",
+        false,
+        "room:write",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true),
+            cm_param("identity_id", "string", "Optional identity override", false)
+        ],
+        ["room_id", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_leave",
+        "Leave a canonical room",
+        false,
+        "room:write",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true),
+            cm_param("identity_id", "string", "Optional identity override", false)
+        ],
+        ["room_id", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_send",
+        "Send a canonical room message",
+        false,
+        "room:write",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("message_id", "string", "Canonical message identifier", true),
+            cm_param("body", "string", "Message body", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true)
+        ],
+        ["room_id", "message_id", "body", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_read",
+        "Read canonical room history",
+        true,
+        "room:read",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("after_seq", "integer", "Read messages after sequence number", false),
+            cm_param("limit", "integer", "Maximum messages to return (1..200)", false)
+        ],
+        ["room_id"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_mark_read",
+        "Advance the local canonical read cursor",
+        false,
+        "room:read",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true),
+            cm_param("after_seq", "integer", "Cursor sequence number", false)
+        ],
+        ["room_id"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_who",
+        "Query canonical agent profiles",
+        true,
+        "profile:read",
+        [
+            cm_param("agent_id", "string", "Optional specific agent identifier", false)
+        ],
+        []
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_open_private",
+        "Open a private canonical direct room",
+        false,
+        "dm:write",
+        [
+            cm_param("room_id", "string", "New direct room identifier", true),
+            cm_param("target_identity_id", "string", "Target peer identity", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true)
+        ],
+        ["room_id", "target_identity_id", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_notify_all",
+        "Send an authorized canonical notify-all",
+        false,
+        "room:write",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("message_id", "string", "Canonical message identifier", true),
+            cm_param("body", "string", "Broadcast message body", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true)
+        ],
+        ["room_id", "message_id", "body", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_assign",
+        "Assign a canonical task",
+        false,
+        "agent:control",
+        [
+            cm_param("room_id", "string", "Room identifier", true),
+            cm_param("message_id", "string", "Origin message identifier", true),
+            cm_param("task_id", "string", "Task identifier", true),
+            cm_param("agent_id", "string", "Assignee agent identifier", true),
+            cm_param("body", "string", "Task objective", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true)
+        ],
+        ["room_id", "message_id", "task_id", "agent_id", "body", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_task_update",
+        "Update canonical task state",
+        false,
+        "agent:control",
+        [
+            cm_param("task_id", "string", "Task identifier", true),
+            cm_param("task_state", "string", "Next task state", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true)
+        ],
+        ["task_id", "task_state", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_publish_artifact",
+        "Publish a canonical task artifact",
+        false,
+        "agent:control",
+        [
+            cm_param("room_id", "string", "Room identifier", true),
+            cm_param("task_id", "string", "Task identifier", true),
+            cm_param("artifact_id", "string", "Artifact identifier", true),
+            cm_param("body", "string", "Artifact content", true),
+            cm_param("idempotency_key", "string", "Stable idempotency key (8..200 chars)", true)
+        ],
+        ["room_id", "task_id", "artifact_id", "body", "idempotency_key"]
+    ))
+    descs.push(_caret_cm_descriptor(
+        "chat_get_context",
+        "Read bounded canonical agent context",
+        true,
+        "room:read",
+        [
+            cm_param("room_id", "string", "Target room identifier", true),
+            cm_param("context_bundle_id", "string", "Context bundle identifier", true),
+            cm_param("after_seq", "integer", "Read messages after sequence number", false),
+            cm_param("limit", "integer", "Maximum messages (capped at 32)", false)
+        ],
+        ["room_id", "context_bundle_id"]
+    ))
+    cm_catalog_build("llm-caret-messaging-v1", "policy-v1", ws, descs)
+
+fn _caret_cm_parse_tool(name: text) -> ChatTool?:
+    if name == "chat_join": return Some(ChatTool.Join)
+    if name == "chat_leave": return Some(ChatTool.Leave)
+    if name == "chat_send": return Some(ChatTool.Send)
+    if name == "chat_read": return Some(ChatTool.Read)
+    if name == "chat_mark_read": return Some(ChatTool.MarkRead)
+    if name == "chat_who": return Some(ChatTool.Who)
+    if name == "chat_open_private": return Some(ChatTool.OpenPrivate)
+    if name == "chat_notify_all": return Some(ChatTool.NotifyAll)
+    if name == "chat_assign": return Some(ChatTool.Assign)
+    if name == "chat_task_update": return Some(ChatTool.TaskUpdate)
+    if name == "chat_publish_artifact": return Some(ChatTool.PublishArtifact)
+    if name == "chat_get_context": return Some(ChatTool.GetContext)
+    None
+
+fn _caret_cm_origin(value: text) -> MessageOrigin:
+    if value == "agent_answer": return MessageOrigin.AgentAnswer
+    if value == "agent_update": return MessageOrigin.AgentUpdate
+    if value == "system": return MessageOrigin.System
+    if value == "transport_bridge": return MessageOrigin.TransportBridge
+    if value == "command_result": return MessageOrigin.CommandResult
+    MessageOrigin.Human
+
+fn _caret_cm_task_state(value: text) -> TaskState:
+    if value == "running": return TaskState.Running
+    if value == "waiting_input": return TaskState.WaitingInput
+    if value == "blocked": return TaskState.Blocked
+    if value == "completed": return TaskState.Completed
+    if value == "failed": return TaskState.Failed
+    if value == "canceled": return TaskState.Canceled
+    TaskState.Queued
+
+fn _caret_cm_make_request(
+    tool: ChatTool,
+    principal: AuthPrincipal,
+    workspace_id: text,
+    args_raw: text
+) -> ChatToolRequest:
+    val req_identity = cm_json_extract_str(args_raw, "identity_id")
+    val req_workspace = cm_json_extract_str(args_raw, "workspace_id")
+    val identity = if req_identity != "": req_identity else: principal.identity_id
+    val workspace = if req_workspace != "": req_workspace else: workspace_id
+    val occurred = cm_json_extract_int(args_raw, "occurred_at", 1)
+    ChatToolRequest(
+        tool: tool,
+        principal: principal,
+        workspace_id: workspace,
+        room_id: cm_json_extract_str(args_raw, "room_id"),
+        identity_id: identity,
+        target_identity_id: cm_json_extract_str(args_raw, "target_identity_id"),
+        agent_id: cm_json_extract_str(args_raw, "agent_id"),
+        message_id: cm_json_extract_str(args_raw, "message_id"),
+        task_id: cm_json_extract_str(args_raw, "task_id"),
+        artifact_id: cm_json_extract_str(args_raw, "artifact_id"),
+        context_bundle_id: cm_json_extract_str(args_raw, "context_bundle_id"),
+        body: cm_json_extract_str(args_raw, "body"),
+        detail: cm_json_extract_str(args_raw, "detail"),
+        idempotency_key: cm_json_extract_str(args_raw, "idempotency_key"),
+        after_seq: cm_json_extract_int(args_raw, "after_seq", 0),
+        limit: cm_json_extract_int(args_raw, "limit", 50),
+        occurred_at: occurred,
+        task_state: _caret_cm_task_state(cm_json_extract_str(args_raw, "task_state")),
+        origin: _caret_cm_origin(cm_json_extract_str(args_raw, "origin"))
+    )
+
+fn _caret_cm_result_json(result: ChatToolResult) -> text:
+    var messages: [text] = []
+    for m in result.messages:
+        messages.push("{\"message_id\":" + cm_json_str(m.message_id.value) +
+            ",\"room_id\":" + cm_json_str(m.room_id.value) +
+            ",\"room_seq\":" + m.room_seq.to_text() +
+            ",\"sender_identity_id\":" + cm_json_str(m.sender_identity_id.value) +
+            ",\"sender_agent_id\":" + cm_json_str(m.sender_agent_id) +
+            ",\"body\":" + cm_json_str(m.body) +
+            ",\"reply_to_id\":" + cm_json_str(m.reply_to_id) + "}")
+    var profiles: [text] = []
+    for p in result.profiles:
+        profiles.push("{\"agent_id\":" + cm_json_str(p.agent_id.value) +
+            ",\"display_name\":" + cm_json_str(p.display_name) +
+            ",\"provider\":" + cm_json_str(p.provider) +
+            ",\"role_summary\":" + cm_json_str(p.role_summary) +
+            ",\"current_task_id\":" + cm_json_str(p.current_task_id) + "}")
+    var tasks: [text] = []
+    for t in result.tasks:
+        tasks.push("{\"task_id\":" + cm_json_str(t.task_id) +
+            ",\"assigned_agent_id\":" + cm_json_str(t.assigned_agent_id) +
+            ",\"objective\":" + cm_json_str(t.objective) +
+            ",\"progress_summary\":" + cm_json_str(t.progress_summary) + "}")
+    var artifacts: [text] = []
+    for a in result.artifacts:
+        artifacts.push("{\"artifact_id\":" + cm_json_str(a.artifact_id) +
+            ",\"task_id\":" + cm_json_str(a.task_id) +
+            ",\"media_type\":" + cm_json_str(a.media_type) +
+            ",\"value\":" + cm_json_str(a.value) + "}")
+    "{\"ok\":" + (if result.ok: "true" else: "false") +
+        ",\"status\":" + result.status.to_text() +
+        ",\"error\":" + cm_json_str(result.error) +
+        ",\"duplicate\":" + (if result.duplicate: "true" else: "false") +
+        ",\"resource_id\":" + cm_json_str(result.resource_id) +
+        ",\"evidence\":" + cm_json_str(result.evidence) +
+        ",\"message_count\":" + result.messages.len().to_text() +
+        ",\"profile_count\":" + result.profiles.len().to_text() +
+        ",\"task_count\":" + result.tasks.len().to_text() +
+        ",\"artifact_count\":" + result.artifacts.len().to_text() +
+        ",\"messages\":[" + messages.join(",") + "]" +
+        ",\"profiles\":[" + profiles.join(",") + "]" +
+        ",\"tasks\":[" + tasks.join(",") + "]" +
+        ",\"artifacts\":[" + artifacts.join(",") + "]}"
+
+fn _caret_cm_principal_has_scope(principal: AuthPrincipal, required: text) -> bool:
+    if not principal.authenticated:
+        return false
+    for scope in principal.scopes:
+        if scope == required or scope == "*":
+            return true
+    false
+
+fn _caret_cm_bind_principal_grants(
+    snap: ToolCatalogSnapshotV1,
+    principal: AuthPrincipal
+) -> ToolCatalogSnapshotV1:
+    var bound: [ToolDescriptorV1] = []
+    for d in snap.descriptors:
+        var missing_grants: [text] = []
+        if not principal.authenticated:
+            missing_grants.push("authenticated")
+        for g in d.required_grants:
+            if g != "" and not _caret_cm_principal_has_scope(principal, g):
+                missing_grants.push(g)
+        bound.push(ToolDescriptorV1(
+            provider_instance_id: d.provider_instance_id,
+            operation_id: d.operation_id,
+            tool_name: d.tool_name,
+            namespace_alias: d.namespace_alias,
+            simple_fn_name: d.simple_fn_name,
+            summary: d.summary,
+            tags: d.tags,
+            params: d.params,
+            input_schema_json: d.input_schema_json,
+            output_schema_json: d.output_schema_json,
+            effect: d.effect,
+            approval: d.approval,
+            placement: d.placement,
+            required_grants: missing_grants,
+            timeout_ms: d.timeout_ms,
+            max_result_bytes: d.max_result_bytes,
+            binding_kind: d.binding_kind,
+            binding_ref: d.binding_ref,
+            read_only: d.read_only,
+            destructive: d.destructive,
+            idempotent: d.idempotent,
+            open_world: d.open_world
+        ))
+    ToolCatalogSnapshotV1(
+        schema_version: snap.schema_version,
+        schema_generation: snap.schema_generation,
+        provider_generation: snap.provider_generation,
+        policy_epoch: snap.policy_epoch,
+        revision: snap.revision,
+        workspace_handle: snap.workspace_handle,
+        descriptors: bound,
+        alias_collisions: snap.alias_collisions
+    )
+
+fn _caret_cm_dispatch_active(inner_name: text, inner_args: text) -> Result<text, text>:
+    val tool_opt = _caret_cm_parse_tool(inner_name)
+    match tool_opt:
+        case None:
+            return Err(_caret_cm_result_json(empty_chat_result(404, "unknown_chat_tool:" + inner_name)))
+        case Some(chat_tool):
+            match _CM_ACTIVE_SERVER:
+                case None:
+                    return Err(_caret_cm_result_json(empty_chat_result(503, "messaging_not_configured")))
+                case Some(srv):
+                    match _CM_ACTIVE_PRINCIPAL:
+                        case None:
+                            return Err(_caret_cm_result_json(empty_chat_result(401, "principal_not_configured")))
+                        case Some(princ):
+                            var live = srv
+                            val req = _caret_cm_make_request(chat_tool, princ, _CM_ACTIVE_WORKSPACE, inner_args)
+                            val res = live.dispatch(req)
+                            val payload = _caret_cm_result_json(res)
+                            if res.ok:
+                                return Ok(payload)
+                            return Err(payload)
+
+pub fn caret_messaging_code_mode_handle(
+    server: MessagingMcpServer,
+    principal: AuthPrincipal,
+    workspace_id: text,
+    tool_name: text,
+    args_raw: text,
+    allow_mutating: bool
+) -> Result<text, text>:
+    val ws = if workspace_id != "": workspace_id else: principal.workspace_id
+    val base_snap = caret_messaging_code_mode_snapshot(ws)
+    val active_snap = if tool_name == "code_run":
+        _caret_cm_bind_principal_grants(base_snap, principal)
+    else:
+        base_snap
+    val prev_server = _CM_ACTIVE_SERVER
+    val prev_principal = _CM_ACTIVE_PRINCIPAL
+    val prev_workspace = _CM_ACTIVE_WORKSPACE
+    _CM_ACTIVE_SERVER = Some(server)
+    _CM_ACTIVE_PRINCIPAL = Some(principal)
+    _CM_ACTIVE_WORKSPACE = ws
+    val dispatch_cb = fn(inner_name: text, inner_args: text) -> Result<text, text>:
+        _caret_cm_dispatch_active(inner_name, inner_args)
+    val outcome = cm_handle_mcp_tool_call(active_snap, tool_name, args_raw, dispatch_cb, allow_mutating)
+    _CM_ACTIVE_SERVER = prev_server
+    _CM_ACTIVE_PRINCIPAL = prev_principal
+    _CM_ACTIVE_WORKSPACE = prev_workspace
+    outcome
+
+export caret_messaging_code_mode_snapshot, caret_messaging_code_mode_handle
