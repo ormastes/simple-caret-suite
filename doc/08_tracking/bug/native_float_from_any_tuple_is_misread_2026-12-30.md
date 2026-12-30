@@ -45,5 +45,6 @@ of a message with an image, and the specs of the SCV bridge make replies with id
 `serializer.spl`, for CI and releases; a trial with rc.87 then writes `42`.
 
 `json_to_number` returns `any?` and stays wrong with a typed pair: 1 comes out as
-575897802350002176 and is not equal to 1.0. That needs the compiler. Only
-`claude_cli_spec` uses it here (lines 719 and 720), so that spec waits; no product file does.
+575897802350002176 and is not equal to 1.0. That needs the compiler. Only one
+example uses it here, no product file does. It was moved unchanged from `claude_cli_spec` to
+`claude_cli_structured_output_spec`, which waits; move it back when the pin has the fix.

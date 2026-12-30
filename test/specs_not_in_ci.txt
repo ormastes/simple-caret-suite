@@ -4,7 +4,7 @@
 # Records are in doc/08_tracking/bug/.
 test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: line 188, 189; see doc/08_tracking/bug/spk_path_traversal_reported_as_invalid_zip_2026-12-30.md
 test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 185
-test/01_unit/app/llm_caret/claude_cli_spec.spl | waits for the next release candidate: line 719 and 720 read numbers with json_to_number; see native_float_from_any_tuple_is_misread_2026-12-30.md
+test/01_unit/app/llm_caret/claude_cli_structured_output_spec.spl | waits for the next release candidate: its one example, moved from claude_cli_spec, reads numbers with json_to_number; see native_float_from_any_tuple_is_misread_2026-12-30.md
 test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 49, 54, 58, 63, 72, 76, 81, 83, 87, 92
 test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | starts Simple source, which the released compiler builds anew at each start: its probe starts bridge_worker.spl with the interpreter
 test/01_unit/app/orchestrator/host_identity_encode_wipe_v1_spec.spl | waits for the next release candidate: line 88; see native_equality_of_option_result_struct_payload_2026-12-30.md
