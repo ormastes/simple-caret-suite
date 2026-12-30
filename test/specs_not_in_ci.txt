@@ -22,6 +22,8 @@ test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | starts Simple so
 test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
 test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
 test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | needs something CI has not: macOS host with /usr/bin/sandbox-exec (3/3 examples skip on non-macOS)
+test/03_system/app/llm_caret/feature/llm_caret_installed_claude_cli_spec.spl | needs something CI has not: claude CLI on PATH (6/6 examples skip when absent)
 test/03_system/app/llm_caret/feature/llm_caret_messaging_plugin_runtime_spec.spl | needs something CI has not: plugins/llm_caret_messaging/.mcp.json is not in this repository; line 41, 42, 43, 44, 45, 46, 48, 49, 51, 52, 53, 54
 test/03_system/app/mcp/caret_tools_mcp_system_spec.spl | tests files of the Simple repository, which has this spec too: starts src/app/mcp/main.spl; line 81
 test/03_system/app/orchestrator/feature/agent_preflight_binding_v1_spec.spl | waits for the next release candidate: line 90; see native_struct_assignment_shares_value_2026-12-30.md
@@ -32,6 +34,8 @@ test/03_system/app/orchestrator/feature/container_output_plan_codec_v2_spec.spl 
 test/03_system/app/orchestrator/feature/container_service_user_v2_spec.spl | waits for the next release candidate: line 74; see native_struct_assignment_shares_value_2026-12-30.md
 test/03_system/app/orchestrator/feature/container_workspace_preparation_v3_spec.spl | waits for the next release candidate: line 71; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/03_system/app/orchestrator/feature/controller_agent_task_objects_v1_spec.spl | waits for the next release candidate: the example with a changed use field; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/cs_local_container_podman_system_spec.spl | needs something CI has not: local podman image docker.io/library/alpine:3.20 (skips offline without it)
+test/03_system/app/orchestrator/feature/windows_docker_live_process_spec.spl | needs something CI has not: Windows host with Docker engine pipe (skips on non-Windows)
 test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
 test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
 test/03_system/app/orchestrator/feature/windows_journal_store_native_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_JOURNAL_PRIVATE_PARENT is unset
