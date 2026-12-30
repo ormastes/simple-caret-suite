@@ -1,10 +1,11 @@
-# `==` of `Some`, `Ok`, `Err` and structs does not compare the payload
+# `==` does not compare the payload of `Ok`, `Err`, `Some(struct)` and arrays of structs
 
 - **Id:** native_equality_of_option_result_struct_payload_2026-12-30
 - **Severity:** P1: a wrong result without any message
 - **Status:** open, in the compiler (ormastes/simple)
 
-rc.89 (Linux, `compile --format=native`) builds this program without a message:
+rc.89 (Linux, `compile --format=native`) builds this program without a message.
+Each line it prints names the right value; the interpreter gives `ok` for all.
 
 ```simple
 struct In:
@@ -12,29 +13,54 @@ struct In:
 struct Ba:
     id: text
     items: [text]
+struct Deep:
+    sub: In
+
+fn say(what: text, got: bool, right: bool):
+    val mark = if got == right: "ok   " else: "WRONG"
+    print("{mark} {what}: got {got}, right {right}")
+
 fn ba(k: i64) -> Ba:
     Ba(id: "b{k}", items: ["i{k}"])
 fn err(k: i64) -> Result<i64, text>:
     Err("E{k}")
+fn okk(k: i64) -> Result<text, text>:
+    Ok("E{k}")
+fn some(k: i64) -> text?:
+    Some("E{k}")
+
 fn main() -> i64:
     val one = 1
-    val b1 = "b{one}"
-    print(if err(1) == Err("E1"): "yes" else: "no")
-    print(if Some(In(a: b1)) == Some(In(a: "b1")): "yes" else: "no")
-    print(if [In(a: b1)] == [In(a: "b1")]: "yes" else: "no")
-    print(if ba(1) == ba(1): "yes" else: "no")
+    val t = "b{one}"
+    say("text", t == "b1", true)
+    say("[text]", [t] == ["b1"], true)
+    say("Some(text)", some(1) == Some("E1"), true)
+    say("Err(text)", err(1) == Err("E1"), true)
+    say("Err(text) !=", err(1) != Err("E1"), false)
+    say("Err(text) other", err(1) == Err("E2"), false)
+    say("Ok(text)", okk(1) == Ok("E1"), true)
+    say("struct with text", In(a: t) == In(a: "b1"), true)
+    say("struct with text, other", In(a: t) == In(a: "b2"), false)
+    say("struct with struct", Deep(sub: In(a: t)) == Deep(sub: In(a: "b1")), true)
+    say("struct with array", ba(1) == ba(1), true)
+    say("Some(struct)", Some(In(a: t)) == Some(In(a: "b1")), true)
+    say("[struct]", [In(a: t)] == [In(a: "b1")], true)
+    var d: Dict<text, In> = {}
+    d["k"] = In(a: t)
+    say("dict.get(k) == Some(struct)", d.get("k") == Some(In(a: "b1")), true)
     0
 ```
 
-It prints `no` four times; right is `yes` four times. `Ok(text)` and
-`dict.get(key) == Some(value)` are wrong in the same way. `Err("E1")` is equal
-only when both sides are the same literal. Right are text, `[text]`,
-`Some(text)`, and a struct of plain fields.
+Wrong in native code: `Err(text) ==` and `!=`, `Ok(text)`, `Some(struct)`,
+`[struct]`, `dict.get(k) == Some(struct)`. Right: text, `[text]`,
+`Some(text)`, and a struct compared directly. `Err("E1")` is equal only when
+both sides are the same literal.
 
 ## Effect here
 
-- `test/02_integration/app/scv_db_bridge_store_it_spec.spl`: 14 of 28 checks
-  fail, lines 71 to 107, all comparisons with `Err(..)` or an array of structs.
+- `scv_db_bridge_store_it_spec`: 14 of 28 checks fail, lines 71 to 107.
+- `host_identity_encode_wipe_v1_spec:88`, `host_identity_sign_v1_spec:40`,
+  `container_exec_v3_spec:69`, `container_workspace_preparation_v3_spec:71`.
 - About 560 checks in 50 specs compare with `Ok(..)`, `Err(..)` or `Some(..)`.
 - Product: `src/app/scv/db/checkpoint_store.spl:212` and `:256` and
   `src/app/scv/db/checkpoint_validation.spl:270` compare
