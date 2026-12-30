@@ -38,6 +38,10 @@ env:
 jobs:
   stop-control:
     name: Stop control specs
+    # One of the three spec slots of ci.yml.
+    concurrency:
+      group: ci-specs-3
+      queue: max
     runs-on: windows-2025
     # 290 for the build, 15 for the run of each spec, 15 for the steps before.
     timeout-minutes: 350
