@@ -83,17 +83,56 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout Simple stdlib (sparse src/lib)
+      - name: Checkout the Simple modules and fixtures
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
           ref: release/1.0.0
           path: _simple_stdlib
           fetch-depth: 1
-          sparse-checkout: |
+          # The job of the specs uses the same list.
+          sparse-checkout: &modules |
             src/lib
+            src/compiler
+            src/app/bootstrap_builder
+            src/app/browser
+            src/app/build
+            src/app/buildrunner
             src/app/cli
+            src/app/compiler_entrypoint
+            src/app/editor
+            src/app/hosted_apps
             src/app/io
+            src/app/mail_server
+            src/app/mcp
+            src/app/office
+            src/app/optimize
+            src/app/release
+            src/app/sj
+            src/app/slop
+            src/app/spipe
+            src/app/spipe_knowledge_provider
+            src/app/startup
+            src/app/test_runner
+            src/app/traceability
+            src/app/ui
+            src/app/ui.electron
+            src/app/ui.render
+            src/os/smf
+            src/plugins
+            config
+            scripts/check
+            scripts/lib
+            test/helpers
+            test/support
+            test/fixtures/container
+            test/fixtures/daemon_sdk
+            test/fixtures/database/sqlcipher4
+            test/fixtures/orchestration
+            test/fixtures/orchestrator
+            test/fixtures/orchestrator_acceptance
+            test/fixtures/scv
+            test/fixtures/system_support
           persist-credentials: false
 
       - name: Verify package manifest and metadata consistency
@@ -341,47 +380,7 @@ jobs:
           ref: release/1.0.0
           path: _simple_stdlib
           fetch-depth: 1
-          sparse-checkout: |
-            src/lib
-            src/compiler
-            src/app/bootstrap_builder
-            src/app/browser
-            src/app/build
-            src/app/buildrunner
-            src/app/cli
-            src/app/compiler_entrypoint
-            src/app/editor
-            src/app/hosted_apps
-            src/app/io
-            src/app/mail_server
-            src/app/mcp
-            src/app/office
-            src/app/optimize
-            src/app/release
-            src/app/sj
-            src/app/slop
-            src/app/spipe
-            src/app/spipe_knowledge_provider
-            src/app/startup
-            src/app/test_runner
-            src/app/traceability
-            src/app/ui
-            src/app/ui.electron
-            src/app/ui.render
-            src/os/smf
-            src/plugins
-            config
-            scripts/check
-            scripts/lib
-            test/helpers
-            test/support
-            test/fixtures/container
-            test/fixtures/daemon_sdk
-            test/fixtures/database/sqlcipher4
-            test/fixtures/orchestration
-            test/fixtures/orchestrator
-            test/fixtures/orchestrator_acceptance
-            test/fixtures/scv
+          sparse-checkout: *modules
           persist-credentials: false
 
       - name: Checkout smux, which holds the panes
