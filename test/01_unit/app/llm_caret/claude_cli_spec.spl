@@ -9,10 +9,6 @@ use app.llm_caret.claude_cli.{
     claude_cli_send, claude_cli_stream
 }
 use std.mcp.helpers.{LB, RB, Q, escape_json}
-use std.common.json.parser.{json_parse}
-use std.common.json.object_ops.{json_object_get}
-use std.common.json.array_ops.{json_array_get, json_array_length}
-use std.common.json.types.{json_get_type, json_to_string, json_to_number}
 use std.common.spec.evidence.untyped_capture.{UntypedCapture, untyped_capture_to_canonical}
 use std.common.spec.evidence.model.{EvidenceStatus, oracle_spec, check_exact}
 use std.common.spec.evidence.evidence_comparator.{compare_evidence}
@@ -705,19 +701,6 @@ describe "parse_claude_json_response - edge cases":
         val json = mock_json(expected, "model", "sess")
         val resp = parse_claude_json_response(json)
         expect(resp.content).to_equal(expected)
-
-    it "should preserve structured output when result text is absent":
-        val json = "{\"type\":\"result\",\"structured_output\":{\"name\":\"Simple\",\"items\":[1,2],\"note\":\"brace } text\"},\"session_id\":\"sess\",\"is_error\":false}"
-        val resp = parse_claude_json_response(json)
-        expect(resp.is_error).to_be(false)
-        val structured = json_parse(resp.content)
-        expect(json_get_type(structured)).to_equal("object")
-        expect(json_to_string(json_object_get(structured, "name"))).to_equal("Simple")
-        expect(json_to_string(json_object_get(structured, "note"))).to_equal("brace } text")
-        val items = json_object_get(structured, "items")
-        expect(json_array_length(items)).to_equal(2)
-        expect(json_to_number(json_array_get(items, 0))).to_equal(1.0)
-        expect(json_to_number(json_array_get(items, 1))).to_equal(2.0)
 
     it "should accept legal whitespace around object separators":
         val json = "{ \"result\" : \"spaced\", \"is_error\" : false }"

@@ -1,0 +1,20 @@
+# One example of dense_storage_file_negatives_spec.spl, moved here unchanged. A native program
+# stops when it reads a directory: doc/08_tracking/bug/native_file_read_of_directory_aborts_2026-12-30.md.
+# Move it back when the compiler pin has the fix.
+
+use std.spec.*
+use test.support.devhub_messenger_dense.*
+
+val truth = dense_truth()
+val good = truth_passphrase(truth)
+val _secret_ready = dense_set_secret(good)
+
+describe "source files that are not whole encrypted databases":
+    it "reports a missing file and a directory path as an I/O failure":
+        # @req REQ-MSGR-DENSE-FILE-004
+        step("Open a path that does not exist and a path that is a directory")
+        # @capture(protocol_json): storage-port error code for each unreadable path
+        val missing = port_verdict(dense_path("no_such_database.sqlcipher4"), "sqlcipher4", DENSE_REF)
+        val directory = port_verdict("test/fixtures/database/sqlcipher4", "sqlcipher4", DENSE_REF)
+        expect(verdict_code(missing)).to_equal("STORAGE_PORT_IO")
+        expect(verdict_code(directory)).to_equal("STORAGE_PORT_IO")

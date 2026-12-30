@@ -10,6 +10,7 @@ on:
       - 'scripts/check/check-fleet-netboot-qemu.shs'
       - 'scripts/check/fleet_lab/**'
       - '.github/workflows/fleet-boot.yml'
+      - 'scripts/ci/pins.shs'
   pull_request:
     paths: *fleet
   schedule:
@@ -32,10 +33,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Read the pinned compiler and library
+        run: sh scripts/ci/pins.shs
       - uses: actions/checkout@v4
         with:
           repository: ormastes/simple
-          ref: release/1.0.0
+          ref: ${{ env.SIMPLE_LIBRARY }}
           path: _simple_stdlib
           sparse-checkout: src/lib
           persist-credentials: false
@@ -55,9 +58,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq \
-            '[.[] | select(.tag_name | startswith("rc-1.0.0-rc.")) | select(any(.assets[].name; endswith("-linux-x86_64.spk")))][0].tag_name')
-          [ -n "$tag" ] && [ "$tag" != "null" ] || { echo "no matching simple rc release found" >&2; exit 1; }
+          tag=$SIMPLE_COMPILER_LINUX
           mkdir -p "$RUNNER_TEMP/rc" "$RUNNER_TEMP/sdk" build
           gh release download "$tag" -R ormastes/simple -D "$RUNNER_TEMP/rc" -p 'simple-bootstrap-*-linux-x86_64.spk' -p 'simple-bootstrap-*-linux-x86_64.spk.sha256'
           (cd "$RUNNER_TEMP/rc" && sha256sum -c ./*.sha256)

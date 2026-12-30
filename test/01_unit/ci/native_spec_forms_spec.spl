@@ -32,6 +32,8 @@ describe "a group without after_each":
 
     it "still is not":
         expect(cleaned).to_equal(3)
+        if cleaned == 3: return ()
+        fail("return () must end the example")
 
     slow_it "runs a slow example":
         expect(order).to_equal("1c2cc")

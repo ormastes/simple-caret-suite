@@ -5,14 +5,14 @@ name: Stop control
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
-    paths:
+    paths: &files
       - .github/workflows/stop-control.yml
       - scripts/native_specs.shs
       - scripts/ci/run_specs.shs
       - scripts/ci/spec_groups.shs
       - scripts/ci/pack_spirv_tables.shs
+      - scripts/ci/pins.shs
+      - scripts/ci/complete_library.shs
       - test/spec_areas.txt
       - src/app/llm_caret/a2ui/cs_session_store.spl
       - src/app/llm_caret/cs_*.spl
@@ -23,6 +23,9 @@ on:
       - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
       - test/03_system/app/llm_caret/feature/launchers_windows_spec.spl
       - bin/*.cmd
+  pull_request:
+    branches: [main]
+    paths: *files
   workflow_dispatch:
 
 permissions:
@@ -31,11 +34,6 @@ permissions:
 concurrency:
   group: stop-control-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  # The library of ormastes/simple, the same commit in ci.yml, stop-control.yml and in
-  # simple-ide. Move together with the release candidate.
-  SIMPLE_LIBRARY: da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
 
 jobs:
   stop-control:
@@ -54,6 +52,9 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Read the pinned compiler and library
+        run: sh scripts/ci/pins.shs
 
       - name: Checkout the Simple modules this repository imports
         uses: actions/checkout@v4

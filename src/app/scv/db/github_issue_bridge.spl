@@ -152,7 +152,10 @@ fn _db_issue_id(value: any, key: text) -> Result<text, text>:
     val field = _db_issue_field(value, key)?
     if json_get_type(field) != "number":
         return Err("GithubSchemaMismatch")
-    val number: f64 = field.1
+    # A native build misreads a float taken straight from an `any`; see
+    # doc/08_tracking/bug/native_float_from_any_tuple_is_misread_2026-12-30.md
+    val pair: (text, f64) = field
+    val number = pair.1
     if number < 1 or number > 9007199254740991:
         return Err("GithubUnsafeNumericIdentity")
     val integer = number as u64

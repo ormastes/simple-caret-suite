@@ -12,7 +12,7 @@ on:
         type: string
         default: ''
       simple_rc_tag:
-        description: 'Optional ormastes/simple RC tag (e.g. rc-1.0.0-rc.76); defaults to latest matching RC'
+        description: 'Optional ormastes/simple RC tag (e.g. rc-1.0.0-rc.76); defaults to scripts/ci/pins.shs, as in the tests'
         required: false
         type: string
         default: ''
@@ -45,16 +45,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read the pinned compiler and library
+        run: sh scripts/ci/pins.shs
+
       - name: Checkout Simple stdlib (sparse src/lib)
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
-          ref: release/1.0.0
+          ref: ${{ env.SIMPLE_LIBRARY }}
           path: _simple_stdlib
           fetch-depth: 1
           sparse-checkout: |
             src/lib
           persist-credentials: false
+
+      - name: Complete the library
+        run: sh scripts/ci/complete_library.shs
 
       - name: Resolve version and verify package manifests
         id: meta
@@ -129,7 +135,7 @@ jobs:
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
+          INPUT_RC_TAG: ${{ inputs.simple_rc_tag || env.SIMPLE_COMPILER_LINUX }}
         run: |
           set -eu
           sdk_dir="$RUNNER_TEMP/simple-sdk"
@@ -524,10 +530,17 @@ jobs:
             exe_ext: '.exe'
             asset_regex: '^simple-bootstrap-(?!.*-phase[1-4]-).*-(windows-x86_64|windows-x86_64-msvc|x86_64-pc-windows-(gnu|msvc))\.spk$'
     steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Read the pinned compiler and library
+        shell: bash
+        run: sh scripts/ci/pins.shs
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -539,7 +552,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
+          INPUT_RC_TAG: ${{ inputs.simple_rc_tag || (matrix.os_family == 'linux' && env.SIMPLE_COMPILER_LINUX) || (matrix.os_family == 'windows' && env.SIMPLE_COMPILER_WINDOWS) || env.SIMPLE_COMPILER_MACOS }}
           PLATFORM: ${{ matrix.platform }}
           ASSET_REGEX: ${{ matrix.asset_regex }}
         run: |
@@ -642,12 +655,12 @@ jobs:
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
           echo "rc_tag=$RC_TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout sources for the selected Simple RC
+      - name: Checkout the pinned Simple sources
         if: steps.sdk.outputs.skipped != 'true'
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
-          ref: refs/tags/${{ steps.sdk.outputs.rc_tag }}
+          ref: ${{ env.SIMPLE_LIBRARY }}
           path: _simple_stdlib
           fetch-depth: 1
           sparse-checkout: |
@@ -660,6 +673,11 @@ jobs:
             src/app/ui.render
             src/compiler/80.driver/scv
           persist-credentials: false
+
+      - name: Complete the library
+        if: steps.sdk.outputs.skipped != 'true'
+        shell: bash
+        run: sh scripts/ci/complete_library.shs
 
       - name: Compile check, attempt native entrypoint builds, and package when buildable
         id: native
