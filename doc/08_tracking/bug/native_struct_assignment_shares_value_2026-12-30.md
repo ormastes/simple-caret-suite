@@ -137,6 +137,6 @@ struct from `.unwrap()` (`val x = made().unwrap(); var w = x; w.id = ..`).
 - Group orchestrator-1 of the same run: `container_primary_attach_v1_spec`,
   `container_terminal_session_v1_spec`, `controller_container_dispatch_v2_spec`,
   `controller_parent_budget_spec` and `controller_workload_fence_spec` do the same.
-- `host_prepare_replay_spec` waits, likely for this: the copies are in its fixture, which is in ormastes/simple.
+- `host_prepare_replay_spec` runs in CI and may fail for this until the compiler is a later one: the copies are in its fixture, which is in ormastes/simple.
 
 ormastes/simple commit f31da591256 copies most of the forms. rc.87 does not contain it, rc.90 does.
