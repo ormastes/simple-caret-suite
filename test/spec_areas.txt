@@ -5,6 +5,9 @@
 #                and 20 GB of swap, 14.5 MB did not. So groups stay near 10 MB where
 #                they can; the specs in large_a, large_b, large_c and large_f import
 #                more than that alone.
+#   scv_merge    imports the HIR of the compiler, about 12 MB, which the other SCV specs
+#                do not. Together with 35 of those a group had 900 modules.
+#   provider_cli imports about 6 MB, twice as much as the other LLM Caret specs
 #   graphics     imports the shader tables of engine2d (backend_vulkan_*_spirv), which
 #                take the compiler more memory than all other modules
 #   browser      imports the browser engine
@@ -233,3 +236,10 @@ test/01_unit/app/llm_caret/pane_backend_spec.spl | windows
 test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl | windows
 test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl | windows
 test/03_system/app/llm_caret/feature/launchers_windows_spec.spl | windows
+test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl | scv_merge
+test/02_integration/app/scv_build_invalidation_spec.spl | scv_merge
+test/02_integration/app/scv_merge_validation_spec.spl | scv_merge
+test/02_integration/app/scv_hir_fingerprint_spec.spl | scv_merge
+test/03_system/app/scv/feature/scv_merge_spec.spl | scv_merge
+test/01_unit/app/llm_caret/provider_cli_interactive_neutral_exports_v1_spec.spl | provider_cli
+test/01_unit/app/llm_caret/provider_cli_container_probe_v1_spec.spl | provider_cli
