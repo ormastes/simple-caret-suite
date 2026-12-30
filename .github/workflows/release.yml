@@ -211,6 +211,7 @@ jobs:
           curl -fsSL "$RC_URL" -o "$cache_dir/$RC_SPK"
           curl -fsSL "$RC_SHA_URL" -o "$cache_dir/${RC_SPK}.sha256"
           (cd "$cache_dir" && sha256sum -c "${RC_SPK}.sha256")
+          sh scripts/ci/check_compiler.shs "$cache_dir/$RC_SPK" "$RC_TAG"
           tar -xzf "$cache_dir/$RC_SPK" -C "$sdk_dir" --strip-components=1
           simple_bin=$(find "$sdk_dir" -maxdepth 3 -type f -name 'simple' | head -n 1)
           [ -n "$simple_bin" ] && [ -x "$simple_bin" ] || { echo "ERROR: simple binary not found" >&2; exit 1; }
@@ -644,6 +645,7 @@ jobs:
           else
             (cd "$cache_dir" && shasum -a 256 -c "${RC_SPK}.sha256")
           fi
+          sh scripts/ci/check_compiler.shs "$cache_dir/$RC_SPK" "$RC_TAG"
           tar -xzf "$cache_dir/$RC_SPK" -C "$sdk_dir" --strip-components=1
           simple_bin=$(find "$sdk_dir" -maxdepth 3 -type f \( -name 'simple' -o -name 'simple.exe' \) | head -n 1)
           [ -n "$simple_bin" ] || { echo "ERROR: simple binary not found" >&2; exit 1; }

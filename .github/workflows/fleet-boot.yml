@@ -11,6 +11,7 @@ on:
       - 'scripts/check/fleet_lab/**'
       - '.github/workflows/fleet-boot.yml'
       - 'scripts/ci/pins.shs'
+      - 'scripts/ci/check_compiler.shs'
   pull_request:
     paths: *fleet
   schedule:
@@ -62,6 +63,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rc" "$RUNNER_TEMP/sdk" build
           gh release download "$tag" -R ormastes/simple -D "$RUNNER_TEMP/rc" -p 'simple-bootstrap-*-linux-x86_64.spk' -p 'simple-bootstrap-*-linux-x86_64.spk.sha256'
           (cd "$RUNNER_TEMP/rc" && sha256sum -c ./*.sha256)
+          sh scripts/ci/check_compiler.shs "$RUNNER_TEMP"/rc/*.spk "$tag"
           tar -xzf "$RUNNER_TEMP"/rc/*.spk -C "$RUNNER_TEMP/sdk" --strip-components=1
           simple=$(find "$RUNNER_TEMP/sdk" -maxdepth 3 -type f -name simple | head -n 1)
           "$simple" --version
