@@ -255,6 +255,19 @@ struct CaretServiceStateV1:
     auto_registry: WorkerAutoRegistryV1
     auto_launches: WorkerAutoLaunchStoreV1
 
+# A state with the default machine policy, no registry file, and an empty auto-registry and launch store.
+pub fn caret_service_state_new_v1(controller_id: text, dash: CsDashboard, uid_seq: i64,
+        dispatch: CaretControllerDispatchRegistryV1, worker_id: text,
+        direct_local_disabled: bool) -> CaretServiceStateV1:
+    CaretServiceStateV1(
+        dash: dash, uid_seq: uid_seq, dispatch: dispatch,
+        mux: pane_mux_registry_new_v1(), worker_id: worker_id,
+        direct_local_disabled: direct_local_disabled,
+        policy: default_server_machine_policy_v1(), registry_path: "",
+        auto_registry: worker_auto_registry_new_v1(
+            (if controller_id != "": controller_id else: "caret-orchestrator"), 1).unwrap(),
+        auto_launches: worker_auto_launch_store_new_v1())
+
 fn _caret_now_ms_v1() -> i64:
     val now_ms = sosix_time_now_unix_micros() / 1000
     if now_ms > 0: now_ms else: 1
@@ -510,18 +523,8 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
 
 fn _orch_caret_handle_request_v1(info: OrchestratorCaretServerInfoV1, dash: CsDashboard,
         req_source: text, uid_seq: i64) -> (CsDashboard, i64, bool, text):
-    val empty_auto_reg = worker_auto_registry_new_v1(
-        (if info.controller_id != "": info.controller_id else: "caret-orchestrator"), 1).unwrap()
-    val initial = CaretServiceStateV1(
-        dash: dash, uid_seq: uid_seq,
-        dispatch: caret_dispatch_registry_new_v1(false),
-        mux: pane_mux_registry_new_v1(),
-        worker_id: "local",
-        direct_local_disabled: false,
-        policy: default_server_machine_policy_v1(),
-        registry_path: "",
-        auto_registry: empty_auto_reg
-    )
+    val initial = caret_service_state_new_v1(info.controller_id, dash, uid_seq,
+        caret_dispatch_registry_new_v1(false), "local", false)
     val (next_state, stop_now, reply_text) = _orch_caret_handle_request_state_v1(info, initial, req_source)
     (next_state.dash, next_state.uid_seq, stop_now, reply_text)
 

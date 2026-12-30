@@ -74,15 +74,15 @@ use app.llm_caret.json_helpers.{
 }
 
 fn js(s: text) -> text:
-    var r = Q()
+    var r = _q()
     r = r + escape_json_text(s)
-    r = r + Q()
+    r = r + _q()
     r
 
 fn jp(key: text, val_str: text) -> text:
-    var r = Q()
+    var r = _q()
     r = r + key
-    r = r + Q()
+    r = r + _q()
     r = r + ":"
     r = r + val_str
     r

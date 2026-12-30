@@ -13,7 +13,7 @@ impl InProcessTransport:
         me.peerIndex = peerIndex
 
     me start() -> ():
-        pass
+        ()
 
     me sendTo(peer: InProcessTransport, message: text) -> bool:
         if me.closed:

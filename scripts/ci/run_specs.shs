@@ -1,0 +1,181 @@
+#!/bin/sh
+# Builds specs with the released compiler and runs them (see native_specs.shs).
+# Needs $SIMPLE_BIN and a checkout of ormastes/simple in _simple_stdlib, and of
+# ormastes/simple-os in _simple_os for specs that use smux.
+#
+# usage: sh scripts/ci/run_specs.shs <group>       a group of spec_groups.shs
+#        sh scripts/ci/run_specs.shs <spec>        that spec alone
+#        sh scripts/ci/run_specs.shs --prove-red   one wrong expectation must fail
+#        sh scripts/ci/run_specs.shs --convert     converts every group, builds nothing
+# $BUILD_SECONDS limits the build (default 14400).
+set -eu
+group=$1
+wrong=build/wrong_spec.spl
+mkdir -p build
+# Before the copies below, which bring specs of ormastes/simple.
+case $group in
+    --prove-red)
+        spec=test/01_unit/app/cli/caret_command_route_spec.spl
+        right='"return run_messaging_cli(raw_args)"'
+        line=$(grep -nF "$right" "$spec" | cut -d: -f1)
+        sed "s/$right/\"no such line\"/" "$spec" > "$wrong"
+        specs=$wrong ;;
+    --convert)
+        specs=$(sh scripts/ci/spec_groups.shs | tr -d '[]"' | tr ',' ' ')
+        for name in $specs windows; do sh scripts/ci/spec_groups.shs "$name" > "build/specs-of-$name"; done ;;
+    *_spec.spl) specs=$group ;;
+    *) specs=$(sh scripts/ci/spec_groups.shs "$group") ;;
+esac
+export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+# These load the shader tables, which the compiler cannot take as they are.
+case $group in browser-* | graphics-* | windows) sh scripts/ci/pack_spirv_tables.shs _simple_stdlib build/decode.spl ;; esac
+# The modules this repository imports but does not hold. Nothing here is replaced.
+for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/compiler _simple_stdlib/src/plugins _simple_stdlib/src/os/smf _simple_os/apps/smux; do
+    case $from in
+        _simple_os/*) to=src/os/apps/smux ;;
+        *) to=${from#_simple_stdlib/} ;;
+    esac
+    [ -d "$from" ] && [ ! -e "$to" ] || continue
+    mkdir -p "$(dirname "$to")"
+    cp -RL "$from" "$to"
+done
+# Files that specs read or import, added to the folders of this repository.
+(cd _simple_stdlib && find test scripts config -type f 2>/dev/null) | while IFS= read -r file; do
+    [ -e "$file" ] || { mkdir -p "$(dirname "$file")"; cp -p "_simple_stdlib/$file" "$file"; }
+done
+# The runtime with the TLS client and the host services. `simple compile` has no
+# option for it, only this variable; `native-build` has, but takes several times
+# as long. Linux only: Windows has no TLS in it.
+if [ "$(uname -s)" = Linux ]; then
+    # The compiler links OpenSSL only if it finds the headers here.
+    [ -f /usr/include/openssl/ssl.h ] || { echo "ERROR: install libssl-dev" >&2; exit 2; }
+    export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
+else
+    # With src/lib here, the compiler takes this folder for a checkout of itself and
+    # on Windows does not look for the C runtime it brings along.
+    SIMPLE_ASSET_ROOT=$(cd "$(dirname "$SIMPLE_BIN")/.." && { pwd -W 2>/dev/null || pwd; })
+    [ -f "$SIMPLE_ASSET_ROOT/src/runtime/runtime.c" ] || { echo "ERROR: no C runtime in $SIMPLE_ASSET_ROOT" >&2; exit 2; }
+    export SIMPLE_ASSET_ROOT
+fi
+out=test/helpers/native_specs
+# A spec that cannot be converted fails here, not after hours of building.
+if [ "$group" = --convert ]; then
+    bad=0
+    for name in $specs windows; do
+        sh scripts/native_specs.shs "$out" $(cat "build/specs-of-$name") || { echo "::error::$name cannot be converted"; bad=1; }
+        rm -rf "$out"
+    done
+    exit "$bad"
+fi
+
+compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1; }
+
+build() { # <source file> <program>
+    rc=0; compile "$1" "$2" || rc=$?
+    # rc.89 can read a freed record of a module without code and crash (ormastes/simple:
+    # stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22, fixed by
+    # 034129badcf). Remove this with the first compiler that has the fix.
+    if [ "$rc" -eq 139 ]; then
+        tail -n 3 "$2.log"
+        echo "::warning::$1: the compiler crashed (exit 139), second attempt" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        rc=0; compile "$1" "$2" || rc=$?
+    fi
+    [ "$rc" -ne 0 ] || {
+        if [ -r /proc/self/cgroup ]; then
+            (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
+        fi
+        return
+    }
+    echo "::error::$1 does not build for $group (exit $rc)"
+    if [ -r /proc/self/cgroup ] && grep -qs '^oom_kill [1-9]' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events"; then
+        echo "::error::the compiler needed more memory than the limit in ci.yml: make the group $group smaller"
+    fi
+    # Each error once, without the snapshot folder and the prefix that differ.
+    (grep -E 'rror' "$2.log" || true) | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
+        sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100 || true
+    tail -n 5 "$2.log"
+    exit 1
+}
+
+# These specs start src/app/<app>/main.spl. It is built once: bin/simple stands in
+# for the compiler and starts the program for `run <that file>`, nothing else.
+case $group in with_*)
+    app=${group#with_}; app=${app%-*}
+    # Not build/scv: the compiler keeps its snapshots there.
+    build "src/app/$app/main.spl" "build/app-$app"
+    [ ! -e bin/simple ] || { echo "ERROR: bin/simple exists" >&2; exit 2; }
+    cat > bin/simple <<SH
+#!/bin/sh
+case "\$1 \$2" in
+    "run src/app/$app/main.spl" | "run $PWD/src/app/$app/main.spl") shift 2; exec "$PWD/build/app-$app" "\$@" ;;
+esac
+echo "bin/simple of CI only runs src/app/$app/main.spl, not: \$*" >&2
+exit 2
+SH
+    chmod +x bin/simple
+    if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"; fi ;;
+esac
+
+if [ -f build/decode.spl ]; then
+    build build/decode.spl build/decode
+    [ "$(./build/decode | tr -d '\r')" = decoded ] || { echo "::error::native code does not decode the packed shader tables"; exit 1; }
+fi
+sh scripts/native_specs.shs "$out" $specs
+build "$out/main.spl" build/specs
+[ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
+
+number=0; passed=0; skipped=0; all_skipped=""; bad=""
+for spec in $specs; do
+    number=$((number + 1)); rc=0
+    # A spec that starts Simple source would build it at each start and time out.
+    env -u SIMPLE_ASSET_ROOT -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB NATIVE_SPEC=$number \
+        timeout 900 ./build/specs > build/spec.out 2>&1 || rc=$?
+    cat build/spec.out
+    tr -d '\r' < build/spec.out > build/spec.out.lf
+    # Counted in the spec. The exit code alone would let a program that stops early pass.
+    n=$(grep -cE '^ +(it|slow_it)[ (]' "$spec")
+    last_verdict=$(grep '^NATIVE SPECS:' build/spec.out.lf | tail -n 1 || true)
+    verdict_ok=0
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$last_verdict" | grep -qE '^NATIVE SPECS: expected=[0-9]+ examples=[0-9]+ skipped=[0-9]+ checks=[0-9]+ failed=[0-9]+$'; then
+        v_expected=""; v_examples=""; v_skipped=""; v_checks=""; v_failed=""
+        for tok in $last_verdict; do
+            case $tok in
+                expected=*) v_expected=${tok#expected=} ;;
+                examples=*) v_examples=${tok#examples=} ;;
+                skipped=*)  v_skipped=${tok#skipped=} ;;
+                checks=*)   v_checks=${tok#checks=} ;;
+                failed=*)   v_failed=${tok#failed=} ;;
+            esac
+        done
+        # native_specs.shs emits checks={checks - skipped} (non-skipped checks).
+        # Reject silent zero-check specs, but allow honestly skipped specs (skipped > 0).
+        if [ "$v_expected" -eq "$n" ] && [ "$v_examples" -eq "$n" ] && [ "$v_failed" -eq 0 ] &&
+            { [ "$v_examples" -eq 0 ] || [ "$v_checks" -gt 0 ] || [ "$v_skipped" -gt 0 ]; }; then
+            verdict_ok=1
+        fi
+    fi
+    if [ "$verdict_ok" -eq 1 ]; then
+        spec_passed=$((v_examples - v_skipped))
+        if [ "$spec_passed" -le 0 ] && [ "$v_examples" -gt 0 ]; then
+            spec_passed=0
+            all_skipped="$all_skipped
+SKIPPED SPEC (all skipped): $spec ($v_skipped skipped, $v_checks checks)"
+            echo "::warning::all skipped: $spec ($v_skipped skipped, $v_checks checks)"
+        fi
+        passed=$((passed + spec_passed))
+        skipped=$((skipped + v_skipped))
+    else
+        bad="$bad
+FAILED SPEC $spec: exit $rc, ${last_verdict:-no verdict}"
+    fi
+done
+if [ "$group" = --prove-red ]; then
+    [ "$rc" -eq 1 ] || { echo "::error::the wrong expectation ended with $rc, not 1"; exit 1; }
+    grep -Fx "FAILED $wrong:$line" build/spec.out.lf
+    grep -E "^NATIVE SPECS: expected=$n examples=$n .* failed=1\$" build/spec.out.lf
+    [ -n "$bad" ] || { echo "::error::a wrong expectation was not reported"; exit 1; }
+    rm -r "$out"
+    exit 0
+fi
+echo "$group: $number specs, $passed examples passed, $skipped skipped$all_skipped$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+[ -z "$bad" ] || { echo "::error::specs of $group fail"; exit 1; }

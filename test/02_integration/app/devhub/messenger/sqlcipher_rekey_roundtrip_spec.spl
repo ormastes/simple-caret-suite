@@ -219,7 +219,7 @@ describe "reopen: the production storage port reads the new file with the new ke
         step("Open the new file through the storage port under the new passphrase")
         # @capture(statistics): page_size, page_count and text_encoding of the reopened view
         expect(rk_view == nil).to_equal(false)
-        val view = rk_view.?
+        val view = rk_view.unwrap()
         expect(view.page_size).to_equal(tn(truth, "page_size"))
         expect(view.page_count).to_equal(tn(truth, "page_count"))
 

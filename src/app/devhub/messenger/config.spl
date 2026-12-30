@@ -523,7 +523,7 @@ fn _build_target(name: text, entries: [(text, text, text)]) -> (MessengerTarget,
     if is_db_source and schema.is_none():
         problems = problems + ["target '{name}': a database read source requires a messenger.{name}.schema identifier block (§7.4)"]
     if schema.is_some() and schema_profile_name != "":
-        val built_profile = schema.?
+        val built_profile = schema.unwrap()
         if built_profile.profile_id != schema_profile_name:
             problems = problems + ["target '{name}': schema_profile '{schema_profile_name}' does not match schema block profile_id '{built_profile.profile_id}'"]
 

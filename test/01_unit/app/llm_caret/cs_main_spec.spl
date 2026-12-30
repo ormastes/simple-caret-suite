@@ -35,7 +35,7 @@ only be tested by hand.
 
 use std.spec
 use app.llm_caret.tui_io.{CaretIo, CaretTerminalResult, caret_terminal_ok}
-use app.llm_caret.cs_main.{cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION,
+use app.llm_caret.cs_main.{_cs_mouse_select, cs_live_input_supported, cs_run, cs_session_from_args, cs_effective_size, CS_DEFAULT_SESSION,
     cs_wants_help, cs_cli_help_text, cs_native_keys_via}
 use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_handle_command, cs_roster_indices,
     cs_frame_rows, cs_fit, cs_header_buttons, cs_header_status_w, cs_agent_area}

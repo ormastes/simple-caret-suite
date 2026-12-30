@@ -76,7 +76,7 @@ describe "no write surface":
         val _registered = messenger_register_sqlcipher4_adapter()
         val port = messenger_load_adapter("sqlcipher4_database")
         expect(port == nil).to_equal(false)
-        val live = port.?
+        val live = port.unwrap()
         expect(live.read_only).to_equal(true)
         expect(live.capabilities.join(",")).to_equal("list_rooms,list_members,history,fetch_message")
         expect(live.unavailable_reason).to_equal("")
@@ -87,7 +87,7 @@ describe "no write surface":
         # @capture(statistics): status and exit code of each write-shaped dispatch
         messenger_reset_adapters()
         val _registered = messenger_register_sqlcipher4_adapter()
-        val live = messenger_load_adapter("sqlcipher4_database").?
+        val live = messenger_load_adapter("sqlcipher4_database").unwrap()
         val target = dense_target_with(dense_path(DENSE_BASE), DENSE_REF, true)
         val ops: [text] = ["send", "write", "insert", "update", "delete", "rekey", "exec"]
         var seen = ""

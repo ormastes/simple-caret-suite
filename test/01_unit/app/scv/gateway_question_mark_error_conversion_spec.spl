@@ -3,7 +3,7 @@ use app.scv.gateway_publish_config_v2.{scv_gateway_publish_config_parse_v2}
 use app.scv.gateway_publish_service_v2.{scv_gateway_publish_handle_v2}
 use app.scv.gateway_github_v1.{
     ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1
-}
+, ScvGithubReadPolicyV1, ScvGithubReadRequestV1}
 use std.common.encoding.external_text.{bytes_to_text_checked, CodecErrorKind}
 use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpStatus, HttpMethod}
 use std.nogc_sync_mut.io.file_ops.{file_read_text}
@@ -39,8 +39,8 @@ describe "SCV gateway v2 and Caret remote pane error conversions":
         val tok = "abcdefghijklmnopqrstuvwxyz012345"
         val bad_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
             headers: [("Authorization", "Bearer " + tok), ("Content-Type", "application/sdn")],
-            body: "version: [unclosed")
-        val stub_read = \_p, rreq:
+            body: "version: [unclosed", version: "", remote_addr: "")
+        val stub_read = fn(_p: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             Ok(ScvGithubReadResultV1(repository_id: "repo-42",
                 github_repository_id: "4242", kind: ScvGithubReadKindV1.Ref,
                 selector: rreq.selector, oid: "1".repeat(40), tree_oid: "",

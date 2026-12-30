@@ -9,7 +9,7 @@ use app.llm_caret.retry.{
     default_retry_policy, is_retryable_status, should_retry,
     backoff_delay_ms, effective_delay_ms, with_retry
 }
-use app.io.mod.{rt_sleep_ms}
+use std.nogc_sync_mut.io.thread.{thread_sleep_ms}
 
 fn _test_policy() -> RetryPolicy:
     RetryPolicy(
@@ -19,7 +19,7 @@ fn _test_policy() -> RetryPolicy:
         timeout_ms: 600000
     )
 
-# with_retry actually sleeps between attempts (rt_sleep_ms), so integration
+# with_retry actually sleeps between attempts (thread_sleep_ms), so integration
 # tests use a policy with tiny delays to keep the suite fast. The delay
 # math itself is covered precisely by the backoff_delay_ms/effective_delay_ms
 # tests above, which use _test_policy's production-realistic values.
@@ -230,7 +230,7 @@ describe "with_retry":
             timeout_ms: 1
         )
         val outcome = with_retry(p, \attempt:
-                rt_sleep_ms(5)
+                thread_sleep_ms(5)
                 (200, "late success", "", 0)
         )
         expect(outcome.status).to_equal(200)

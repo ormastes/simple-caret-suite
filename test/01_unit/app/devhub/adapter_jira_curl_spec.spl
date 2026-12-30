@@ -38,17 +38,18 @@ describe "Jira curl adapter":
                 email: "alice@example.com",
                 api_token: "tok-123",
                 curl_path: "curl",
+                deployment: "", auth_scheme: "", gateway_url: "", headers: [],
             )
             val header = client.auth_header()
             expect(header.starts_with("Basic ")).to_equal(true)
             expect(header).to_equal("Basic YWxpY2VAZXhhbXBsZS5jb206dG9rLTEyMw==")
 
         it "returns empty string when email is missing":
-            val client = JiraClient(base_url: "https://x", email: "", api_token: "tok", curl_path: "curl")
+            val client = JiraClient(base_url: "https://x", email: "", api_token: "tok", curl_path: "curl", deployment: "", auth_scheme: "", gateway_url: "", headers: [])
             expect(client.auth_header()).to_equal("")
 
         it "returns empty string when token is missing":
-            val client = JiraClient(base_url: "https://x", email: "a@b", api_token: "", curl_path: "curl")
+            val client = JiraClient(base_url: "https://x", email: "a@b", api_token: "", curl_path: "curl", deployment: "", auth_scheme: "", gateway_url: "", headers: [])
             expect(client.auth_header()).to_equal("")
 
     context "argv builders":

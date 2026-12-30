@@ -7,7 +7,6 @@ use std.common.crypto.sha256.sha256_text
 use std.nogc_sync_mut.io.tcp.{TcpListener}
 use std.sosix.time.{sosix_time_now_monotonic_ms}
 use app.llm_caret.cs_dashboard.{cs_dashboard_new}
-use app.orchestrator.caret_pane_mux_v1.{pane_mux_registry_new_v1}
 use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1}
 use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
 use app.orchestrator.caret_worker_dispatch_v1.{
@@ -15,7 +14,7 @@ use app.orchestrator.caret_worker_dispatch_v1.{
     caret_registry_register_worker_v1, caret_worker_rpc_encode_request_v1,
     caret_launch_plan_finalize_v1, caret_launch_plan_encode_v1}
 use app.orchestrator.caret_session_service_v1.{
-    CaretServiceStateV1, _orch_caret_handle_request_state_v1}
+    caret_service_state_new_v1, _orch_caret_handle_request_state_v1}
 
 fn _silent_worker(addr: text) -> CaretWorkerInventoryRecordV1:
     CaretWorkerInventoryRecordV1(
@@ -43,9 +42,7 @@ describe "caret-serve launch-plan probe deadline":
             controller_id: "ctrl-a", state_root: "/tmp/caret-deadline-unit", listen_addr: "127.0.0.1:49141",
             token: "tok-ctrl", pid: 1, session: "caret-deadline-unit", server_name: "local-caret", context_name: "test-ctx")
         val reg = caret_registry_register_worker_v1(caret_dispatch_registry_new_v1(true), _silent_worker(listener.local_addr().unwrap()))
-        val st = CaretServiceStateV1(
-            dash: cs_dashboard_new("caret-deadline-unit"), uid_seq: 0, dispatch: reg, mux: pane_mux_registry_new_v1(),
-            worker_id: "local", direct_local_disabled: true)
+        val st = caret_service_state_new_v1("", cs_dashboard_new("caret-deadline-unit"), 0, reg, "local", true)
         val req = caret_worker_rpc_encode_request_v1("tok-ctrl", "ctrl-a", "launch-plan", "", [caret_launch_plan_encode_v1(_plan())])
         val t0 = sosix_time_now_monotonic_ms()
         val (next, _stop, reply) = _orch_caret_handle_request_state_v1(info, st, req)

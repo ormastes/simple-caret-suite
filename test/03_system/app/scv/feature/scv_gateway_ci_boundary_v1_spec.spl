@@ -15,7 +15,7 @@ use app.scv.db.git_candidate.{DbGitCandidateFile, DbGitCandidateRequest,
     db_git_candidate_prepare, db_git_candidate_commit_bytes, db_git_candidate_cleanup}
 use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
 use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
-    ScvGithubReadKindV1, ScvGithubReadResultV1, ScvGithubVerificationV1}
+    ScvGithubReadKindV1, ScvGithubReadRequestV1, ScvGithubReadResultV1, ScvGithubVerificationV1}
 use app.scv.gateway_github_publish_v2.{ScvGatewayGithubPublishPolicyV2,
     ScvGatewayGithubPublishRequestV2, scv_gateway_github_publish_prepare_v2}
 use app.scv.gateway_github_topic_v1.{ScvGatewayGithubTopicPortV1,
@@ -144,8 +144,8 @@ fn _ci_sys_stub_exec(exit_code: i64) -> ScvCiCheckExecutorV1:
             output_sha256: sha256_text("{stage}:{exit_code}"), timed_out: false))
     )
 
-fn _ci_sys_bare_read(remote: text):
-    \pol, rreq:
+fn _ci_sys_bare_read(remote: text) -> fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
+    fn(pol: ScvGithubReadPolicyV1, rreq: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
         val (out, _err, code) = process_run_bounded("git",
             ["--no-replace-objects", "-C", remote, "rev-parse", "--verify", rreq.selector], 30000, 65536)
         if code != 0: return Err("ref_missing")
@@ -233,10 +233,10 @@ describe "SCV CI boundary end-to-end (Sky Dive §5 / G03-G07)":
             fx.request, prepared.content_sha256).unwrap()
         val pub_body = scv_gateway_publish_request_encode_v2("publish",
             fx.request, prepared.content_sha256).unwrap()
-        val enq_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val enq_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/sdn")],
             body: enq_body)
-        val pub_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "",
+        val pub_http = HttpRequest(method: HttpMethod.Post, path: "/scv/v2/publish", query: "", version: "", remote_addr: "",
             headers: [("Authorization", "Bearer " + fx.token), ("Content-Type", "application/sdn")],
             body: pub_body)
         val forbidden_read = \p, r: Err("must not call provider")

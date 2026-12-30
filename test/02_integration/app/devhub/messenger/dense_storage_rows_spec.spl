@@ -55,7 +55,7 @@ describe "geometry and page structure":
         step("Open the dense database once and read the view geometry")
         # @capture(statistics): page_size, page_count, reserved_bytes and text_encoding of the dn_view view
         expect(dn_view == nil).to_equal(false)
-        val view = dn_view.?
+        val view = dn_view.unwrap()
         expect(view.page_size).to_equal(tn(truth, "page_size"))
         expect(view.page_count).to_equal(tn(truth, "page_count"))
         expect(view.reserved_bytes).to_equal(tn(truth, "reserved_bytes"))
@@ -66,7 +66,7 @@ describe "geometry and page structure":
         # @req REQ-MSGR-DENSE-ROWS-002
         step("Compare the first byte of every decrypted page with the generator's page kinds")
         # @capture(bit_table): first byte of each of the nine decrypted pages against the ground truth
-        val view = dn_view.?
+        val view = dn_view.unwrap()
         val pages = tn(truth, "page_count")
         var seen = ""
         var checked = 0
@@ -121,7 +121,7 @@ describe "adverse reads on the dn_view view":
         # @req REQ-MSGR-DENSE-ROWS-007
         step("Read a table name absent from the schema")
         # @capture(protocol_json): storage-dn_port error code for the unknown table
-        val view = dn_view.?
+        val view = dn_view.unwrap()
         val code = match dn_port.read_table(dn_view.?, "no_such_table"):
             case Ok(rows): "OK:{rows.len()}"
             case Err(problem): problem.code()

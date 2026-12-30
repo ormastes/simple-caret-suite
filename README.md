@@ -59,15 +59,39 @@ src/app/    llm_caret, scv, orchestrator, devhub, dev_server
 packages/   per-component package manifests
 bin/        launchers
 config/     container and interface configs, examples
-test/       unit, integration, system and smoke specs
+test/       unit, integration, system and smoke specs, and specs_not_in_ci.txt
 tests/      standalone suite check
 doc/        research, plans, specs
 ```
 
 ## Testing
 
+The released compiler has no `test` command and does not build `std.spec`.
+`scripts/native_specs.shs` therefore turns specs into plain modules: each `it`
+becomes a function and each matcher the comparison it stands for. An assertion
+it does not know stops the conversion. CI builds the result with the released
+compiler and runs it.
+
+- A green CI does not mean that every spec ran. `test/specs_not_in_ci.txt` lists
+  the others with the reason, and CI prints how many each kind has. Every spec
+  that is not listed runs.
+- Some specs start a Simple program from source. The released compiler can do that
+  (`simple run file.spl`), but it compiles every imported module again at each
+  start: over 10 minutes for `src/app/scv/main.spl`. CI therefore builds the SCV
+  and DevHub programs once and gives them to the specs that start them. Specs
+  that start any other program are listed as not run.
+- A job needs exit code 0 and a verdict line that counts every example. CI also
+  builds one spec with a wrong expectation and requires it to fail.
+- The specs of the stop control run on Windows, in their own workflow because
+  their build takes hours. All others run on Linux.
+- An example that calls `pending` or `skip` is printed as `SKIPPED` and counted
+  separately, not as a pass.
+
+With a Simple build that has the `test` command (the interpreter from an
+[ormastes/simple](https://github.com/ormastes/simple) checkout), one spec runs with:
+
 ```bash
-simple test test/01_unit
+simple test test/01_unit/app/dev_server/policy_and_swa_host_spec.spl
 ```
 
 ## Screenshots

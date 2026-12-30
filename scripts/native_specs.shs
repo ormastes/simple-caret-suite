@@ -1,0 +1,420 @@
+#!/bin/sh
+# Turns specs into plain modules and writes one program that runs them all.
+#
+# The released compiler has no `test` command, and std.spec does not build
+# natively. So each `it` becomes a function behind an `if`, and each matcher the
+# comparison it stands for. Anything this script does not know stops the
+# conversion: no assertion is ever left out.
+#
+# Give it a new directory under test/helpers/: only below test/ may a module use
+# the private functions a spec tests, and compilers newer than rc.87 leave other
+# modules below test/ out of a native build.
+#
+# The modules specs use from test/support, test/fixtures and test/helpers are
+# therefore taken along, below shared/ in that directory.
+#
+# The program runs the spec whose number is in $NATIVE_SPEC. Each gets its own
+# process, so one that aborts does not hide the others.
+#
+# usage: sh scripts/native_specs.shs <new directory> <spec>...
+#        sh scripts/native_specs.shs --check <spec>...   only say what converts
+set -eu
+LC_ALL=C; export LC_ALL
+
+convert() { # <module prefix> <run function> <spec>
+    awk -v prefix="$1" -v run="$2" -v file="$3" '
+    # Index of the bracket that closes the one at `at`, 0 if none.
+    function closing(s, at,    i, c, depth, quote) {
+        for (i = at; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (quote != "") { if (c == "\\" && quote == "\"") i++; else if (c == quote) quote = "" }
+            else if (c == "\"" || c == "\047") quote = c
+            else if (c == "(" || c == "[" || c == "{") depth++
+            else if (c == ")" || c == "]" || c == "}") { depth--; if (depth == 0) return i }
+        }
+        return 0
+    }
+    function balanced(s) { return closing("(" s ")", 1) == length(s) + 2 }
+    # Index of the first character of `set` outside quotes and brackets, 0 if none.
+    function bare(s, set,    i, c, depth, quote) {
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (quote != "") { if (c == "\\" && quote == "\"") i++; else if (c == quote) quote = "" }
+            else if (index(set, c) && depth == 0) return i
+            else if (c == "\"" || c == "\047") quote = c
+            else if (set != "#" && (c == "(" || c == "[" || c == "{")) depth++
+            else if (set != "#" && (c == ")" || c == "]" || c == "}")) depth--
+        }
+        return 0
+    }
+    # Sets `word` and returns the index of the first assertion outside quotes.
+    function assertion(s,    i, c, quote, rest, before) {
+        if (s !~ /(expect|assert|fail|check|pending|skip|prevent)/) return 0
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (quote != "") { if (c == "\\" && quote == "\"") i++; else if (c == quote) quote = ""; before = c; continue }
+            if (c == "#") return 0
+            if (c == "\"" || c == "\047") quote = c
+            else if (index("eafcps", c) && before !~ /[A-Za-z0-9_.]/) {
+                rest = substr(s, i)
+                if (match(rest, /^[a-z_]+\(/)) {
+                    word = substr(rest, 1, RLENGTH - 1)
+                    if ((word in known) && !(word in own)) return i
+                    if (word ~ /^assert/ && !(word in own)) stop("unknown assertion " word)
+                } else if (match(rest, /^[a-z_]+ +[^ :=,)]/) && substr(s, 1, i - 1) ~ /(^|:) *$/) {
+                    word = rest; sub(/ .*/, "", word)
+                    if ((word in known) && !(word in own)) { spaced = 1; return i }
+                }
+            }
+            before = c
+        }
+        return 0
+    }
+    function stop(why) { print "ERROR: " file ":" n ": " why > "/dev/stderr"; bad = 1; exit 2 }
+    function arguments(s, args,    count, at) {
+        count = 0
+        while ((at = bare(s, ",")) > 0) { args[++count] = substr(s, 1, at - 1); s = substr(s, at + 1) }
+        if (s !~ /^ *$/) args[++count] = s
+        return count
+    }
+    # The comparison a matcher stands for.
+    function comparison(value, m, wanted) {
+        if (m ~ /^(to_equal|to_be|to_not_equal)$/) {
+            # `x.? == false` is not a comparison of truth values, `not` is.
+            if (m != "to_not_equal" && value ~ /\.\? *$/ && wanted ~ /^ *(true|false) *$/) return (wanted ~ /true/ ? "not " : "") "(not (" value "))"
+            if (wanted ~ /^ *(nil|None) *$/) return "(" value ")." (m == "to_not_equal" ? "is_some()" : "is_none()")
+            return "(" value ") " (m == "to_not_equal" ? "!=" : "==") " (" wanted ")"
+        }
+        if (m == "to_contain") return "(" value ").contains(" wanted ")"
+        if (m == "to_not_contain" || m == "not_to_contain") return "not (" value ").contains(" wanted ")"
+        if (m == "to_start_with") return "(" value ").starts_with(" wanted ")"
+        if (m == "to_end_with") return "(" value ").ends_with(" wanted ")"
+        if (m == "to_be_greater_than") return "(" value ") > (" wanted ")"
+        if (m == "to_be_less_than") return "(" value ") < (" wanted ")"
+        if (wanted !~ /^ *$/) stop("unknown matcher " m)
+        if (m == "to_be_nil") return "(" value ").is_none()"
+        if (m == "to_be_true") return "(" value ") == true"
+        if (m == "to_be_false") return "(" value ") == false"
+        stop("unknown matcher " m)
+    }
+    function converted(s,    out, at, a, b, value, rest, m, test, count, args, place) {
+        out = ""; place = "\"" file ":" n "\""
+        while ((at = assertion(s)) > 0) {
+            if (spaced) {
+                # `expect <condition>` to the end of the line.
+                spaced = 0
+                if (word != "expect" && word != "assert") stop(word " without parentheses")
+                value = substr(s, at + length(word) + 1); rest = ""
+                if ((a = bare(value, "#")) > 0) { rest = "  " substr(value, a); value = substr(value, 1, a - 1) }
+                if (value ~ /[^a-z_]to_[a-z_]+/ || value ~ /( and| or|not|[-+*,=<>(\[{:]) *$/ || !balanced(value)) stop("unknown form of " word)
+                sub(/ +$/, "", value)
+                return out substr(s, 1, at - 1) "native_check(" value ", " place ")" rest
+            }
+            a = closing(s, at + length(word))
+            while (!a || (word == "expect" && substr(s, a + 1) ~ /^ *$/ && line[n + 1] ~ /^ *\.[a-z]/) || (word == "expect" && match(substr(s, a + 1), /^\.[a-z_]+\(/) && !closing(substr(s, a + 1), RLENGTH))) {
+                if (n >= last) stop("open assertion")
+                if (s ~ /"""/ || line[n + 1] ~ /"""/) stop("multi-line text in an assertion")
+                if (bare(s, "#")) stop("comment inside an assertion")
+                n++; m = line[n]; sub(/^ +/, "", m); sub(/ +$/, "", s)
+                s = s (m ~ /^\./ ? "" : " ") m
+                a = closing(s, at + length(word))
+            }
+            value = substr(s, at + length(word) + 1, a - at - length(word) - 1)
+            rest = substr(s, a + 1)
+            count = arguments(value, args)
+            if (word == "pending" || word == "skip") {
+                if (count < 1) stop(word " without a reason")
+                test = "native_skip(" args[count] ")"
+            } else if (word == "fail") {
+                if (count != 1) stop("fail with " count " arguments")
+                test = "native_fail(" value ", " place ")"
+            } else {
+                if (substr(s, 1, at - 1) !~ /(^|:) *$/) stop("assertion inside an expression")
+                if (word == "expect" && match(rest, /^\.[a-z_]+\(/)) {
+                    m = substr(rest, 2, RLENGTH - 2)
+                    b = closing(rest, RLENGTH)
+                    test = comparison(value, m, substr(rest, RLENGTH + 1, b - RLENGTH - 1))
+                    rest = substr(rest, b + 1)
+                }
+                else if (word == "expect" || word == "check") { if (count != 1) stop(word " with " count " arguments"); test = value }
+                else if (word == "expect_not") test = "not (" value ")"
+                else if (word == "assert" || word == "assert_true" || word == "check_msg") test = args[1]
+                else if (word == "assert_false") test = "not (" args[1] ")"
+                else if (word == "prevent") { if (count != 2) stop("prevent with " count " arguments"); test = "(" args[1] ").call_count() == 0" }
+                else {
+                    if (count < 2) stop(word " with " count " arguments")
+                    if (word == "assert_equal" || word == "assert_eq") test = comparison(args[1], "to_equal", args[2])
+                    else if (word == "assert_not_equal" || word == "assert_ne") test = comparison(args[1], "to_not_equal", args[2])
+                    else test = comparison(args[1], "to_contain", args[2])
+                }
+                if (rest !~ /^ *(#.*)?$/ && rest !~ /^ +else:/ && rest !~ /^\)+ *$/) stop("text after an assertion: " rest)
+                test = "native_check(" test ", " place ")"
+            }
+            out = out substr(s, 1, at - 1) test
+            s = rest
+        }
+        return out s
+    }
+    function indent(s) { match(s, /^ */); return RLENGTH }
+    BEGIN {
+        split("expect expect_not assert assert_true assert_false assert_equal assert_eq assert_not_equal assert_ne assert_contains fail check check_msg pending skip prevent", words, " ")
+        for (i in words) known[words[i]] = 1
+    }
+    {
+        sub(/\r$/, "")
+        # Examples inside `fn main()` are moved to the top level.
+        if (/^fn main\(\)( -> \(\))?: *$/) { in_main = 1; $0 = "" }
+        else if (in_main && /^[^ ]/) in_main = 0
+        else if (in_main) {
+            sub(/^    /, "")
+            if (/^return \(\) *$/) $0 = ""
+            if (/"""/ || (/^[^ #]/ && !/^(describe|\) *$)/)) { n = NR; stop("fn main with more than examples") }
+        }
+        # std.spec runs slow examples too, unless a filter leaves them out.
+        sub(/^ +slow_it /, substr($0, 1, indent($0)) "it "); sub(/^ +slow_it\(/, substr($0, 1, indent($0)) "it(")
+        # `it("name", fn():` ... `)` is the same block as `it "name":`.
+        if (match($0, /^ *(describe|context|it)\(".*", fn\(\)( -> \(\))?: *$/)) {
+            depth = indent($0); wrapped[depth] = 1
+            sub(/\("/, " \""); sub(/, fn\(\)( -> \(\))?: *$/, ":")
+        } else if ($0 ~ /^ *\) *$/ && (indent($0) in wrapped)) { delete wrapped[indent($0)]; $0 = "" }
+        else if ($0 ~ /^ *(describe|context|it) "[^"]*": +#/) sub(/": +#.*/, "\":")
+        line[NR] = $0
+    }
+    END {
+        if (bad) exit 2
+        last = NR
+        # `if condition:` around a describe: its examples run or are counted as skipped.
+        for (i = 1; i < last; i++) if (line[i] ~ /^if .*: *$/ && line[i + 1] ~ /^    describe /) {
+            s = line[i]; sub(/^if /, "", s); sub(/: *$/, "", s); line[i] = ""
+            for (j = i + 1; j <= last && line[j] !~ /^[^ ]/; j++) {
+                n = j
+                if (triples(line[j]) % 2) stop("multi-line text in a describe under an if")
+                if (line[j] ~ /^    describe /) { guard[j] = s; guarded = j }
+                else if (line[j] ~ /^    [^ #]/) stop("more than describes under an if")
+                else if (line[j] ~ /^ +it[ (]/) skips[guarded]++
+                line[j] = substr(line[j], 5)
+            }
+            if (j <= last && line[j] ~ /^el(se|if)/) { n = j; stop("else after a describe") }
+        }
+        # Names the spec defines or imports itself are not std.spec.
+        for (i = 1; i <= last; i++) {
+            s = line[i]
+            if (s ~ /^ *(pub |extern )*fn [a-z_]+[(<]/) { sub(/^ *(pub |extern )*fn /, "", s); sub(/[(<].*/, "", s); own[s] = 1 }
+            else if (s ~ /^use / && !std_spec(s)) for (w in known) if (s ~ ("[{, ]" w "[,} ]")) own[w] = 1
+        }
+        names = "native_group, native_example, native_check, native_fail, native_skip, native_skip_examples"
+        if (!("step" in own)) names = names ", step"
+        header = "use " prefix ".harness.{" names "}"
+        for (n = 1; n <= last; n++) {
+            s = line[n]
+            if (triples(s) % 2) {
+                if (assertion(s)) stop("multi-line text in an assertion")
+                emit(s)
+                do { if (++n > last) stop("open text"); emit(line[n]) } while (triples(line[n]) % 2 == 0)
+                continue
+            }
+            if (s ~ /^[A-Za-z@]/) { in_block = 0; inside = 0; if (!headed++) print header }
+            # Loading them where they are loads std.spec: they are copied to shared/.
+            if (s ~ /^use std\.(nogc_sync_mut\.)?spec\.evidence\.format\.[a-z_]+\./) {
+                sub(/^use std\.(nogc_sync_mut\.)?spec\.evidence\.format\./, "use " prefix ".shared.evidence.", s)
+                emit(s); continue
+            }
+            if (std_spec(s)) {
+                if (s !~ /^use std\.(nogc_sync_mut\.)?spec(\.[{][a-z_, ]*[}]|\.step|\.[*])?$/) stop("unknown import: " s)
+                if (sub(/.*[{]/, "", s)) {
+                    sub(/[}].*/, "", s); gsub(/ /, "", s); count = split(s, words, ",")
+                    for (i = 1; i <= count; i++) if (!(words[i] in known) && words[i] !~ /^(describe|context|it|slow_it|before_each|after_each|step)$/) stop("unknown import from std.spec: " words[i])
+                }
+                continue
+            }
+            if (inside && s !~ /^ *(#.*)?$/ && indent(s) <= depth) inside = 0
+            title = s; sub(/^ *[a-z]+ /, "", title); sub(/: *$/, "", title)
+            pad = substr(s, 1, indent(s))
+            if (s ~ /^describe ".*": *$/) {
+                blocks++; in_block = 1; plain = only_examples(n); hook = ""; before = examples
+                if (n in guard) { run_if[blocks] = guard[n]; omitted[blocks] = skips[n] ", \"" file ":" n "\"" }
+                body = body "\nfn describe_" blocks "():\n    native_group(" title ")\n"
+            } else if (in_block && s ~ /^ +(context|describe) ".*": *$/) {
+                body = body pad "if native_group(" title "):\n"
+            } else if (in_block && s ~ /^    after_each(\(\))?: *$/) {
+                # A function that is called after each example.
+                if (!plain) stop("after_each in a describe that shares values")
+                if (hook != "" || examples > before) stop("after_each behind an example or another after_each")
+                hook = "after_" blocks; depth = 4; inside = 1
+                print "fn " hook "():"
+            } else if (in_block && s ~ /^ +it ".*": *$/) {
+                examples++; depth = indent(s); inside = plain ? 1 : 2
+                body = body pad "if native_example(" title "):" (plain ? "\n" pad "    example_" examples "()" : "") (hook != "" ? "\n" pad "    " hook "()" : "") "\n"
+                if (plain) print "fn example_" examples "():"
+            } else if (!("step" in own) && s ~ /^ +step *\(?".*"\)? *$/) {
+                # A step is a caption: std.spec does not evaluate braces in it.
+                gsub(/[{]/, "(", s); gsub(/[}]/, ")", s); emit(s)
+            } else {
+                word = s; sub(/^ */, "", word); sub(/[^a-z_].*/, "", word)
+                if (!(word in own) && s ~ /^ *(describe|context|it|slow_it|before_each|after_each|before_all|after_all|let|given|planned|skip_it|scenario|feature)( *\(| +["A-Za-z])/) stop("unknown block " word)
+                s = converted(s)
+                # A return inside a function literal is not the example that ends.
+                if (literal && s !~ /^ *(#.*)?$/ && indent(s) <= literal) literal = 0
+                if (inside == 2 && !literal && s !~ /^ *#/ && s ~ /(^|[^A-Za-z_])return( |$)/) stop("early return in an example that shares values")
+                if (!literal && s ~ /(fn\([^()]*\)( -> [^:]*)?|\\[a-z_, ]*): *$/) literal = indent(s)
+                emit(s)
+            }
+        }
+        if (!examples) stop("no examples")
+        print body
+        print "pub fn " run "():"
+        for (i = 1; i <= blocks; i++) {
+            if (!(i in run_if)) { print "    describe_" i "()"; continue }
+            print "    if " run_if[i] ":\n        describe_" i "()\n    else:\n        native_skip_examples(" omitted[i] ")"
+        }
+    }
+    # Its evidence modules too: they load std.spec.
+    function std_spec(s) { return s ~ /^use std\.(nogc_sync_mut\.)?spec/ }
+    function triples(s) { return gsub(/"""/, "", s) }
+    # What a describe holds besides its example functions stays in its own function.
+    function emit(s) { if (in_block && inside != 1) body = body s "\n"; else print s }
+    # True if a describe shares no values, so that each example can be a function.
+    function only_examples(at,    i, s, within) {
+        for (i = at + 1; i <= last; i++) {
+            s = line[i]
+            if (triples(s) % 2) { do i++; while (i <= last && triples(line[i]) % 2 == 0); continue }
+            if (s ~ /^ *(#.*)?$/ || (within && indent(s) > within)) continue
+            if (s ~ /^[A-Za-z@]/) return 1
+            within = s ~ /^ +(it ".*"|after_each(\(\))?): *$/ ? indent(s) : 0
+            if (!within && s !~ /^ +(context|describe) ".*": *$/ && s !~ /^ +"""/) return 0
+        }
+        return 1
+    }
+    ' "$3"
+}
+
+if [ "${1:-}" = --check ]; then
+    shift
+    for spec in "$@"; do
+        if why=$(convert x run_x "$spec" 2>&1 >/dev/null); then echo "OK $spec"; else echo "NO $why"; fi
+    done
+    exit 0
+fi
+
+out=$1; shift
+[ $# -gt 0 ] || { echo "ERROR: no specs given" >&2; exit 2; }
+[ ! -e "$out" ] || { echo "ERROR: $out exists" >&2; exit 2; }
+mkdir -p "$out"
+module=$(echo "$out" | tr / .)
+cat > "$out/harness.spl" <<'SPL'
+var examples = 0
+var checks = 0
+var failed = 0
+var skipped = 0
+var checks_before = 0
+
+pub fn native_group(name: text) -> bool:
+    print "  {name}"
+    true
+
+pub fn native_example(name: text) -> bool:
+    finish_example()
+    examples = examples + 1
+    checks_before = checks
+    print "    {name}"
+    true
+
+pub fn step(name: text):
+    print "      {name}"
+
+pub fn native_check(ok: bool, place: text):
+    checks = checks + 1
+    if not ok:
+        failed = failed + 1
+        print "FAILED {place}"
+
+pub fn native_fail(reason: text, place: text):
+    native_check(false, place)
+    print "    {reason}"
+
+# A skipped example is counted and printed, it is not a pass.
+pub fn native_skip(reason: text):
+    checks = checks + 1
+    skipped = skipped + 1
+    print "SKIPPED {reason}"
+
+# The examples of a describe whose condition is false.
+pub fn native_skip_examples(count: i64, place: text):
+    finish_example()
+    examples = examples + count
+    checks_before = checks
+    checks = checks + count
+    skipped = skipped + count
+    print "SKIPPED {count} examples, their condition is false: {place}"
+
+# An example that checked nothing is a failure.
+fn finish_example():
+    if examples > 0 and checks == checks_before:
+        failed = failed + 1
+        print "FAILED: the example above checked nothing"
+
+pub fn native_verdict(expected: i64) -> i64:
+    finish_example()
+    val ran_checks = checks - skipped
+    print "NATIVE SPECS: expected={expected} examples={examples} skipped={skipped} checks={ran_checks} failed={failed}"
+    if failed == 0 and examples == expected and (expected == 0 or ran_checks > 0 or skipped > 0): 0 else: 1
+SPL
+calls=""; uses=""; total=0; number=0
+for spec in "$@"; do
+    name=$(echo "${spec%_spec.spl}" | sed 's/^test\//of_/' | tr "/.-" "___")
+    [ ! -e "$out/$name.spl" ] || { echo "ERROR: two specs map to $name" >&2; exit 2; }
+    convert "$module" "run_$name" "$spec" > "$out/$name.spl"
+    # Counted in the spec itself, not in what the conversion made of it.
+    n=$(grep -cE '^ +(it|slow_it)[ (]' "$spec") || { echo "ERROR: no examples in $spec" >&2; exit 2; }
+    total=$((total + n))
+    uses="$uses
+use $module.$name.{run_$name}"
+    number=$((number + 1))
+    calls="$calls
+    if number == \"$number\":
+        print \"$spec\"
+        run_$name()
+        return native_verdict($n)"
+done
+for used in $(sed -nE "s/^use $module\.shared\.evidence\.([a-z_]+)\..*/\1/p" "$out"/*.spl | sort -u); do
+    mkdir -p "$out/shared/evidence"
+    cp "src/lib/nogc_sync_mut/spec/evidence/format/$used.spl" "$out/shared/evidence/"
+done
+# Every module of test/ that is used, until no new one turns up.
+again=1
+while [ -n "$again" ]; do
+    again=""
+    for used in $(find "$out" -name '*.spl' -exec sed -nE 's/^ *(export +)?(lazy +)?use +(lazy +)?(test\.(support|fixtures|helpers)\.[A-Za-z0-9_.]+).*/\4/p' {} + | sort -u); do
+        case $used in "$module".*) continue ;; esac
+        path=$(echo "${used%.}" | tr . /); from=""
+        for try in "$path.spl" "$path/__init__.spl" "${path%/*}.spl" "${path%/*}/__init__.spl"; do
+            [ ! -f "$try" ] || { from=$try; break; }
+        done
+        [ -n "$from" ] || { echo "ERROR: $used is in no file" >&2; exit 2; }
+        to=$out/shared/${from#test/}
+        [ ! -e "$to" ] || continue
+        mkdir -p "$(dirname "$to")"; cp "$from" "$to"; again=1
+    done
+done
+find "$out" -name '*.spl' -exec sed -i -E "s/^( *(export +)?(lazy +)?use +(lazy +)?)test\\.(support|fixtures|helpers)\\./\\1$module.shared.\\5./; s/($module)\\.shared\\.helpers\\.${module##*.}\\./\\1./" {} +
+# Their `fail` and `assert` are counted like those of a spec. An assert over
+# several lines or with a message stays: it stops the program.
+[ ! -d "$out/shared" ] || for used in $(grep -rlE '(^ *|: )(fail|assert)\(.*\) *$' "$out/shared" --include='*.spl'); do
+    place=${used#"$out"/shared/}
+    ! grep -vE '^use std\.(nogc_sync_mut\.)?spec\.' "$used" | grep -qE '^(pub )?fn (fail|assert)\(|^use .*[{, .](fail|assert)[,} ]*$' || continue
+    awk -v place="$place" -v uses="use $module.harness.{native_check, native_fail}" '
+        /^use / && !done++ { print uses }
+        match($0, /^( *|.*: )fail\(.*\) *$/) { sub(/fail\(/, "native_fail("); sub(/\) *$/, ", \"" place ":" NR "\")") }
+        /^ *assert\(.*\) *$/ && !/, "[^"]*"\) *$/ { sub(/assert\(/, "native_check("); sub(/\) *$/, ", \"" place ":" NR "\")") }
+        { print }' "$used" > "$used.new" && mv "$used.new" "$used"
+done
+cat > "$out/main.spl" <<SPL
+use std.io_runtime.{env_get_or}
+use $module.harness.{native_verdict}$uses
+
+fn main() -> i64:
+    val number = env_get_or("NATIVE_SPEC", "")$calls
+    print "ERROR: NATIVE_SPEC is not 1 to $number"
+    2
+SPL
+echo "$out/main.spl: $# specs, $total examples"

@@ -558,8 +558,8 @@ pub fn validate_proxy_image_messages_with_limits_v1(messages_json: text, max_byt
                     val source = json_object_get(part, "source")
                     if (json_to_string(json_object_get(source, "type")) ?? "") != "base64":
                         return "only inline base64 image sources are allowed"
-                    val media = json_to_string(json_object_get(source, "media_type")) ?? ""
-                    val payload = json_to_string(json_object_get(source, "data")) ?? ""
+                    val media: text = json_to_string(json_object_get(source, "media_type")) ?? ""
+                    val payload: text = json_to_string(json_object_get(source, "data")) ?? ""
                     data = "data:" + media + ";base64," + payload
                 if kind == "image" or kind == "image_url":
                     if role != "user": return "image input parts require a user message"
@@ -627,7 +627,7 @@ pub fn openai_messages_to_anthropic_v1(messages_json: text) -> text:
     var message_index = 0
     while message_index < json_array_length(messages):
         val message = json_array_get(messages, message_index)
-        val role = json_to_string(json_object_get(message, "role")) ?? ""
+        val role: text = json_to_string(json_object_get(message, "role")) ?? ""
         if role == "user" or role == "assistant":
             val content = json_object_get(message, "content")
             var encoded_parts: [text] = []

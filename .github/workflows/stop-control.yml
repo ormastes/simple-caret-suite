@@ -1,0 +1,175 @@
+name: Stop control
+
+# These specs end real cmd.exe children under ConPTY. They import nearly the same
+# modules, more than a thousand, which take hours on the Windows runner: one build.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/stop-control.yml
+      - scripts/native_specs.shs
+      - scripts/ci/run_specs.shs
+      - scripts/ci/spec_groups.shs
+      - scripts/ci/pack_spirv_tables.shs
+      - test/spec_areas.txt
+      - src/app/llm_caret/a2ui/cs_session_store.spl
+      - src/app/llm_caret/cs_*.spl
+      - src/app/llm_caret/pane_backend.spl
+      - src/app/llm_caret/workbench/**
+      - test/01_unit/app/llm_caret/pane_backend_spec.spl
+      - test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
+      - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stop-control-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The library of ormastes/simple, the same commit in ci.yml, stop-control.yml and in
+  # simple-ide. Move together with the release candidate.
+  SIMPLE_LIBRARY: da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+
+jobs:
+  stop-control:
+    name: Stop control specs
+    runs-on: windows-2025
+    # 290 for the build, 15 for the run of each spec, 15 for the steps before.
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout the Simple modules this repository imports
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: ${{ env.SIMPLE_LIBRARY }}
+          path: _simple_stdlib
+          fetch-depth: 1
+          sparse-checkout: |
+            src/lib
+            src/app/editor
+            src/app/io
+            src/app/office
+            src/app/traceability
+            src/app/ui
+            scripts/setup
+          persist-credentials: false
+
+      - name: Checkout smux, which holds the panes
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple-os
+          ref: main
+          path: _simple_os
+          fetch-depth: 1
+          sparse-checkout: |
+            apps/smux
+          persist-credentials: false
+
+      - name: Download and SHA-256 verify the released compiler
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/fetch_compiler.shs windows-x86_64
+
+      # The compiler links with llvm-mingw. Version and checksum are those of the Simple repository.
+      - name: Install llvm-mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pin() { sed -nE "s/^LLVM_MINGW_PIN_$1=\"([0-9a-f]+)\"\r?\$/\1/p" _simple_stdlib/scripts/setup/bootstrap-prereqs.shs; }
+          version=$(pin VERSION); sha256=$(pin SHA256)
+          [ -n "$version" ] && [ -n "$sha256" ] || { echo "::error::no llvm-mingw pin"; exit 1; }
+          name="llvm-mingw-${version}-ucrt-x86_64"
+          root="$HOME/.simple/toolchains"
+          mkdir -p "$root"
+          gh release download "$version" --repo mstorsjo/llvm-mingw -p "$name.zip" -D "$root"
+          echo "${sha256}  $root/$name.zip" | sha256sum -c -
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$root/$name.zip")" -C "$(cygpath -w "$root")"
+          test -x "$root/$name/bin/clang.exe"
+          # The compiler of the release does not find this folder by itself.
+          echo "SIMPLE_LLVM_MINGW_ROOT=$(cygpath -m "$root/$name")" >> "$GITHUB_ENV"
+
+      # The specs take hours to compile. This shows in seconds that a program links.
+      - name: Link a small program
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+          SIMPLE_HOME: ${{ github.workspace }}/_simple_stdlib
+          SIMPLE_LIB: ${{ github.workspace }}/_simple_stdlib/src
+        run: |
+          mkdir -p build
+          printf 'fn main() -> i64:\n    print "linked"\n    0\n' > build/link.spl
+          SIMPLE_COMPILER_TRACE=1 timeout 600 "$SIMPLE_BIN" compile build/link.spl --format=native -o build/link.exe > build/link.log 2>&1 || { tail -n 60 build/link.log; exit 1; }
+          test "$(./build/link.exe | tr -d '\r')" = linked
+
+      # The larger specs import over 1,400 modules; the page file of the runner is too
+      # small to compile them. Only this system call adds one without a restart.
+      - name: Add a page file
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class PageFile {
+              [StructLayout(LayoutKind.Sequential)]
+              struct Name { public ushort Length; public ushort Max; public IntPtr Text; }
+              [DllImport("ntdll.dll")]
+              static extern int RtlAdjustPrivilege(int privilege, bool enable, bool thread, out bool before);
+              [DllImport("ntdll.dll")]
+              static extern int NtCreatePagingFile(ref Name path, ref long min, ref long max, uint priority);
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+              static extern uint QueryDosDevice(string drive, System.Text.StringBuilder device, uint size);
+              // The kernel takes the device name of the drive only, not its letter.
+              public static string Device(string drive) {
+                  var device = new System.Text.StringBuilder(260);
+                  QueryDosDevice(drive, device, 260);
+                  return device.ToString();
+              }
+              public static int Add(string path, long bytes) {
+                  bool before;
+                  int status = RtlAdjustPrivilege(15, true, false, out before);
+                  if (status != 0) return status;
+                  Name name = new Name();
+                  name.Text = Marshal.StringToHGlobalUni(path);
+                  name.Length = (ushort)(path.Length * 2);
+                  name.Max = (ushort)(path.Length * 2 + 2);
+                  return NtCreatePagingFile(ref name, ref bytes, ref bytes, 0);
+              }
+          }
+          '@
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name, AllocatedBaseSize
+          $added = $false
+          foreach ($drive in 'D:', 'C:') {
+              foreach ($name in '\pagefile.sys', '\specs.sys') {
+                  if ($added) { continue }
+                  $path = [PageFile]::Device($drive) + $name
+                  $status = [PageFile]::Add($path, 32GB)
+                  '{0}{1} ({2}): 0x{3:X8}' -f $drive, $name, $path, $status
+                  $added = $status -eq 0
+              }
+          }
+          if (-not $added) { throw 'NtCreatePagingFile added no page file' }
+          Get-CimInstance Win32_OperatingSystem | Format-List TotalVirtualMemorySize, FreeVirtualMemory
+          Get-PSDrive C | Format-List Free
+
+      - name: Build the specs natively and run them
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+          BUILD_SECONDS: 17400
+        run: sh scripts/ci/run_specs.shs windows

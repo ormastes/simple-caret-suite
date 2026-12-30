@@ -159,7 +159,7 @@ pub struct CsUsageCollectorStoreV1:
         self.observations[obs_key] = obs
         true
 
-    me ingest_codex_payload(profile_id: text, host: text, gen: i64, payload_json: text, now_ms: i64) -> bool:
+    me ingest_codex_payload(profile_id: text, host: text, profile_gen: i64, payload_json: text, now_ms: i64) -> bool:
         val model_id = _json_str_default(payload_json, "model_id", "unknown")
         val limit_id = _json_str_default(payload_json, "limit_id", "W1")
         val principal = _json_str_default(payload_json, "principal_scope", profile_id)
@@ -194,13 +194,13 @@ pub struct CsUsageCollectorStoreV1:
                 observed_at_ms: now_ms,
                 quality: "reported"
             ))
-        val dkey = "codex|" + host + "|" + gen.to_text() + "|" + session_id + "|" + turn_id + "|" + event_id
+        val dkey = "codex|" + host + "|" + profile_gen.to_text() + "|" + session_id + "|" + turn_id + "|" + event_id
         self.record_observation(UsageObservationV1(
             dedup_key: if event_id != "": dkey else: "",
             profile_id: profile_id,
             provider: "codex",
             host: host,
-            profile_generation: gen,
+            profile_generation: profile_gen,
             session_id: session_id,
             turn_id: turn_id,
             event_id: event_id,
@@ -221,7 +221,7 @@ pub struct CsUsageCollectorStoreV1:
             source: "codex.app-server"
         ))
 
-    me ingest_claude_statusline(profile_id: text, host: text, gen: i64, payload_json: text, now_ms: i64) -> bool:
+    me ingest_claude_statusline(profile_id: text, host: text, profile_gen: i64, payload_json: text, now_ms: i64) -> bool:
         val model_id = _json_str_default(payload_json, "model_id", "unknown")
         val event_id = _json_str_default(payload_json, "event_id", "")
         val in_tok = _json_opt_i64(payload_json, "input_tokens")
@@ -251,32 +251,32 @@ pub struct CsUsageCollectorStoreV1:
                 reset_at_ms: sd_reset, retry_after_ms: -1,
                 source: "claude.status_line.seven_day", observed_at_ms: now_ms, quality: "reported"
             ))
-        val dkey = if event_id != "": "claude|" + host + "|" + gen.to_text() + "|" + event_id else: ""
+        val dkey = if event_id != "": "claude|" + host + "|" + profile_gen.to_text() + "|" + event_id else: ""
         self.record_observation(UsageObservationV1(
             dedup_key: dkey, profile_id: profile_id, provider: "claude", host: host,
-            profile_generation: gen, session_id: "", turn_id: "", event_id: event_id,
+            profile_generation: profile_gen, session_id: "", turn_id: "", event_id: event_id,
             model_id: model_id, counter_mode: "delta", input_tokens: in_tok,
             output_tokens: out_tok, cached_input_tokens: -1,
             billing: BillingEntitlementV1(kind: "unknown", paid: "unknown", payer: "unknown", plan_label: "unknown", source: "unknown"),
             limit_refs: refs, observed_at_ms: now_ms, source: "claude.status_line"
         ))
 
-    me ingest_kimi_usage(profile_id: text, host: text, gen: i64, payload_text: text, now_ms: i64) -> bool:
+    me ingest_kimi_usage(profile_id: text, host: text, profile_gen: i64, payload_text: text, now_ms: i64) -> bool:
         val model_id = _kv_str_default(payload_text, "model_id=", "unknown")
         val in_tok = _kv_opt_i64(payload_text, "input_tokens=")
         val out_tok = _kv_opt_i64(payload_text, "output_tokens=")
         val event_id = _kv_str_default(payload_text, "event_id=", "")
-        val dkey = if event_id != "": "kimi|" + host + "|" + gen.to_text() + "|" + event_id else: ""
+        val dkey = if event_id != "": "kimi|" + host + "|" + profile_gen.to_text() + "|" + event_id else: ""
         self.record_observation(UsageObservationV1(
             dedup_key: dkey, profile_id: profile_id, provider: "kimi", host: host,
-            profile_generation: gen, session_id: "", turn_id: "", event_id: event_id,
+            profile_generation: profile_gen, session_id: "", turn_id: "", event_id: event_id,
             model_id: model_id, counter_mode: "delta", input_tokens: in_tok,
             output_tokens: out_tok, cached_input_tokens: -1,
             billing: BillingEntitlementV1(kind: "unknown", paid: "unknown", payer: "unknown", plan_label: "unknown", source: "unknown"),
             limit_refs: [], observed_at_ms: now_ms, source: "kimi.usage_text"
         ))
 
-    me ingest_agy_usage_json(profile_id: text, host: text, gen: i64, payload_json: text, now_ms: i64) -> bool:
+    me ingest_agy_usage_json(profile_id: text, host: text, profile_gen: i64, payload_json: text, now_ms: i64) -> bool:
         val model_id = _json_str_default(payload_json, "model_id", "unknown")
         val group = _json_str_default(payload_json, "group", "")
         val rem_pct = _json_opt_i64(payload_json, "remaining_pct")
@@ -295,10 +295,10 @@ pub struct CsUsageCollectorStoreV1:
                 reset_at_ms: reset_at, retry_after_ms: -1,
                 source: "agy.usage_json", observed_at_ms: now_ms, quality: "reported"
             ))
-        val dkey = if event_id != "": "agy|" + host + "|" + gen.to_text() + "|" + event_id else: ""
+        val dkey = if event_id != "": "agy|" + host + "|" + profile_gen.to_text() + "|" + event_id else: ""
         self.record_observation(UsageObservationV1(
             dedup_key: dkey, profile_id: profile_id, provider: "agy", host: host,
-            profile_generation: gen, session_id: "", turn_id: "", event_id: event_id,
+            profile_generation: profile_gen, session_id: "", turn_id: "", event_id: event_id,
             model_id: model_id, counter_mode: "delta", input_tokens: in_tok,
             output_tokens: out_tok, cached_input_tokens: -1,
             billing: BillingEntitlementV1(kind: "unknown", paid: "unknown", payer: "unknown", plan_label: "unknown", source: "unknown"),

@@ -145,7 +145,7 @@ describe "SCV signed CI E2E combined router and bare-git publish (G09 G10 G11)":
         val limits = ScvCiRunLimitsV1(timeout_ms: 15000, max_output_bytes: 65536,
             max_files: 64, max_total_bytes: 1048576, deny_network_egress: true,
             allow_untrusted_pr: false)
-        val read_local: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text> = \pol, req:
+        val read_local: fn(ScvGithubReadPolicyV1, ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text> = fn(pol: ScvGithubReadPolicyV1, req: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
             match req.kind:
                 case Ref:
                     val ref_oid = _e2e_git(["--git-dir", authority, "rev-parse", "--verify", req.selector])

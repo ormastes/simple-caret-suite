@@ -228,7 +228,7 @@ fn createConfig() -> Config:
 class Node:
     style: YogaStyle
     layout: Layout
-    parent: Node
+    parent: Node?
     children: [Node]
     measureWidth: i64
     measureHeight: i64
@@ -253,7 +253,7 @@ impl Node:
         Node.new(Config.new())
 
     static fn new(config: Config) -> Node:
-        Node(style: defaultStyle(), layout: Layout.new(), parent: nilNode(), children: [], measureWidth: 0, measureHeight: 0, hasMeasureFunc: false, config: config, isDirty_: true, isReferenceBaseline_: false, hasParent: false, _hasAutoMargin: false, _hasPosition: false, _hasPadding: false, _hasBorder: false, _hasMargin: false, _hasL: false, _hasM: false, _cN: 0, _cWr: 0, _fbBasis: -1)
+        Node(style: defaultStyle(), layout: Layout.new(), parent: None, children: [], measureWidth: 0, measureHeight: 0, hasMeasureFunc: false, config: config, isDirty_: true, isReferenceBaseline_: false, hasParent: false, _hasAutoMargin: false, _hasPosition: false, _hasPadding: false, _hasBorder: false, _hasMargin: false, _hasL: false, _hasM: false, _cN: 0, _cWr: 0, _fbBasis: -1)
 
     me insertChild(child: Node, index: i64) -> ():
         var out: [Node] = []
@@ -268,7 +268,7 @@ impl Node:
         if not placed:
             out.push(child)
         me.children = out
-        child.parent = me
+        child.parent = Some(me)
         child.hasParent = true
         me.markDirty()
 
@@ -289,7 +289,7 @@ impl Node:
         me.children.len()
 
     me getParent() -> Node:
-        me.parent
+        me.parent ?? nilNode()
 
     me free() -> ():
         me.children = []
@@ -357,13 +357,13 @@ impl Node:
         me.layout.height
 
     me getComputedRight() -> i64:
-        if me.hasParent:
-            return me.parent.layout.width - me.layout.left - me.layout.width
+        if me.hasParent and me.parent.is_some():
+            return me.parent.unwrap().layout.width - me.layout.left - me.layout.width
         0
 
     me getComputedBottom() -> i64:
-        if me.hasParent:
-            return me.parent.layout.height - me.layout.top - me.layout.height
+        if me.hasParent and me.parent.is_some():
+            return me.parent.unwrap().layout.height - me.layout.top - me.layout.height
         0
 
     me getComputedLayout() -> text:
@@ -510,7 +510,7 @@ impl Node:
         me.markDirty()
 
     me setBoxSizing(boxSizing: text) -> ():
-        nil
+        ()
 
     me setMargin(edge: i64, v: i64) -> ():
         me.style.margin[edge] = pointValue(v)
@@ -603,7 +603,7 @@ impl Node:
         me.layout.top = 0
 
 fn nilNode() -> Node:
-    Node(style: defaultStyle(), layout: Layout.new(), parent: nil, children: [], measureWidth: 0, measureHeight: 0, hasMeasureFunc: false, config: Config.new(), isDirty_: false, isReferenceBaseline_: false, hasParent: false, _hasAutoMargin: false, _hasPosition: false, _hasPadding: false, _hasBorder: false, _hasMargin: false, _hasL: false, _hasM: false, _cN: 0, _cWr: 0, _fbBasis: -1)
+    Node(style: defaultStyle(), layout: Layout.new(), parent: None, children: [], measureWidth: 0, measureHeight: 0, hasMeasureFunc: false, config: Config.new(), isDirty_: false, isReferenceBaseline_: false, hasParent: false, _hasAutoMargin: false, _hasPosition: false, _hasPadding: false, _hasBorder: false, _hasMargin: false, _hasL: false, _hasM: false, _cN: 0, _cWr: 0, _fbBasis: -1)
 
 fn appendNode(values: [Node], value: Node) -> [Node]:
     var out: [Node] = []

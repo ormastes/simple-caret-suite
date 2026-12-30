@@ -5,6 +5,16 @@ fn _run_merge_script(script: text) -> text:
     val (out, err, code) = process_run("/bin/sh", ["-c", script])
     "{out}{err}\nexit={code}\n"
 
+fn _subprocess_ran(out: text) -> bool:
+    # A shell-out that never ran (bad binary path, refusing wrapper, missing
+    # fixture) must not masquerade as a product defect: require real output
+    # carrying the `exit=` trailer before asserting on its content.
+    if out == "":
+        return false
+    if out.contains("refusing non-production Simple runtime"):
+        return false
+    out.contains("exit=")
+
 describe "scv merge":
     it "merges non-overlapping tree changes without conflicts":
         val script = "set -eu\nREPO=$(pwd)\nTMP=$(mktemp -d /tmp/scv-merge-clean.XXXXXX)\nprintf 'base\\n' > \"$TMP/a.txt\"\ncd \"$TMP\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" init >/dev/null\nBASE_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nBASE=$(printf '%s\\n' \"$BASE_OUT\" | head -1 | awk '{print $2}')\nBASE_OP=$(cat .scv/HEAD_OP)\nprintf 'left\\n' > a.txt\nLEFT_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nLEFT=$(printf '%s\\n' \"$LEFT_OUT\" | head -1 | awk '{print $2}')\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" restore-op \"$BASE_OP\" >/dev/null\nprintf 'right\\n' > b.txt\nRIGHT_OUT=$(SIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" snapshot)\nRIGHT=$(printf '%s\\n' \"$RIGHT_OUT\" | head -1 | awk '{print $2}')\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" merge-commits \"$BASE\" \"$LEFT\" \"$RIGHT\"\nSIMPLE_LIB=\"$REPO/src\" \"$REPO/bin/simple\" run \"$REPO/src/app/scv/main.spl\" export-tree out >/dev/null\nprintf 'merged_a=%s\\n' \"$(cat out/a.txt | tr '\\n' '|')\"\nprintf 'merged_b=%s\\n' \"$(cat out/b.txt | tr '\\n' '|')\"\n"

@@ -186,6 +186,15 @@ fn _cs_err_json(msg: text, status_code: i64) -> text:
 fn _cs_ok_json(msg: text) -> text:
     jo2(jp("ok", "true"), jp("message", js(msg)))
 
+# The account of a request that names none. A command line backend signs in as its
+# account, so a caller has to name one; these backends have no default.
+fn _cs_default_account_v1(srv: CsBackendServerV1) -> text:
+    match srv.kind:
+        case CsBackendKindV1.CliAgy: ""
+        case CsBackendKindV1.CliClaude: ""
+        case CsBackendKindV1.CliCodex: ""
+        case _: srv.default_account_id
+
 fn _cs_chat_json(content: text, model: text, server_id: text, account_id: text, now_ms: i64) -> text:
     val ts = (now_ms / 1000).to_text()
     val msg = jo2(jp("role", js("assistant")), jp("content", js(content)))
@@ -1519,7 +1528,7 @@ pub fn cs_server_handle_request_v1(
         val acct_from_body = extract_json_string(body, "account").trim()
         val account_id = if account_header.trim() != "": account_header.trim()
             elif acct_from_body != "": acct_from_body
-            else: srv.default_account_id
+            else: _cs_default_account_v1(srv)
         match cur.policy_store.authorize_request(principal, srv.server_id, account_id):
             case Err(e):
                 return CsServerHandleResultV1(status_code: 403, body: _cs_err_json(e, 403), state: cur)

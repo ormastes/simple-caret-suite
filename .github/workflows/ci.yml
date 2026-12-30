@@ -16,6 +16,11 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The library of ormastes/simple, the same commit in ci.yml, stop-control.yml and in
+  # simple-ide. Move together with the release candidate.
+  SIMPLE_LIBRARY: da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+
 jobs:
   verify-scv-attestation:
     name: Verify SCV Signed CI Attestation
@@ -74,22 +79,65 @@ jobs:
     needs: verify-scv-attestation
     if: needs.verify-scv-attestation.outputs.skip_ci != 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 30
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Checkout Simple stdlib (sparse src/lib)
+      - name: Checkout the Simple modules and fixtures
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple
-          ref: release/1.0.0
+          ref: ${{ env.SIMPLE_LIBRARY }}
           path: _simple_stdlib
           fetch-depth: 1
-          sparse-checkout: |
+          # The job of the specs uses the same list.
+          sparse-checkout: &modules |
             src/lib
+            src/compiler
+            src/app/bootstrap_builder
+            src/app/browser
+            src/app/build
+            src/app/buildrunner
+            src/app/cli
+            src/app/compiler_entrypoint
+            src/app/editor
+            src/app/hosted_apps
+            src/app/io
+            src/app/mail_server
+            src/app/mcp
+            src/app/office
+            src/app/optimize
+            src/app/release
+            src/app/sj
+            src/app/slop
+            src/app/spipe
+            src/app/spipe_knowledge_provider
+            src/app/startup
+            src/app/test_runner
+            src/app/traceability
+            src/app/ui
+            src/app/ui.electron
+            src/app/ui.render
+            src/os/smf
+            src/plugins
+            config
+            scripts/check
+            scripts/lib
+            test/helpers
+            test/support
+            test/fixtures/container
+            test/fixtures/daemon_sdk
+            test/fixtures/database/sqlcipher4
+            test/fixtures/orchestration
+            test/fixtures/orchestrator
+            test/fixtures/orchestrator_acceptance
+            test/fixtures/scv
+            test/fixtures/system_support
           persist-credentials: false
 
       - name: Verify package manifest and metadata consistency
@@ -116,11 +164,23 @@ jobs:
           done
           [ -s "src/app/dev_server/types_v1.spl" ] || { echo "ERROR: missing check target src/app/dev_server/types_v1.spl" >&2; exit 1; }
           [ -s "config/dev_server/developer_server_policy_v1.sdn" ] || { echo "ERROR: missing Dev Server runtime policy" >&2; exit 1; }
-          [ -s "test/01_unit/app/cli/caret_command_route_spec.spl" ] || { echo "ERROR: missing representative test test/01_unit/app/cli/caret_command_route_spec.spl" >&2; exit 1; }
           echo "Manifest verified: $manifest (simple-caret-suite)"
+
+      # Fails if test/specs_not_in_ci.txt lists a spec that is gone.
+      - name: Every spec runs or is listed with a reason
+        id: groups
+        run: |
+          set -eu
+          groups=$(sh scripts/ci/spec_groups.shs)
+          echo "$groups"
+          sh scripts/ci/spec_groups.shs counts | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
       - name: Enforce default file -> obj builds (no phased/whole-program scripts)
         run: sh scripts/check/check-no-phased-build-scripts.shs
+
+      - name: Check what the spec conversion refuses
+        run: sh scripts/ci/native_specs_test.shs
 
       - name: Download and SHA-256 verify latest linux-x86_64 RC compiler
         id: sdk
@@ -199,7 +259,7 @@ jobs:
           echo "bin=$simple_bin" >> "$GITHUB_OUTPUT"
           echo "sdk_dir=$sdk_dir" >> "$GITHUB_OUTPUT"
 
-      - name: Compile check, native probe exec, and representative test (no-crash contract)
+      - name: Compile check and native probe
         run: |
           set -eu
           SIMPLE_BIN="${{ steps.sdk.outputs.bin }}"
@@ -228,26 +288,6 @@ jobs:
               done
             fi
           fi
-
-          run_no_crash() {
-            _label=$1
-            _log=$2
-            shift 2
-            _rc=0
-            timeout 240 "$@" >"$_log" 2>&1 || _rc=$?
-            if [ "$_rc" -eq 124 ] || [ "$_rc" -ge 128 ] || grep -Eiq "$CRASH_RE" "$_log"; then
-              echo "::error::$_label crashed or timed out (rc=$_rc)"
-              tail -n 30 "$_log"
-              return 1
-            fi
-            if [ "$_rc" -eq 0 ]; then
-              echo "$_label: PASS"
-            else
-              echo "$_label: TEST_FAIL_NO_CRASH (rc=$_rc)"
-              tail -n 15 "$_log"
-            fi
-            return 0
-          }
 
           echo "=== Build/Compile check: src/app/dev_server/types_v1.spl ==="
           build_rc=0
@@ -306,13 +346,83 @@ jobs:
             exit 1
           fi
           [ -x /tmp/ci_native_probe_bin ] || { echo "::error::/tmp/ci_native_probe_bin missing or not executable" >&2; exit 1; }
-          run_no_crash "Native probe exec (/tmp/ci_native_probe_bin)" "$RUNNER_TEMP/probe_exec.log" timeout 30 /tmp/ci_native_probe_bin
+          timeout 30 /tmp/ci_native_probe_bin > "$RUNNER_TEMP/probe_exec.log" 2>&1 || {
+            echo "::error::Native probe failed"; tail -n 30 "$RUNNER_TEMP/probe_exec.log"; exit 1; }
           cat "$RUNNER_TEMP/probe_exec.log"
+          grep -qx CI_NATIVE_EXEC_PASS "$RUNNER_TEMP/probe_exec.log"
 
-          if "$SIMPLE_BIN" --help 2>&1 | grep -Eq '^[[:space:]]*(simple )?test[[:space:]]'; then
-            run_no_crash "Representative test (test/01_unit/app/cli/caret_command_route_spec.spl)" "$RUNNER_TEMP/test.log"               env SIMPLE_LIB="$SIMPLE_LIB" "$SIMPLE_BIN" test "test/01_unit/app/cli/caret_command_route_spec.spl" --mode=interpreter
-          else
-            echo "Bootstrap compiler does not expose 'simple test'; verifying test/01_unit/app/cli/caret_command_route_spec.spl syntax/structure (native probe executed above)"
-            grep -Eq 'describe[[:space:]]+|it[[:space:]]+|fn[[:space:]]+' "test/01_unit/app/cli/caret_command_route_spec.spl"
-            echo "Representative test (test/01_unit/app/cli/caret_command_route_spec.spl): BOOTSTRAP_PRESENT_OK"
-          fi
+      - name: A wrong expectation fails and names its line
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: sh scripts/ci/run_specs.shs --prove-red
+
+      - name: Every spec that runs can be converted
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: sh scripts/ci/run_specs.shs --convert
+
+  specs:
+    name: Specs (${{ matrix.group }})
+    needs: build-and-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      # The runners are shared with the other repositories of the account.
+      max-parallel: 8
+      matrix:
+        group: ${{ fromJSON(needs.build-and-test.outputs.groups) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout the modules and fixtures the specs import
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple
+          ref: ${{ env.SIMPLE_LIBRARY }}
+          path: _simple_stdlib
+          fetch-depth: 1
+          sparse-checkout: *modules
+          persist-credentials: false
+
+      - name: Checkout smux, which holds the panes
+        uses: actions/checkout@v4
+        with:
+          repository: ormastes/simple-os
+          ref: main
+          path: _simple_os
+          fetch-depth: 1
+          sparse-checkout: |
+            apps/smux
+          persist-credentials: false
+
+      - name: Download and SHA-256 verify the released compiler
+        id: sdk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/fetch_compiler.shs linux-x86_64
+
+      # The compiler needs about 13 MB for each module, a large group has over 1500.
+      - name: Add swap space
+        run: |
+          swap=/swap.specs
+          if mountpoint -q /mnt && [ "$(df --output=avail -k /mnt | tail -1)" -gt 27000000 ]; then swap=/mnt/swap.specs; fi
+          sudo fallocate -l 24G "$swap"
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -h
+          df -h / /mnt
+
+      - name: Build the specs natively and run them
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        # 13 of the 16 GB RAM and 20 GB swap: a build that needs more is killed
+        # (exit 137), the runner is not lost.
+        run: >-
+          sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)"
+          -p MemoryMax=13G -p MemorySwapMax=20G -p OOMPolicy=continue
+          env PATH="$PATH" HOME="$HOME" sh scripts/ci/run_specs.shs "${{ matrix.group }}"

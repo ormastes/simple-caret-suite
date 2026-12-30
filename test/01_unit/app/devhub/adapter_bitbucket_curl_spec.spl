@@ -42,7 +42,7 @@ use std.common.json.value.{json_value_parse_opt, json_value_parse_or_null}
 # ============================================================================
 
 fn _mk_client() -> BbCurlClient:
-    BbCurlClient(base_url: "https://api.bitbucket.org/2.0", workspace: "acme", repo: "widgets", token: "tk_abc", curl_path: "curl")
+    BbCurlClient(base_url: "https://api.bitbucket.org/2.0", workspace: "acme", repo: "widgets", token: "tk_abc", curl_path: "curl", deployment: "", auth_scheme: "", user: "", gateway_url: "", headers: [])
 
 
 fn _list_contains(xs: [text], needle: text) -> bool:
@@ -72,11 +72,11 @@ describe "bbc auth header":
         expect(c.is_configured()).to_equal(true)
 
     it "is_configured false when token blank":
-        val c = BbCurlClient(base_url: "x", workspace: "w", repo: "r", token: "", curl_path: "curl")
+        val c = BbCurlClient(base_url: "x", workspace: "w", repo: "r", token: "", curl_path: "curl", deployment: "", auth_scheme: "", user: "", gateway_url: "", headers: [])
         expect(c.is_configured()).to_equal(false)
 
     it "is_configured false when workspace blank":
-        val c = BbCurlClient(base_url: "x", workspace: "", repo: "r", token: "t", curl_path: "curl")
+        val c = BbCurlClient(base_url: "x", workspace: "", repo: "r", token: "t", curl_path: "curl", deployment: "", auth_scheme: "", user: "", gateway_url: "", headers: [])
         expect(c.is_configured()).to_equal(false)
 
 

@@ -1,0 +1,50 @@
+# Specs CI does not run, one per line: path | kind: reason. Every other *_spec.spl
+# under test/ is run (scripts/ci/spec_groups.shs). Remove a line when its reason
+# is gone. CI prints how many specs each kind has.
+# Records are in doc/08_tracking/bug/.
+test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: line 188, 189; see doc/08_tracking/bug/spk_path_traversal_reported_as_invalid_zip_2026-12-30.md
+test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 185
+test/01_unit/app/llm_caret/cu018_native_perf_measurement_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 49, 54, 58, 63, 72, 76, 81, 83, 87, 92
+test/01_unit/app/llm_caret/messaging/bridge_worker_http_delivery_spec.spl | starts Simple source, which the released compiler builds anew at each start: its probe starts bridge_worker.spl with the interpreter
+test/01_unit/app/orchestrator/host_identity_encode_wipe_v1_spec.spl | waits for the next release candidate: line 88; see native_equality_of_option_result_struct_payload_2026-12-30.md
+test/01_unit/app/orchestrator/host_identity_sign_v1_spec.spl | waits for the next release candidate: line 40; see native_equality_of_option_result_struct_payload_2026-12-30.md
+test/01_unit/app/orchestrator/worker_auto_channel_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 48, 51, 54, 59, 60, 64, 65, 68, 70, 176, 177, 178
+test/01_unit/app/scv/github_issue_bridge_spec.spl | waits for the next release candidate: its fixture makes JSON with literals of calls; see native_array_literal_of_untyped_parameter_call_empty_2026-12-30.md
+test/02_integration/app/orchestrator/worker_auto_registration_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 93
+test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has not: doc/05_design/queue_ctrl.md is not in this repository; line 33, 34, 35, 36, 37, 38
+test/02_integration/app/scv_build_retention_store_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 99, 100, 101
+test/02_integration/app/scv_db_bridge_store_it_spec.spl | waits for the next release candidate: line 71 to 107; see native_equality_of_option_result_struct_payload_2026-12-30.md
+test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 148, 158
+test/03_system/app/devhub/feature/devhub_owned_process_spec.spl | needs something CI has not: DEVHUB_OWNED_PROCESS_PROBE_BIN is unset
+test/03_system/app/devhub/feature/minio_binary_put_spec.spl | needs something CI has not: DEVHUB_MINIO_BINARY_BIN is unset
+test/03_system/app/devhub/messenger/native_binary_messaging_mcp_worker_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 39, 43, 47, 49, 50
+test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/cs_keybindings_pty_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/cs_orchestrator_second_worker_live_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl
+test/03_system/app/llm_caret/feature/caret_macos_seatbelt_live_spec.spl | needs something CI has not: macOS host with /usr/bin/sandbox-exec (3/3 examples skip on non-macOS)
+test/03_system/app/llm_caret/feature/llm_caret_installed_claude_cli_spec.spl | needs something CI has not: claude CLI on PATH (6/6 examples skip when absent)
+test/03_system/app/llm_caret/feature/llm_caret_messaging_plugin_runtime_spec.spl | needs something CI has not: plugins/llm_caret_messaging/.mcp.json is not in this repository; line 41, 42, 43, 44, 45, 46, 48, 49, 51, 52, 53, 54
+test/03_system/app/mcp/caret_tools_mcp_system_spec.spl | tests files of the Simple repository, which has this spec too: starts src/app/mcp/main.spl; line 81
+test/03_system/app/orchestrator/feature/agent_preflight_binding_v1_spec.spl | waits for the next release candidate: line 90; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/container_exec_v3_spec.spl | waits for the next release candidate: line 69 and the example after it; see native_equality_of_option_result_struct_payload_2026-12-30.md and native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/container_execution_evidence_v2_spec.spl | waits for the next release candidate: line 62 and the example with shortened native IDs; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/container_execution_v2_spec.spl | waits for the next release candidate: line 105, 108; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/container_output_plan_codec_v2_spec.spl | waits for the next release candidate: the example with a changed digest; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/container_service_user_v2_spec.spl | waits for the next release candidate: line 74; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/container_workspace_preparation_v3_spec.spl | waits for the next release candidate: line 71; see native_equality_of_option_result_struct_payload_2026-12-30.md
+test/03_system/app/orchestrator/feature/controller_agent_task_objects_v1_spec.spl | waits for the next release candidate: the example with a changed use field; see native_struct_assignment_shares_value_2026-12-30.md
+test/03_system/app/orchestrator/feature/cs_local_container_podman_system_spec.spl | needs something CI has not: local podman image docker.io/library/alpine:3.20 (skips offline without it)
+test/03_system/app/orchestrator/feature/windows_docker_live_process_spec.spl | needs something CI has not: Windows host with Docker engine pipe (skips on non-Windows)
+test/03_system/app/orchestrator/feature/windows_host_migration_genesis_guard_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_MANAGED_HOST_FIXTURE is unset
+test/03_system/app/orchestrator/feature/windows_host_retained_projection_v3_spec.spl | needs something CI has not: SIMPLE_WINDOWS_HOST_PRIVATE_PARENT is unset
+test/03_system/app/orchestrator/feature/windows_journal_store_native_v1_spec.spl | needs something CI has not: SIMPLE_WINDOWS_JOURNAL_PRIVATE_PARENT is unset
+test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 143
+test/03_system/app/release/feature/caret_view_and_backend_policy_spec.spl | tests files of the Simple repository, which has this spec too: its install guide, release policy and support tables; line 162, 163, 175, 178
+test/03_system/app/scv/feature/scv_config_command_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
+test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | starts Simple source, which the released compiler builds anew at each start: it starts src/app/scv/gateway_main.spl
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/plan_main.spl
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
+test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/review_main.spl
+test/03_system/tools/llm/llm_caret_claude_cli_full_parity_implementation_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-llm-caret-full-parity-*.shs, and the Claude source tree they compare with; line 160, 172, 188
+test/03_system/tools/llm/llm_caret_claude_cli_traceability_spec.spl | tests files of the Simple repository, which has this spec too: scripts/check/check-llm-caret-claude-cli-trace.shs; line 219

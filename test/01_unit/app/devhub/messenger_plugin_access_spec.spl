@@ -214,7 +214,7 @@ describe "devhub messenger port invocation":
 
     it "stub adapter: every read verb is CapabilityUnavailable(codec-not-integrated), exit 4":
         messenger_reset_adapters()
-        val stub = messenger_load_adapter("sqlcipher4_database").?
+        val stub = messenger_load_adapter("sqlcipher4_database").unwrap()
         val target = _db_target()
         for op in ["list_rooms", "list_members", "history", "fetch_message"]:
             val result = port_call_read(stub, target, op, "user")
@@ -225,7 +225,7 @@ describe "devhub messenger port invocation":
 
     it "unknown verbs are refused before any capability check":
         messenger_reset_adapters()
-        val stub = messenger_load_adapter("sqlcipher4_database").?
+        val stub = messenger_load_adapter("sqlcipher4_database").unwrap()
         val result = port_call_read(stub, _db_target(), "delete_everything", "user")
         expect(result.status).to_equal(MESSENGER_PORT_CAPABILITY_UNAVAILABLE)
         expect(result.error.contains("unsupported read verb")).to_be(true)
@@ -234,7 +234,7 @@ describe "devhub messenger port invocation":
     it "a registered adapter serves only its advertised verbs":
         messenger_reset_adapters()
         expect(messenger_register_adapter(_fake_adapter())).to_be(true)
-        val port = messenger_load_adapter("api").?
+        val port = messenger_load_adapter("api").unwrap()
         expect(port_call_read(port, _api_target(), "list_rooms", "user").status).to_equal(MESSENGER_PORT_OK)
         val unadvertised = port_call_read(port, _api_target(), "history", "user")
         expect(unadvertised.status).to_equal(MESSENGER_PORT_CAPABILITY_UNAVAILABLE)
@@ -244,7 +244,7 @@ describe "devhub messenger port invocation":
     it "agent history access hits the body-access policy gate before capabilities":
         messenger_reset_adapters()
         expect(messenger_register_adapter(_fake_adapter())).to_be(true)
-        val port = messenger_load_adapter("api").?
+        val port = messenger_load_adapter("api").unwrap()
         val denied = port_call_read(port, _api_target(), "history", "agent")
         expect(denied.status).to_equal(MESSENGER_PORT_PERMISSION_DENIED)
         expect(denied.exit_code).to_equal(3)
@@ -253,7 +253,7 @@ describe "devhub messenger port invocation":
 
     it "send through a read port is CapabilityUnavailable for api sources":
         messenger_reset_adapters()
-        val stub = messenger_load_adapter("sqlcipher4_database").?
+        val stub = messenger_load_adapter("sqlcipher4_database").unwrap()
         val result = port_call_send(stub, _api_target())
         expect(result.status).to_equal(MESSENGER_PORT_CAPABILITY_UNAVAILABLE)
         expect(result.exit_code).to_equal(4)
@@ -262,7 +262,7 @@ describe "devhub messenger port invocation":
 
     it "send through a read port is PermissionDenied for read-only sources":
         messenger_reset_adapters()
-        val stub = messenger_load_adapter("sqlcipher4_database").?
+        val stub = messenger_load_adapter("sqlcipher4_database").unwrap()
         val result = port_call_send(stub, _db_target())
         expect(result.status).to_equal(MESSENGER_PORT_PERMISSION_DENIED)
         expect(result.exit_code).to_equal(3)
