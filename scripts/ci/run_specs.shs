@@ -27,6 +27,15 @@ case $group in
     *) specs=$(sh scripts/ci/spec_groups.shs "$group") ;;
 esac
 export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+# TEMPORARY, until SIMPLE_LIBRARY in ci.yml has ormastes/simple PR #22469: the async
+# family's json.spl does not pass on three names that jsonrpc.spl and the server modules
+# of mcp_sdk import from it (E-HIR-IMPORT-NAME-004).
+facade=src/lib/nogc_async_mut/mcp_sdk/core/json.spl
+if ! grep -q extract_top_level_field_raw "_simple_stdlib/$facade" && grep -q 'extract_nested_raw$' "_simple_stdlib/$facade"; then
+    sed -i 's/extract_nested_raw$/extract_nested_raw, extract_top_level_field_raw, is_valid_json_id, _parse_json_i64/' "_simple_stdlib/$facade"
+elif git -C _simple_stdlib diff --quiet -- "$facade"; then # not changed by an earlier call
+    echo "::error::$facade no longer needs this step, or has another form: remove or correct it"; exit 1
+fi
 # These load the shader tables, which the compiler cannot take as they are.
 case $group in browser-* | graphics-* | windows) sh scripts/ci/pack_spirv_tables.shs _simple_stdlib build/decode.spl ;; esac
 # The modules this repository imports but does not hold. Nothing here is replaced.
