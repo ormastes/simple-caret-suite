@@ -6,6 +6,7 @@
 # usage: sh scripts/ci/run_specs.shs <group>       a group of spec_groups.shs
 #        sh scripts/ci/run_specs.shs <spec>        that spec alone
 #        sh scripts/ci/run_specs.shs --prove-red   one wrong expectation must fail
+#        sh scripts/ci/run_specs.shs --convert     converts every group, builds nothing
 # $BUILD_SECONDS limits the build (default 14400).
 set -eu
 group=$1
@@ -19,6 +20,9 @@ case $group in
         line=$(grep -nF "$right" "$spec" | cut -d: -f1)
         sed "s/$right/\"no such line\"/" "$spec" > "$wrong"
         specs=$wrong ;;
+    --convert)
+        specs=$(sh scripts/ci/spec_groups.shs | tr -d '[]"' | tr ',' ' ')
+        for name in $specs windows; do sh scripts/ci/spec_groups.shs "$name" > "build/specs-of-$name"; done ;;
     *_spec.spl) specs=$group ;;
     *) specs=$(sh scripts/ci/spec_groups.shs "$group") ;;
 esac
@@ -46,6 +50,15 @@ if [ "$(uname -s)" = Linux ]; then
     export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
 fi
 out=test/helpers/native_specs
+# A spec that cannot be converted fails here, not after hours of building.
+if [ "$group" = --convert ]; then
+    bad=0
+    for name in $specs windows; do
+        sh scripts/native_specs.shs "$out" $(cat "build/specs-of-$name") || { echo "::error::$name cannot be converted"; bad=1; }
+        rm -rf "$out"
+    done
+    exit "$bad"
+fi
 
 build() { # <source file> <program>
     timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && {

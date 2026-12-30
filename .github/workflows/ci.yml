@@ -312,6 +312,11 @@ jobs:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
         run: sh scripts/ci/run_specs.shs --prove-red
 
+      - name: Every spec that runs can be converted
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: sh scripts/ci/run_specs.shs --convert
+
   specs:
     name: Specs (${{ matrix.group }})
     needs: build-and-test
