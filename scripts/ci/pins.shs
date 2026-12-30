@@ -7,6 +7,7 @@
 # Linux: rc.87 is from the release line and has the fix for a crash of the compiler
 #   (034129badcf) and for i32 values from branches (2db85905710). rc.89 is from main and
 #   has neither. rc.90 crashed in CI on 2026-12-30.
+#   rc.91 is not usable: undeclared return types, tuples in `any`. Wait for a later one.
 # Windows: rc.86, the last one that worked there. rc.87 to rc.89 have no package.
 # macOS: rc.88, the only recent one with a package.
 # SIMPLE_LIBRARY: the same commit as in simple-ide. Move all of them together.
