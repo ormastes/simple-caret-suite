@@ -3,9 +3,13 @@
 
 `json_to_string` returns an optional text. Comparing it with a plain text
 without unwrapping it is false, which skipped the image checks of the proxy.
+Natively every read of a JSON value ended the program (see doc/08_tracking/bug/
+native_optional_any_passed_as_any_crashes_2026-12-30.md). A request with another kind of
+JSON value where a text belongs must be refused, never crash.
 """
 use std.spec.*
-use app.llm_caret.server.{multimodal_messages_have_image_v1, validate_proxy_image_messages_with_limits_v1}
+use app.llm_caret.server.{multimodal_messages_have_image_v1, validate_proxy_image_messages_with_limits_v1,
+    openai_messages_to_anthropic_v1, anthropic_messages_to_openai_v1, anthropic_system_text_v1}
 
 fn message(role: text, part: text) -> text:
     "[{{\"role\":\"" + role + "\",\"content\":[" + part + "]}}]"
@@ -40,3 +44,67 @@ describe "image message type checks":
 
     it "accepts a valid inline image":
         expect(check(message("user", url_part("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")), 1)).to_equal("")
+
+# Every kind of JSON value that is not a text.
+val NOT_TEXT = ["7", "null", "true", "[]", "[\"image\"]", "{{}}", "{{\"type\":\"image\"}}"]
+val NOT_DATA_URL = "proxy requires PNG, JPEG, or WebP data URLs"
+val NOT_BASE64 = "only inline base64 image sources are allowed"
+
+fn image_url_part(image_url: text) -> text:
+    "{{\"type\":\"image_url\",\"image_url\":" + image_url + "}}"
+
+fn image_part(source: text) -> text:
+    "{{\"type\":\"image\",\"source\":" + source + "}}"
+
+fn source(kind: text, media_type: text, data: text) -> text:
+    "{{\"type\":" + kind + ",\"media_type\":" + media_type + ",\"data\":" + data + "}}"
+
+describe "malformed image requests":
+    it "finds no image where the type is not a text or missing":
+        for value in NOT_TEXT:
+            expect(multimodal_messages_have_image_v1(message("user", "{{\"type\":" + value + "}}"))).to_equal(false)
+            expect(check(message("user", "{{\"type\":" + value + "}}"), 0)).to_equal("")
+        expect(multimodal_messages_have_image_v1(message("user", "{{}}"))).to_equal(false)
+
+    it "finds no image in a part, a content or a message of another kind":
+        for value in ["7", "null", "true", "\"image\"", "[]"]:
+            expect(multimodal_messages_have_image_v1(message("user", value))).to_equal(false)
+            expect(multimodal_messages_have_image_v1("[{{\"role\":\"user\",\"content\":" + value + "}}]")).to_equal(false)
+            expect(multimodal_messages_have_image_v1("[" + value + "]")).to_equal(false)
+            expect(check("[" + value + "]", 0)).to_equal("")
+        expect(multimodal_messages_have_image_v1("[{{}}]")).to_equal(false)
+
+    it "refuses messages that are not an array":
+        for value in ["7", "null", "\"image\"", "{{}}", "", "[", "not json"]:
+            expect(multimodal_messages_have_image_v1(value)).to_equal(false)
+            expect(check(value, 4)).to_equal("messages must be an array")
+
+    it "refuses an image if the role is not a text or missing":
+        val part = url_part("data:image/png;base64,AAAA")
+        for value in NOT_TEXT:
+            expect(check("[{{\"role\":" + value + ",\"content\":[" + part + "]}}]", 4)).to_equal("image input parts require a user message")
+        expect(check("[{{\"content\":[" + part + "]}}]", 4)).to_equal("image input parts require a user message")
+
+    it "refuses an image_url of another kind":
+        for value in NOT_TEXT:
+            expect(check(message("user", image_url_part(value)), 4)).to_equal(NOT_DATA_URL)
+            expect(check(message("user", image_url_part("{{\"url\":" + value + "}}")), 4)).to_equal(NOT_DATA_URL)
+        expect(check(message("user", "{{\"type\":\"image_url\"}}"), 4)).to_equal(NOT_DATA_URL)
+
+    it "refuses an image source of another kind":
+        for value in NOT_TEXT:
+            expect(check(message("user", image_part(value)), 4)).to_equal(NOT_BASE64)
+            expect(check(message("user", image_part(source(value, "\"image/png\"", "\"AAAA\""))), 4)).to_equal(NOT_BASE64)
+            expect(check(message("user", image_part(source("\"base64\"", value, "\"AAAA\""))), 4)).to_equal(NOT_DATA_URL)
+            expect(check(message("user", image_part(source("\"base64\"", "\"image/png\"", value))), 4)).to_equal("image Base64 payload is malformed")
+        expect(check(message("user", "{{\"type\":\"image\"}}"), 4)).to_equal(NOT_BASE64)
+
+    it "converts requests with values of another kind to empty texts":
+        for value in NOT_TEXT:
+            val text_part = "{{\"type\":\"text\",\"text\":" + value + "}}"
+            expect(openai_messages_to_anthropic_v1(message("user", text_part))).to_equal(message("user", "{{\"type\":\"text\",\"text\":\"\"}}"))
+            expect(openai_messages_to_anthropic_v1(message("user", "{{\"type\":" + value + "}}"))).to_equal(message("user", ""))
+            expect(openai_messages_to_anthropic_v1("[{{\"role\":" + value + ",\"content\":\"hi\"}}]")).to_equal("[]")
+            expect(anthropic_messages_to_openai_v1("[{{\"role\":" + value + ",\"content\":[]}}]")).to_equal(message("", ""))
+            expect(anthropic_system_text_v1(message("system", text_part))).to_equal("")
+            expect(anthropic_system_text_v1("[{{\"role\":" + value + ",\"content\":\"hi\"}}]")).to_equal("")
