@@ -118,6 +118,7 @@ test/02_integration/app/scv_tree_file_link_safety_spec.spl | with_scv
 test/02_integration/app/scv_tree_object_safety_spec.spl | with_scv
 test/02_integration/app/scv_verify_backends_spec.spl | with_scv
 test/02_integration/app/scv_wasm_executor_spec.spl | with_scv
+test/01_unit/app/devhub/wiki_backend_routing_spec.spl | with_devhub
 test/03_system/app/devhub/feature/devhub_cli_process_spec.spl | with_devhub
 test/03_system/app/devhub/messenger/messenger_read_verbs_damaged_store_spec.spl | with_devhub
 test/03_system/app/devhub/messenger/messenger_read_verbs_history_edges_spec.spl | with_devhub

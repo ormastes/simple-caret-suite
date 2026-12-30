@@ -12,6 +12,9 @@ paths, so on an aarch64 Linux host they never looked at
 itself resolves to there -- and exited 127. The provenance gate in
 bin/devhub (scripts/lib/simple-runtime-provenance.shs, which
 refuses a Rust seed) is deliberate and is NOT changed by this fix.
+
+This repository has bin/devhub and bin/caret. The other launchers are in
+ormastes/simple, whose copy of this spec checks them.
 """
 
 use std.spec.step
@@ -24,7 +27,7 @@ describe "App launchers list the aarch64 Linux release runtime":
     it "lists it in every launcher that lists the x86_64 Linux runtime":
         # @req REQ-SSPEC-APP
         step("read each launcher and check its candidate list")
-        for name in ["devhub", "caret", "itf", "dash", "portal", "sj", "simple-interp"]:
+        for name in ["devhub", "caret"]:
             val source = rt_file_read_text("bin/" + name) ?? ""
             expect(source).to_contain("release/x86_64-unknown-linux-gnu/simple")
             expect(source).to_contain(_AARCH64)
