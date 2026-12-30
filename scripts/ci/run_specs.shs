@@ -83,14 +83,6 @@ compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --forma
 
 build() { # <source file> <program>
     rc=0; compile "$1" "$2" || rc=$?
-    # rc.89 can read a freed record of a module without code and crash (ormastes/simple:
-    # stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22, fixed by
-    # 034129badcf). Remove this with the first compiler that has the fix.
-    if [ "$rc" -eq 139 ]; then
-        tail -n 3 "$2.log"
-        echo "::warning::$1: the compiler crashed (exit 139), second attempt" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
-        rc=0; compile "$1" "$2" || rc=$?
-    fi
     [ "$rc" -ne 0 ] || {
         if [ -r /proc/self/cgroup ]; then
             (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
