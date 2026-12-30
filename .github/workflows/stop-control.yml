@@ -115,6 +115,14 @@ jobs:
               static extern int RtlAdjustPrivilege(int privilege, bool enable, bool thread, out bool before);
               [DllImport("ntdll.dll")]
               static extern int NtCreatePagingFile(ref Name path, ref long min, ref long max, uint priority);
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+              static extern uint QueryDosDevice(string drive, System.Text.StringBuilder device, uint size);
+              // The kernel takes the device name of the drive only, not its letter.
+              public static string Device(string drive) {
+                  var device = new System.Text.StringBuilder(260);
+                  QueryDosDevice(drive, device, 260);
+                  return device.ToString();
+              }
               public static int Add(string path, long bytes) {
                   bool before;
                   int status = RtlAdjustPrivilege(15, true, false, out before);
@@ -127,7 +135,7 @@ jobs:
               }
           }
           '@
-          $status = [PageFile]::Add('\??\C:\specs.sys', 32GB)
+          $status = [PageFile]::Add([PageFile]::Device('C:') + '\specs.sys', 32GB)
           if ($status -ne 0) { throw ('NtCreatePagingFile: 0x{0:X8}' -f $status) }
           Get-CimInstance Win32_OperatingSystem | Format-List TotalVirtualMemorySize, FreeVirtualMemory
           Get-PSDrive C | Format-List Free
