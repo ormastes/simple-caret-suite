@@ -86,12 +86,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          eval "$(grep -E '^LLVM_MINGW_PIN_(VERSION|SHA256)=' _simple_stdlib/scripts/setup/bootstrap-prereqs.shs)"
-          name="llvm-mingw-${LLVM_MINGW_PIN_VERSION}-ucrt-x86_64"
+          pin() { sed -nE "s/^LLVM_MINGW_PIN_$1=\"([0-9a-f]+)\"\r?\$/\1/p" _simple_stdlib/scripts/setup/bootstrap-prereqs.shs; }
+          version=$(pin VERSION); sha256=$(pin SHA256)
+          [ -n "$version" ] && [ -n "$sha256" ] || { echo "::error::no llvm-mingw pin"; exit 1; }
+          name="llvm-mingw-${version}-ucrt-x86_64"
           root="$HOME/.simple/toolchains"
           mkdir -p "$root"
-          gh release download "$LLVM_MINGW_PIN_VERSION" --repo mstorsjo/llvm-mingw -p "$name.zip" -D "$root"
-          echo "${LLVM_MINGW_PIN_SHA256}  $root/$name.zip" | sha256sum -c -
+          gh release download "$version" --repo mstorsjo/llvm-mingw -p "$name.zip" -D "$root"
+          echo "${sha256}  $root/$name.zip" | sha256sum -c -
           "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$root/$name.zip")" -C "$(cygpath -w "$root")"
           test -x "$root/$name/bin/clang.exe"
           # The compiler of the release does not find this folder by itself.
