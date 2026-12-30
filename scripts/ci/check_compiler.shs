@@ -6,6 +6,7 @@
 set -eu
 case $1 in
     *-linux-x86_64.spk) pinned=$SIMPLE_COMPILER_LINUX; want=$SIMPLE_COMPILER_LINUX_SHA256 ;;
+    *-linux-aarch64.spk) pinned=$SIMPLE_COMPILER_LINUX; want=$SIMPLE_COMPILER_LINUX_ARM_SHA256 ;;
     *-windows-x86_64.spk) pinned=$SIMPLE_COMPILER_WINDOWS; want=$SIMPLE_COMPILER_WINDOWS_SHA256 ;;
     *-darwin-arm64.spk) pinned=$SIMPLE_COMPILER_MACOS; want=$SIMPLE_COMPILER_MACOS_SHA256 ;;
     *) pinned=none ;;

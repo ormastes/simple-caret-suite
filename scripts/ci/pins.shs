@@ -9,13 +9,14 @@
 #   has neither. rc.90 crashed in CI on 2026-12-30.
 # Windows: rc.86, the last one that worked there. rc.87 to rc.89 have no package.
 # macOS: rc.88, the only recent one with a package.
-# *_SHA256: of simple-bootstrap-*-<linux-x86_64|windows-x86_64|darwin-arm64>.spk in that
+# *_SHA256: of simple-bootstrap-*-<platform>.spk in that
 #   release. Its own .sha256 does not tell whether somebody has replaced both files.
 # SIMPLE_LIBRARY: the same commit as in simple-ide. Move all of them together.
 set -eu
 cat >> "$GITHUB_ENV" <<'PINS'
 SIMPLE_COMPILER_LINUX=rc-1.0.0-rc.87
 SIMPLE_COMPILER_LINUX_SHA256=081498a4f4fd6daa4c945f5c933a6969653ec55eb86abc00de298ba019cb14e9
+SIMPLE_COMPILER_LINUX_ARM_SHA256=6ec8fefe02b06c7ff78470b4c23a03cba1f51c60e5e1a139fd77aa4c8b84843e
 SIMPLE_COMPILER_WINDOWS=rc-1.0.0-rc.86
 SIMPLE_COMPILER_WINDOWS_SHA256=c28ccb6422d3493a0cad5384760a50c2ae6bd5b7830fe987be91337eebddf5bf
 SIMPLE_COMPILER_MACOS=rc-1.0.0-rc.88
