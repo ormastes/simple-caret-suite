@@ -125,18 +125,16 @@ The interpreter (Rust seed) is right in all but one: `[q]` shares there too.
 group orchestrator-1 this fails `container_execution_v2_spec:105` and `:108`,
 `agent_preflight_binding_v1_spec:90` and `container_service_user_v2_spec:74`.
 
-Specs of the groups orchestrator-1 and orchestrator-2 (CI run 52748164143) change such copies too. For
-`placement_spec` and `host_signed_prepare_spec` a small program showed that this is the cause; for the
-others it is likely, not shown. The small program built with rc.87
-(Linux aarch64) also shares a list inside a copied struct (`var c = a; c.sub.list[0] = ..`) and a
-struct from `.unwrap()` (`val x = made().unwrap(); var w = x; w.id = ..`).
+Specs of the groups orchestrator-1 and orchestrator-2 (CI run 52748164143) change such copies too. A
+small program built with rc.87 (Linux aarch64) also shares a list inside a copied struct
+(`var c = a; c.sub.list[0] = ..`) and a struct from `.unwrap()`
+(`val x = made().unwrap(); var w = x; w.id = ..`).
 
-- `placement_spec`, `host_signed_prepare_spec`, `host_primary_attach_record_v1_spec` and
-  `windows_simple_container_adapter_recovery_v2_spec` make a new value for each case now and
-  expect the same as before. CI has not run them yet.
-- Group orchestrator-1 of the same run: `container_primary_attach_v1_spec`,
-  `container_terminal_session_v1_spec`, `controller_container_dispatch_v2_spec`,
-  `controller_parent_budget_spec` and `controller_workload_fence_spec` do the same.
-- `host_prepare_replay_spec` waits, likely for this: the copies are in its fixture, which is in ormastes/simple.
+- These make a new value for each case now and expect the same as before: `placement_spec`,
+  `host_signed_prepare_spec`, `host_primary_attach_record_v1_spec`,
+  `windows_simple_container_adapter_recovery_v2_spec`, `controller_workload_fence_spec`,
+  `controller_container_dispatch_v2_spec` and `controller_parent_budget_spec`. All pass in the
+  interpreter; CI has not run them yet.
+- `host_prepare_replay_spec` waits: the copies are in its fixture, which is in ormastes/simple.
 
 ormastes/simple commit f31da591256 copies most of the forms. rc.87 does not contain it, rc.90 does.

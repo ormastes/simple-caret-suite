@@ -232,10 +232,12 @@ describe "one existing parent operation bounds aggregate helper resources":
         expect(controller_parent_budget_decode_v1(head + ", maximumCpuMillis: 6000" + "}\n").is_err()).to_equal(true)
         expect(controller_parent_budget_decode_v1(bytes.replace("maximumCpuMillis: 6000", "maximumCpuMillis: 9223372036854775808")).is_err()).to_equal(true)
         var maximum = fixture.budget
-        maximum.maximum_cpu_millis = 9223372036854775807
-        maximum.maximum_memory_bytes = 9223372036854775807
+        maximum.maximum_cpu_millis = 9999999999999999
+        maximum.maximum_memory_bytes = 9999999999999999
         val maximum_bytes = controller_parent_budget_bytes_v1(maximum).unwrap()
-        expect(controller_parent_budget_decode_v1(maximum_bytes).unwrap().maximum_cpu_millis == 9223372036854775807).to_equal(true)
+        expect(controller_parent_budget_decode_v1(maximum_bytes).unwrap().maximum_cpu_millis == 9999999999999999).to_equal(true)
+        maximum.maximum_cpu_millis = 10000000000000000
+        expect(controller_parent_budget_bytes_v1(maximum).unwrap_err() == "parent-budget-value-invalid").to_equal(true)
         val oversized = "é".repeat(8193)
         expect(str_len(oversized) == 16386).to_equal(true)
         expect(controller_parent_budget_decode_v1(oversized).unwrap_err() == "parent-budget-source-size").to_equal(true)

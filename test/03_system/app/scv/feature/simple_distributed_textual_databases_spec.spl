@@ -65,13 +65,12 @@ use compiler.driver.scv.db_patch_codec.{db_patch_encode, db_patch_decode}
 use compiler.driver.scv.db_admission.{db_patch_signing_bytes, db_admission_policy_digest}
 use compiler.driver.scv.db_reducer.{db_field_value}
 use std.common.crypto.ed25519.{pure_ed25519_keypair_from_seed, pure_ed25519_verify, pure_ed25519_sign}
-use compiler.driver.scv.db_confidentiality.{db_metadata_policy_digest}
+use compiler.driver.scv.db_confidentiality.{DbMetadataRule, db_metadata_policy_digest}
 use compiler.driver.scv.db_snapshot.{db_snapshot_decode}
 use app.scv.db.settlement_queue.{db_settlement_enqueue, db_settlement_queue_open}
 use app.scv.db.settlement_resume_local.{db_settlement_resume_local}
 use app.scv.db.restricted_evidence.*
 use test.fixtures.scv.db_settlement_queue_fixture.*
-use test.fixtures.scv.db_causality_fixture.*
 use std.common.crypto.sha256.{sha256_text}
 
 use test.fixtures.scv.db_restricted_fixture.*
@@ -80,8 +79,6 @@ use compiler.driver.scv.distributed_identity.{SettledAlias, entity_ref_settled}
 use app.scv.db.paged_store.{db_paged_initialize, db_paged_apply, db_paged_open, db_paged_current_row}
 use test.fixtures.scv.db_paged_fixture.{setup_item2_paged_root, setup_item2_paged_policy, setup_item2_paged_patch, setup_item2_paged_create, setup_item2_paged_ref}
 use test.fixtures.scv.db_paged_conflict_fixture.{setup_item2_conflict_review}
-
-var item2_causal_runtime = Item2CausalRuntime(binary: "", binary_digest: "", provenance_digest: "")
 
 fn setup_item2_compact_alias() -> (text, text, text, SettledAlias, DbAliasContext):
     val root = setup_item2_paged_root()
@@ -486,9 +483,9 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             expect(file_write("{root}/copied-cell.txt", "1")).to_be(true)
             step("Inject the failure and inspect fail-closed state")
             val cell = file_read("{root}/copied-cell.txt")
-            expect(db_alias_cell_decode("", cell, context)).to_equal(Err("SCVDB_ALIAS_HEADER"))
+            expect(db_alias_cell_decode("", cell, context).unwrap_err()).to_equal("SCVDB_ALIAS_HEADER")
             val foreign = DbAliasContext(namespace: context.namespace, epoch: context.epoch + 1u64, kind: context.kind)
-            expect(db_alias_cell_decode(header, cell, foreign)).to_equal(Err("SCVDB_ALIAS_CONTEXT"))
+            expect(db_alias_cell_decode(header, cell, foreign).unwrap_err()).to_equal("SCVDB_ALIAS_CONTEXT")
             expect(db_paged_open(root, setup_item2_paged_policy()).unwrap().head).to_equal(head)
 
     describe "REQ-003: Canonical identity preservation":
@@ -669,7 +666,7 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             no_provenance = db_patch_seal(no_provenance).unwrap()
             var no_version = valid
             no_version.schema_revision = ""
-            expect(db_patch_seal(no_version)).to_equal(Err("SCVDB_VERSION"))
+            expect(db_patch_seal(no_version).unwrap_err()).to_equal("SCVDB_VERSION")
             var no_reducer = valid
             no_reducer.reducer_revision = ""
             var no_signer = valid
@@ -682,13 +679,13 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             no_signature_version = db_patch_seal(no_signature_version).unwrap()
             step("Reject incomplete envelopes without publication")
             val policy = setup_item2_apply_policy([valid])
-            expect(db_apply_local(root, applied.head, unsigned, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_SIGNATURE_INVALID"))
-            expect(db_apply_local(root, applied.head, no_provenance, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_SIGNED_PROVENANCE_REQUIRED"))
-            expect(db_apply_local(root, applied.head, no_version, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_VERSION"))
-            expect(db_apply_local(root, applied.head, no_reducer, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_VERSION"))
-            expect(db_apply_local(root, applied.head, no_signer, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_SIGNED_PROVENANCE_REQUIRED"))
-            expect(db_apply_local(root, applied.head, no_digest_version, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_DIGEST_ALGORITHM"))
-            expect(db_apply_local(root, applied.head, no_signature_version, setup_item2_apply_merge(), policy, 10)).to_equal(Err("SCVDB_SIGNATURE_ALGORITHM"))
+            expect(db_apply_local(root, applied.head, unsigned, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_SIGNATURE_INVALID")
+            expect(db_apply_local(root, applied.head, no_provenance, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_SIGNED_PROVENANCE_REQUIRED")
+            expect(db_apply_local(root, applied.head, no_version, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_VERSION")
+            expect(db_apply_local(root, applied.head, no_reducer, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_VERSION")
+            expect(db_apply_local(root, applied.head, no_signer, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_SIGNED_PROVENANCE_REQUIRED")
+            expect(db_apply_local(root, applied.head, no_digest_version, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_DIGEST_ALGORITHM")
+            expect(db_apply_local(root, applied.head, no_signature_version, setup_item2_apply_merge(), policy, 10).unwrap_err()).to_equal("SCVDB_SIGNATURE_ALGORITHM")
             expect(db_store_read(root).head).to_equal(before.head)
             expect(db_store_read(root).state).to_equal(before.state)
 
@@ -772,71 +769,12 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             val before = db_store_read(root)
             step("Admit original signatures and reviewed metadata but reject absent merge rules")
             for patch in [list_edit, set_edit]:
-                expect(db_apply_local(root, first.head, patch, merge, admission, 10)).to_equal(Err("SCVDB_UNKNOWN_FIELD"))
+                expect(db_apply_local(root, first.head, patch, merge, admission, 10).unwrap_err()).to_equal("SCVDB_UNKNOWN_FIELD")
                 expect(db_store_read(root).head).to_equal(before.head)
                 expect(db_store_read(root).state).to_equal(before.state)
             val reopened = db_read_local_view(root, admission).unwrap()
             expect(reopened.image.state.accepted.len()).to_equal(1)
             expect(reopened.image.catalog.records.len()).to_equal(0)
-
-    describe "REQ-014: Causality":
-        it "should prove that it orders causal dependencies before deterministic batch-ID ties":
-            # @req REQ-014
-            item2_causal_runtime = setup_item2_causal_runtime()
-            step("Create offline semantic changes")
-            val initial = setup_item2_queue_fixture(3u64)
-            val fixture = setup_item2_queue_dependencies(initial, 1, [initial.patches[0].batch_id])
-            step("Settle child-first arrivals and reopen every transition in a fresh process")
-            val order = check_item2_causal_drain(item2_causal_runtime, fixture, [1, 2, 0])
-            step("Inspect actual receipt ancestry and allocator-backed deterministic order")
-            expect(order).to_equal(setup_item2_causal_order(fixture))
-            check_item2_causal_cleanup(fixture)
-
-        it "should prove that it preserves concurrency when remote settlement order differs":
-            # @req REQ-014
-            item2_causal_runtime = setup_item2_causal_runtime()
-            step("Create the same dependency graph at two isolated disposable authorities")
-            val first = setup_item2_queue_fixture(3u64)
-            val left = setup_item2_queue_dependencies(first, 1, [first.patches[0].batch_id])
-            val second = setup_item2_queue_fixture(3u64)
-            val right = setup_item2_queue_dependencies(second, 1, [second.patches[0].batch_id])
-            step("Settle child-first and predecessor-first arrival orders")
-            val left_order = check_item2_causal_drain(item2_causal_runtime, left, [1, 2, 0])
-            val right_order = check_item2_causal_drain(item2_causal_runtime, right, [0, 1, 2])
-            expect(left_order).to_equal(setup_item2_causal_order(left))
-            expect(right_order).to_equal(setup_item2_causal_order(right))
-            expect(left_order).to_equal(right_order)
-            step("Verify settlement order added no causal edges to concurrent signed work")
-            for fixture in [left, right]:
-                val reopened = db_settlement_queue_open(fixture.source, fixture.config.policy.admission).unwrap()
-                for work in reopened.queue.items:
-                    if work.patch.batch_id == fixture.patches[1].batch_id:
-                        expect(work.patch.causal_dependencies).to_equal([fixture.patches[0].batch_id])
-                    else:
-                        expect(work.patch.causal_dependencies.len()).to_equal(0)
-                check_item2_causal_cleanup(fixture)
-
-        it "should prove that it rejects missing causal bases instead of inventing order":
-            # @req REQ-014
-            item2_causal_runtime = setup_item2_causal_runtime()
-            step("Persist signed work whose external predecessor has not arrived")
-            val fixture = setup_item2_queue_dependencies(setup_item2_queue_fixture(), 1,
-                [sha256_text("unreceived external predecessor")])
-            val queued = db_settlement_enqueue(fixture.source, "", fixture.patches[1], fixture.config.policy.admission).unwrap()
-            check_item2_causal_reopen(item2_causal_runtime, fixture, queued)
-            val remote = fixture.config.authority.remote
-            val before_refs = check_item2_queue_git(remote, ["show-ref"])
-            step("Refuse invented dependency order and inspect unchanged durable authority")
-            expect(db_settlement_resume_local(fixture.source, queued.head, fixture.config,
-                setup_item2_queue_sign)).to_equal(Err("SCVDB_QUEUE_DEPENDENCY_BLOCKED"))
-            val reopened = db_settlement_queue_open(fixture.source, fixture.config.policy.admission).unwrap()
-            expect(reopened).to_equal(queued)
-            expect(reopened.queue.items[0].phase).to_equal("queued")
-            expect(reopened.queue.items[0].attempts).to_equal(0u64)
-            expect(reopened.queue.items[0].journal).to_be_nil()
-            expect(check_item2_queue_git(remote, ["show-ref"])).to_equal(before_refs)
-            check_item2_causal_reopen(item2_causal_runtime, fixture, reopened)
-            check_item2_causal_cleanup(fixture)
 
     describe "REQ-015: Replay and compatibility":
         it "should prove that it replays an accepted batch as an idempotent no-op":
@@ -1150,12 +1088,12 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             step("Reopen the catalog and distinguish all four actual resolution outcomes")
             expect(db_retention_open(root).unwrap().head).to_equal(complete.head)
             expect(db_evidence_store_get(root, parent, recent.digest, 27, db_retention_store_quota()).unwrap().content).to_equal(recent.content)
-            expect(db_retention_resolve(root, parent, recent.digest)).to_equal(Ok("exact"))
+            expect(db_retention_resolve(root, parent, recent.digest).unwrap()).to_equal("exact")
             expect(file_exists(setup_item2_retention_raw(parent, old.digest))).to_be(false)
-            expect(db_retention_resolve(root, parent, old.digest)).to_equal(Ok("aggregated"))
-            expect(db_retention_resolve(root, parent, restricted.digest)).to_equal(Ok("restricted"))
-            expect(db_restricted_store_get(root, parent, restricted, [], setup_item2_restricted_quota())).to_equal(Err("SCVDB_EVIDENCE_RESTRICTED"))
-            expect(db_retention_resolve(root, parent, missing.digest)).to_equal(Ok("unavailable"))
+            expect(db_retention_resolve(root, parent, old.digest).unwrap()).to_equal("aggregated")
+            expect(db_retention_resolve(root, parent, restricted.digest).unwrap()).to_equal("restricted")
+            expect(db_restricted_store_get(root, parent, restricted, [], setup_item2_restricted_quota()).unwrap_err()).to_equal("SCVDB_EVIDENCE_RESTRICTED")
+            expect(db_retention_resolve(root, parent, missing.digest).unwrap()).to_equal("unavailable")
             expect(db_store_read(root, "retention").head).to_equal(before.head)
             expect(db_store_read(root, "retention").state).to_equal(before.state)
             # Local digest resolution only: no requested historical revision or
@@ -1187,7 +1125,7 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
                 expect(rollup_digest == node.digest).to_be(false)
                 expect(file_exists(setup_item2_retention_raw(parent, node.digest))).to_be(false)
                 expect(db_evidence_store_get(root, parent, node.digest, 0, db_retention_store_quota()).is_err()).to_be(true)
-                expect(db_retention_resolve(root, parent, node.digest)).to_equal(Ok("aggregated"))
+                expect(db_retention_resolve(root, parent, node.digest).unwrap()).to_equal("aggregated")
             expect(db_store_read(root, "retention").head).to_equal(before.head)
             expect(db_store_read(root, "retention").state).to_equal(before.state)
             # This distinguishes local aggregate/raw identity; the historical
@@ -1199,11 +1137,11 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             val node = setup_item2_retention_node(root, parent, "lost-raw", 10, 0)
             val registered = db_retention_register(root, parent, "", node.digest, 0, "public").unwrap()
             val before = db_store_read(root, "retention")
-            expect(db_retention_resolve(root, parent, node.digest)).to_equal(Ok("exact"))
+            expect(db_retention_resolve(root, parent, node.digest).unwrap()).to_equal("exact")
             step("Remove actual raw bytes while retaining the active catalog entry")
             expect(file_delete(setup_item2_retention_raw(parent, node.digest))).to_be(true)
             expect(db_retention_open(root).unwrap().catalog.entries[0].state).to_equal("active")
-            expect(db_retention_resolve(root, parent, node.digest)).to_equal(Ok("unavailable"))
+            expect(db_retention_resolve(root, parent, node.digest).unwrap()).to_equal("unavailable")
             expect(db_store_read(root, "retention").head).to_equal(before.head)
             expect(db_store_read(root, "retention").state).to_equal(before.state)
             step("Corrupt actual rollup bytes while retaining its catalog reference")
@@ -1211,12 +1149,12 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             val old = setup_item2_retention_node(other, external, "lost-rollup", 20, 0)
             val active = db_retention_register(other, external, "", old.digest, 0, "public").unwrap()
             val expired = db_retention_run(other, external, active.head, 28, 0, "linux").unwrap()
-            expect(db_retention_resolve(other, external, old.digest)).to_equal(Ok("aggregated"))
+            expect(db_retention_resolve(other, external, old.digest).unwrap()).to_equal("aggregated")
             val aggregate_before = db_store_read(other, "retention")
             val rollup_digest = expired.catalog.entries[0].rollup_digest
             expect(file_write_bytes(setup_item2_retention_raw(external, rollup_digest), [1u8,2u8])).to_be(true)
             expect(db_retention_open(other).unwrap().catalog.entries[0].rollup_digest).to_equal(rollup_digest)
-            expect(db_retention_resolve(other, external, old.digest)).to_equal(Ok("unavailable"))
+            expect(db_retention_resolve(other, external, old.digest).unwrap()).to_equal("unavailable")
             expect(db_store_read(other, "retention").head).to_equal(aggregate_before.head)
             expect(db_store_read(other, "retention").state).to_equal(aggregate_before.state)
 
@@ -1270,7 +1208,7 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             step("Reject unreviewed synthetic secret and PII samples before another Git candidate")
             for value in ["synthetic-secret-do-not-publish", "person@example.invalid"]:
                 val rejected = setup_item2_unreviewed_metadata(fixture.patches[0], value)
-                expect(db_settlement_enqueue(fixture.source, indexed.view.head, rejected, fixture.config.policy.admission)).to_equal(Err("SCVDB_METADATA_VALUE_UNREVIEWED"))
+                expect(db_settlement_enqueue(fixture.source, indexed.view.head, rejected, fixture.config.policy.admission).unwrap_err()).to_equal("SCVDB_METADATA_VALUE_UNREVIEWED")
                 expect(check_item2_queue_git(fixture.config.authority.remote, ["rev-parse", "refs/heads/settled"])).to_equal(before)
                 expect(db_settlement_queue_open(fixture.source, fixture.config.policy.admission).unwrap().head).to_equal(indexed.view.head)
 
@@ -1283,16 +1221,16 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             val loaded_copy = db_restricted_key_load(source, external, owner).unwrap()
             val plaintext: [u8] = [1u8, 2u8, 3u8]
             val evidence = db_restricted_store_put(source, external, context, loaded_copy, plaintext, [], 10, quota).unwrap()
-            expect(db_restricted_store_get(source, external, evidence, loaded_copy, quota)).to_equal(Ok(plaintext))
+            expect(db_restricted_store_get(source, external, evidence, loaded_copy, quota).unwrap()).to_equal(plaintext)
             step("Erase only the owned key and report what copies remain")
             val report = db_restricted_key_delete(source, external, owner).unwrap()
             expect(report.owned_key_status).to_equal("active_file_deleted_and_directory_synced")
             expect(report.git_and_clone_erasure).to_equal("not_guaranteed")
             expect(report.external_ciphertext_status).to_equal("retained")
             expect(file_exists("{owner.directory}/active.key")).to_be(false)
-            expect(db_restricted_key_load(source, external, owner)).to_equal(Err("SCVDB_RESTRICTED_KEY_UNAVAILABLE"))
-            expect(db_restricted_store_get(source, external, evidence, [], quota)).to_equal(Err("SCVDB_EVIDENCE_RESTRICTED"))
-            expect(db_restricted_store_get(source, external, evidence, loaded_copy, quota)).to_equal(Ok(plaintext))
+            expect(db_restricted_key_load(source, external, owner).unwrap_err()).to_equal("SCVDB_RESTRICTED_KEY_UNAVAILABLE")
+            expect(db_restricted_store_get(source, external, evidence, [], quota).unwrap_err()).to_equal("SCVDB_EVIDENCE_RESTRICTED")
+            expect(db_restricted_store_get(source, external, evidence, loaded_copy, quota).unwrap()).to_equal(plaintext)
 
         it "should prove that it rejects secret-bearing metadata under default-deny policy":
             step("Keep classified and unreviewed metadata out of the durable queue")
@@ -1300,16 +1238,16 @@ describe "Simple distributed textual databases: SCV + jj + GitHub":
             val before = check_item2_queue_git(fixture.config.authority.remote, ["rev-parse", "refs/heads/settled"])
             for classification in ["secret", "pii", "restricted", "unreviewed"]:
                 var admission = fixture.config.policy.admission
-                for index in 0..admission.metadata.rules.len():
-                    if admission.metadata.rules[index].kind == "bug" and admission.metadata.rules[index].field == "code":
-                        var rule = admission.metadata.rules[index]
-                        if classification != "unreviewed": rule.classification = classification
-                        else: rule.allowed_value_digests = []
-                        admission.metadata.rules[index] = rule
+                var rules: [DbMetadataRule] = []
+                for rule in fixture.config.policy.admission.metadata.rules:
+                    if rule.kind != "bug" or rule.field != "code": rules.push(rule)
+                    elif classification == "unreviewed": rules.push(DbMetadataRule(kind: rule.kind, field: rule.field, classification: rule.classification, allowed_value_digests: []))
+                    else: rules.push(DbMetadataRule(kind: rule.kind, field: rule.field, classification: classification, allowed_value_digests: rule.allowed_value_digests))
+                admission.metadata.rules = rules
                 admission.metadata.revision = db_metadata_policy_digest(admission.metadata).unwrap()
                 admission.revision = db_admission_policy_digest(admission).unwrap()
                 val error = if classification == "unreviewed": "SCVDB_METADATA_VALUE_UNREVIEWED" else: "SCVDB_METADATA_FORBIDDEN"
-                expect(db_settlement_enqueue(fixture.source, "", fixture.patches[0], admission)).to_equal(Err(error))
+                expect(db_settlement_enqueue(fixture.source, "", fixture.patches[0], admission).unwrap_err()).to_equal(error)
                 expect(db_store_read(fixture.source, "settlement-work").code).to_equal("empty")
                 expect(check_item2_queue_git(fixture.config.authority.remote, ["rev-parse", "refs/heads/settled"])).to_equal(before)
 

@@ -66,3 +66,5 @@ both sides are the same literal.
   `src/app/scv/db/checkpoint_validation.spl:270` compare
   `accepted.get(id) != Some(batch)`. A compiled SCV can refuse a valid
   checkpoint with `SCVDB_CHECKPOINT_ACCEPTED_REGRESSION`.
+- `simple_distributed_textual_databases_spec` (group scv-4): 34 checks. It compares the text of
+  `.unwrap()` and `.unwrap_err()` now.

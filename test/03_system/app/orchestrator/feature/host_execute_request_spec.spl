@@ -42,6 +42,13 @@ fn execute_shape_fixture() -> HostExecuteRequestV1:
         receipt: host_reservation_receipt_v1(intent, operation).unwrap(), plan: plan,
         request_bytes: opaque, signed: signed, approval: approval)
 
+# A canonical object of exactly `size` bytes; the host refuses any other kind of body.
+fn execute_body_of(size: i64) -> text:
+    val empty = str_len(sdn_encode_canonical(SdnValue.Dict({"opaque": SdnValue.String("")})) + "\n")
+    val rest = size - empty
+    val odd = if rest % 2 == 1: "x" else: ""
+    sdn_encode_canonical(SdnValue.Dict({"opaque": SdnValue.String("é".repeat(rest / 2) + odd)})) + "\n"
+
 describe "host execute request envelope shape and integrity":
     it "round trips exact envelope bytes without claiming signed authorization":
         step("Round trips exact envelope bytes without claiming signed authorization")
@@ -138,12 +145,14 @@ describe "host execute request envelope shape and integrity":
         step("Check multibyte bodies immediately below and above the byte ceiling")
         var request = execute_shape_fixture()
         # UTF-8 byte ceiling, not a count of scalar characters.
-        request.request_bytes = "\"" + "é".repeat(524286) + "\"\n"
+        request.request_bytes = execute_body_of(1048575)
         expect(str_len(request.request_bytes) == 1048575).to_equal(true)
         expect(host_execute_request_encode_v1(request).is_ok()).to_equal(true)
-        request.request_bytes = "\"" + "é".repeat(524288) + "\"\n"
+        request.request_bytes = execute_body_of(1048579)
         expect(str_len(request.request_bytes) == 1048579).to_equal(true)
         expect(host_execute_request_encode_v1(request).unwrap_err() == "host-execute-request-body-size").to_equal(true)
+        request.request_bytes = "\"text\"\n"
+        expect(host_execute_request_encode_v1(request).unwrap_err() == "host-execute-request-body-object-required").to_equal(true)
         val outer = "é".repeat(1048577)
         expect(str_len(outer) == 2097154).to_equal(true)
         expect(host_execute_request_decode_v1(outer).unwrap_err() == "host-execute-request-too-large").to_equal(true)
