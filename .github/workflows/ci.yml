@@ -319,6 +319,8 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      # The runners are shared with the other repositories of the account.
+      max-parallel: 8
       matrix:
         group: ${{ fromJSON(needs.build-and-test.outputs.groups) }}
     steps:
