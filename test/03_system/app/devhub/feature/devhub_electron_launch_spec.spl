@@ -1,0 +1,29 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-DEVHUB-TERM-001
+"""
+# DevHub opens its window with the Electron of tools/electron-shell
+
+`bin/devhub --gui` must start the installed Electron with the application path, else
+Electron shows its welcome screen. tools/electron-shell is in ormastes/simple; run
+`npm install` in it first.
+"""
+
+use std.spec.*
+use std.spec.step
+use app.ui.electron.app_launcher.{resolve_electron_app_launch,
+    electron_app_launch_args}
+
+describe "REQ-DEVHUB-TERM-001: DevHub starts the installed Electron":
+    it "should launch the resolved Electron application instead of its welcome screen":
+        # @req REQ-DEVHUB-TERM-001
+        step("Resolve the managed Electron package and build the launch arguments")
+        val launch = resolve_electron_app_launch(".")
+        val args = electron_app_launch_args(launch.package_dir,
+            "http://127.0.0.1:8765/", "")
+
+        step("Require a real package manifest and an explicit application path")
+        expect(launch.ready).to_be(true)
+        expect(launch.package_dir).to_end_with("tools/electron-shell")
+        expect(args[1]).to_equal(launch.package_dir)
+        expect(args[2]).to_equal("--url")
+        expect(args[3]).to_equal("http://127.0.0.1:8765/")

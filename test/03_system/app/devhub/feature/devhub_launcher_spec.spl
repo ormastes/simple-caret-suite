@@ -1,0 +1,99 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @cover bin/devhub 80%
+# @req REQ-SSPEC-SYSTEM
+"""
+# bin/devhub starts the native DevHub program
+
+It takes the program in DEVHUB_NATIVE_BIN, else `bin/simple-devhub` as a release packs
+it, else `build/bootstrap/caret-package/simple-devhub`. All arguments are handed on.
+Without a program it ends with one line that names the build command.
+
+Bug: doc/08_tracking/bug/devhub_launcher_needs_files_of_the_simple_repository_2026-12-30.md.
+DEVHUB_SYSTEM_BIN must name the native DevHub program of this source.
+"""
+
+use std.spec.*
+use std.spec.step
+use app.io.mod.{process_run}
+
+extern fn rt_env_get(key: text) -> text?
+
+val PLACE = "build/test-artifacts/devhub_launcher"
+val PACKAGED = "bin/simple-devhub"
+val BUILT = "build/bootstrap/caret-package/simple-devhub"
+
+# A folder with nothing but the launcher and, at `program`, the program.
+fn launch(program: text, setting: text, arguments: text) -> (text, text, i64):
+    val script = "rm -rf {PLACE}; mkdir -p {PLACE}/bin {PLACE}/build/bootstrap/caret-package; cp bin/devhub {PLACE}/bin/devhub; " +
+        "[ -z \"$2\" ] || cp \"$1\" \"{PLACE}/$2\"; unset DEVHUB_NATIVE_BIN DEVHUB_MODE; {setting} exec sh {PLACE}/bin/devhub {arguments}"
+    process_run("/bin/sh", ["-c", script, "sh", devhub_program(), program])
+
+fn devhub_program() -> text:
+    rt_env_get("DEVHUB_SYSTEM_BIN") ?? ""
+
+describe "bin/devhub starts the native DevHub program":
+    it "has a program to start":
+        if devhub_program() == "":
+            fail("required DEVHUB_SYSTEM_BIN is unset; provision the source-matched test artifact before running this spec")
+        expect(process_run("test", ["-x", devhub_program()]).2).to_equal(0)
+
+    it "starts the program named by DEVHUB_NATIVE_BIN":
+        val (out, err, code) = launch("", "export DEVHUB_NATIVE_BIN=\"$1\";", "--version")
+        expect(code).to_equal(0)
+        expect(out.trim()).to_equal("devhub 0.1.0")
+        expect(err.trim()).to_equal("")
+
+    it "starts the program a release puts next to it":
+        val (out, err, code) = launch(PACKAGED, "", "gh --help")
+        expect(code).to_equal(0)
+        expect(out).to_contain("gh-compatible CLI over your configured git backend")
+        expect(out).to_contain("DEVHUB_GIT_BACKEND")
+        expect(err.trim()).to_equal("")
+
+    it "starts the program built in the checkout and returns its exit code":
+        val (out, _, code) = launch(BUILT, "", "not-a-devhub-command")
+        expect(code).to_equal(1)
+        expect(out).to_contain("Unknown command: not-a-devhub-command")
+
+    it "hands on every argument as it is, without its own --mode":
+        val program = "{PLACE}-arguments"
+        val made = process_run("/bin/sh", ["-c", "mkdir -p build/test-artifacts; printf '%s\\n' '#!/bin/sh' 'printf \"<%s>\" \"$@\"' > {program}; chmod +x {program}"])
+        expect(made.2).to_equal(0)
+        val (out, _, code) = launch("", "export DEVHUB_NATIVE_BIN={program};", "--mode ordinary wiki 'two words' '' '*' --mode x")
+        expect(code).to_equal(0)
+        expect(out).to_equal("<wiki><two words><><*><--mode><x>")
+
+    it "says how to build the program if there is none":
+        val (out, err, code) = launch("", "", "--version")
+        expect(code).to_equal(127)
+        expect(out).to_equal("")
+        expect(err.trim().split("\n").len()).to_equal(1)
+        expect(err).to_contain("native-build src/app/devhub/main.spl -o {BUILT}")
+
+    it "does not take another program if DEVHUB_NATIVE_BIN is wrong":
+        val (out, err, code) = launch(PACKAGED, "export DEVHUB_NATIVE_BIN=/nowhere/devhub;", "--version")
+        expect(code).to_equal(127)
+        expect(out).to_equal("")
+        expect(err).to_contain("DEVHUB_NATIVE_BIN is not executable: /nowhere/devhub")
+
+    it "refuses the loading mode, which does not exist":
+        val (out, err, code) = launch(PACKAGED, "", "--mode=loading --version")
+        expect(code).to_equal(78)
+        expect(out).to_equal("")
+        expect(err).to_contain("mode=loading is unsupported")
+
+    it "refuses a mode it does not know":
+        val (out, err, code) = launch(PACKAGED, "", "--mode invalid --version")
+        expect(code).to_equal(2)
+        expect(out).to_equal("")
+        expect(err).to_contain("unsupported DevHub launch mode: invalid")
+
+    it "becomes the program, so that a supervisor holds its process number":
+        val program = "{PLACE}-number"
+        val made = process_run("/bin/sh", ["-c", "mkdir -p build/test-artifacts; printf '%s\\n' '#!/bin/sh' 'echo $$' > {program}; chmod +x {program}"])
+        expect(made.2).to_equal(0)
+        val (out, _, code) = launch("", "export DEVHUB_NATIVE_BIN={program}; echo $$;", "--gui --headless")
+        val numbers = out.trim().split("\n")
+        expect(code).to_equal(0)
+        expect(numbers.len()).to_equal(2)
+        expect(numbers[0]).to_equal(numbers[1])

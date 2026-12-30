@@ -16,6 +16,9 @@ failing explicitly is a partial delivery, not an AV recovery feature.
   stderr empty, REQ-DEVHUB-TERM-001); unsupported and admission failures report
   the selected mode and next action. `bin/devhub.cmd` follows the same
   contract (identity captured to a temp file, replayed on failure, echoed on `--verbose`).
+- REQ-DHLM-006: The POSIX `bin/devhub` starts the native DevHub program and no
+  Simple runtime; there is no receipt to admit. Under `--verbose` it reports mode and
+  program. REQ-DHLM-001 and -004 name the receipt for `bin/devhub.cmd` only.
 - REQ-DHLM-005: Neither selection changes antivirus policy or exclusions.
 
 Focused executable coverage: `test/00_unit/scripts/devhub_windows_launch_modes_test.shs`.

@@ -15,7 +15,9 @@ test/02_integration/app/scv/trace_enforce_scv_spec.spl | needs something CI has 
 test/02_integration/app/scv_build_retention_store_v1_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 99, 100, 101
 test/02_integration/app/scv_db_bridge_store_it_spec.spl | waits for the next release candidate: line 71 to 107; see native_equality_of_option_result_struct_payload_2026-12-30.md
 test/03_system/app/dev_server/feature/simple_developer_server_live_http_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 148, 158
+test/03_system/app/devhub/feature/devhub_electron_launch_spec.spl | needs something CI has not: Electron installed in tools/electron-shell
 test/03_system/app/devhub/feature/devhub_owned_process_spec.spl | needs something CI has not: DEVHUB_OWNED_PROCESS_PROBE_BIN is unset
+test/03_system/app/devhub/feature/gh_shim_backend_routing_spec.spl | tests files of the Simple repository, which has this spec too: bin/gh; its line 284 (devhub gh --help) is checked in devhub_launcher_spec.spl
 test/03_system/app/devhub/feature/minio_binary_put_spec.spl | needs something CI has not: DEVHUB_MINIO_BINARY_BIN is unset
 test/03_system/app/devhub/messenger/native_binary_messaging_mcp_worker_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 39, 43, 47, 49, 50
 test/03_system/app/llm_caret/cs_command_sweep_system_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/llm_caret/cs_main.spl

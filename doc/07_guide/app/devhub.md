@@ -22,7 +22,11 @@ Source: `src/app/devhub/` (dispatcher: `main.spl`). Design docs:
 
 ## Setup
 
-Run it as `bin/devhub <command> [flags]`. `bin/itf` is a permanent compat
+`bin/devhub` starts the native DevHub program: the one in `DEVHUB_NATIVE_BIN`,
+else `bin/simple-devhub` of a release, else the one built in the checkout with
+`simple native-build src/app/devhub/main.spl -o build/bootstrap/caret-package/simple-devhub`.
+
+Run it as `bin/devhub <command> [flags]`. `bin/itf` (in ormastes/simple) is a permanent compat
 alias — both wrapper scripts run the exact same CLI, so any example below
 also works with `itf` substituted for `devhub`.
 
