@@ -21,6 +21,8 @@ on:
       - test/01_unit/app/llm_caret/pane_backend_spec.spl
       - test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl
       - test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl
+      - test/03_system/app/llm_caret/feature/launchers_windows_spec.spl
+      - bin/*.cmd
   workflow_dispatch:
 
 permissions:

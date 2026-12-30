@@ -1,5 +1,6 @@
 # Purpose and audience: executable specification evidence for the owning engineering team.
 # @cover bin/devhub 80%
+# @cover bin/caret 40%
 # @req REQ-SSPEC-SYSTEM
 """
 # bin/devhub starts the native DevHub program
@@ -10,6 +11,9 @@ Without a program it ends with one line that names the build command.
 
 Bug: doc/08_tracking/bug/devhub_launcher_needs_files_of_the_simple_repository_2026-12-30.md.
 DEVHUB_SYSTEM_BIN must name the native DevHub program of this source.
+
+bin/caret, bin/cs and bin/caret_suite follow the same order. The .cmd files are
+started in test/03_system/app/llm_caret/feature/launchers_windows_spec.spl.
 """
 
 use std.spec.*
@@ -97,3 +101,37 @@ describe "bin/devhub starts the native DevHub program":
         expect(code).to_equal(0)
         expect(numbers.len()).to_equal(2)
         expect(numbers[0]).to_equal(numbers[1])
+
+# bin/caret, bin/cs and bin/caret_suite: `program` prints its name and arguments.
+fn launch_caret(launcher: text, program: text, setting: text) -> (text, text, i64):
+    val script = "rm -rf {PLACE}; mkdir -p {PLACE}/bin {PLACE}/build/bootstrap/caret-package; cp bin/caret bin/cs bin/caret_suite {PLACE}/bin/; " +
+        "for p in $1; do printf '%s\\n' '#!/bin/sh' 'printf \"%s\" \"$(basename \"$0\")\"; printf \"<%s>\" \"$@\"; exit 7' > {PLACE}/$p; chmod +x {PLACE}/$p; done; " +
+        "unset CARET_ENTRY CARET_NATIVE_PREFER SIMPLE_CARET_NATIVE SIMPLE_CS_NATIVE SIMPLE_CARET_SUITE_NATIVE SIMPLE_CARET_ALLOW_SOURCE_FALLBACK; {setting} exec sh {PLACE}/bin/{launcher} 'two words' ''"
+    process_run("/bin/sh", ["-c", script, "sh", program])
+
+describe "bin/caret, bin/cs and bin/caret_suite start the native programs":
+    it "start the program a release puts next to them before the local build":
+        val built = " build/bootstrap/caret-package/caret build/bootstrap/caret-package/cs build/bootstrap/caret-package/caret_suite"
+        for pair in [("caret", "simple-caret"), ("cs", "simple-caret-studio"), ("caret_suite", "simple-caret-studio")]:
+            val (out, _, code) = launch_caret(pair.0, "bin/" + pair.1 + built, "")
+            expect(code).to_equal(7)
+            expect(out).to_equal(pair.1 + "<two words><>")
+
+    it "start the program built in the checkout":
+        for name in ["caret", "cs", "caret_suite"]:
+            val (out, _, code) = launch_caret(name, "build/bootstrap/caret-package/" + name, "")
+            expect(code).to_equal(7)
+            expect(out).to_equal(name + "<two words><>")
+
+    it "start the program named by the variable before the packaged one":
+        for pair in [("caret", "SIMPLE_CARET_NATIVE"), ("cs", "SIMPLE_CS_NATIVE"), ("caret_suite", "SIMPLE_CARET_SUITE_NATIVE")]:
+            val (out, _, code) = launch_caret(pair.0, "named bin/simple-caret bin/simple-caret-studio", "export " + pair.1 + "={PLACE}/named;")
+            expect(code).to_equal(7)
+            expect(out).to_equal("named<two words><>")
+
+    it "say how to build the program if there is none":
+        for pair in [("caret", "main.spl"), ("cs", "cs_main.spl"), ("caret_suite", "cs_main.spl")]:
+            val (out, err, code) = launch_caret(pair.0, "", "")
+            expect(code).to_equal(127)
+            expect(out).to_equal("")
+            expect(err.split("\n")[0]).to_end_with("simple native-build src/app/llm_caret/" + pair.1 + " -o build/bootstrap/caret-package/" + pair.0)

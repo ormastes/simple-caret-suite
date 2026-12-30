@@ -10,12 +10,14 @@ native=""
 entry_override="${CARET_ENTRY:-}"
 caret_native_bin="caret"
 caret_native_alt=""
+caret_packaged="simple-caret" # the names release.yml packs, beside this file
 caret_use_native=1
 case "${entry_override}" in
   ""|"src/app/llm_caret/main.spl"|"${REPO_ROOT}/src/app/llm_caret/main.spl"|*"/src/app/llm_caret/main.spl")
     caret_native_bin="caret"
     ;;
   "src/app/llm_caret/cs_main.spl"|"${REPO_ROOT}/src/app/llm_caret/cs_main.spl"|*"/src/app/llm_caret/cs_main.spl")
+    caret_packaged="simple-caret-studio"
     if [ "${CARET_NATIVE_PREFER:-}" = "caret_suite" ]; then
       caret_native_bin="caret_suite"
       caret_native_alt="cs"
@@ -98,6 +100,7 @@ if [ "${caret_use_native}" -eq 1 ]; then
         ;;
     esac
     for candidate in \
+      "${SCRIPT_DIR}/${caret_packaged}" \
       "${REPO_ROOT}/build/bootstrap/caret-package/${caret_native_bin}" \
       "${host_linux_release}" \
       "${host_linux_release_alt}" \
@@ -157,24 +160,24 @@ fi
 
 if [ "${messaging_supervisor}" != "1" ] && \
    [ "${SIMPLE_CARET_ALLOW_SOURCE_FALLBACK:-0}" != "1" ]; then
-  if [ "${caret_native_bin}" = "cs" ]; then
+  if [ "${caret_packaged}" = "simple-caret-studio" ]; then
     caret_native_env="SIMPLE_CS_NATIVE"
+    [ "${caret_native_bin}" = cs ] || caret_native_env="SIMPLE_CARET_SUITE_NATIVE"
     caret_native_entry="src/app/llm_caret/cs_main.spl"
   else
     caret_native_env="SIMPLE_CARET_NATIVE"
     caret_native_entry="src/app/llm_caret/main.spl"
   fi
   {
-    printf '%s\n' "error: cached native Caret artifact not found"
+    printf '%s\n' "error: cached native Caret artifact not found; build it in ${REPO_ROOT} with: simple native-build ${caret_native_entry} -o build/bootstrap/caret-package/${caret_native_bin}"
     printf '%s\n' "checked:"
     printf '%s\n' "  ${caret_native_env}"
+    printf '%s\n' "  ${SCRIPT_DIR}/${caret_packaged}"
     printf '%s\n' "  ${REPO_ROOT}/build/bootstrap/caret-package/${caret_native_bin}"
     printf '%s\n' "  ${SCRIPT_DIR}/release/<target>/${caret_native_bin}"
     printf '%s\n' "  ${REPO_ROOT}/build/bootstrap/full/<target>/${caret_native_bin}"
     printf '%s\n' \
       "source fallback disabled; set SIMPLE_CARET_ALLOW_SOURCE_FALLBACK=1 only for debugging"
-    printf '%s\n' \
-      "hint: native-build ${caret_native_entry} to build/bootstrap/caret-package/${caret_native_bin}"
   } >&2
   exit 127
 fi
