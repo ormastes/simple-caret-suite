@@ -130,6 +130,7 @@ jobs:
             src/app/ui.render
             src/os/smf
             src/plugins
+            src/runtime/simple_core
             config
             scripts/check
             scripts/lib

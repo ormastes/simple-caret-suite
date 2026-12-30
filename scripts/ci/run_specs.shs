@@ -40,6 +40,9 @@ for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/c
     mkdir -p "$(dirname "$to")"
     cp -RL "$from" "$to"
 done
+# caret_native_closure_abi_spec reads these. With a src/runtime in its way the compiler
+# could take it for its own, so it gets there after the build.
+[ ! -d _simple_stdlib/src/runtime ] || { mkdir -p build; mv _simple_stdlib/src/runtime build/library-runtime; }
 # Files that specs read or import, added to the folders of this repository.
 (cd _simple_stdlib && find test scripts config -type f 2>/dev/null) | while IFS= read -r file; do
     [ -e "$file" ] || { mkdir -p "$(dirname "$file")"; cp -p "_simple_stdlib/$file" "$file"; }
@@ -117,6 +120,7 @@ if [ -f build/decode.spl ]; then
 fi
 sh scripts/native_specs.shs "$out" $specs
 build "$out/main.spl" build/specs
+[ -e src/runtime ] || [ ! -d build/library-runtime ] || cp -R build/library-runtime src/runtime
 
 number=0; passed=0; skipped=0; all_skipped=""; bad=""
 for spec in $specs; do
