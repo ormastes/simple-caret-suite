@@ -78,6 +78,11 @@ jobs:
 
   build-and-test:
     name: Manifest, Build & No-Crash Test (simple-caret-suite)
+    # The runners are shared with the other repositories of the account: one
+    # short job at a time, for all branches.
+    concurrency:
+      group: ci-short
+      queue: max
     needs: verify-scv-attestation
     if: needs.verify-scv-attestation.outputs.skip_ci != 'true'
     runs-on: ubuntu-24.04
@@ -309,12 +314,15 @@ jobs:
   specs:
     name: Specs (${{ matrix.group }})
     needs: build-and-test
+    # The runners are shared with the other repositories of the account: three spec
+    # jobs at a time, for all branches. queue: max keeps every waiting job.
+    concurrency:
+      group: ci-specs-${{ fromJSON('[1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3,1,2,3]')[strategy.job-index] || 1 }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
-      # The runners are shared with the other repositories of the account.
-      max-parallel: 8
       matrix:
         group: ${{ fromJSON(needs.build-and-test.outputs.groups) }}
     steps:
