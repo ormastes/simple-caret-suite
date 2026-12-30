@@ -42,7 +42,7 @@ use app.devhub.messenger.plugin_access.{
     MESSENGER_READ_PORT_ABI
 }
 use app.devhub.messenger.adapter.sqlcipher_reader.{
-    messenger_register_sqlcipher4_adapter, messenger_sqlcipher4_history
+    messenger_sqlcipher4_list_rooms, messenger_register_sqlcipher4_adapter, messenger_sqlcipher4_history
 }
 use app.devhub.messenger.adapter.sqlite_reader.{
     messenger_register_sqlite3_adapter, messenger_sqlite3_list_rooms,

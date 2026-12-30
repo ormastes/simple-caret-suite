@@ -6,7 +6,7 @@
 
 use app.llm_caret.types.{Message, new_user_message}
 use app.llm_caret.tools.{
-    PermissionPolicy, ToolCall, ToolResult, ModelResponse,
+    _glob_match, PermissionPolicy, ToolCall, ToolResult, ModelResponse,
     run_tool, permission_decision, guard_path, parse_tool_use_blocks, parse_tool_use_tags,
     default_policy, allow_all_policy, policy_with_allow,
     new_tool_call, new_model_text, new_model_tools,

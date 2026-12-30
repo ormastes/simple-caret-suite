@@ -5,7 +5,7 @@
 # fixtures also exercise claude_cli_send and claude_cli_stream.
 
 use app.llm_caret.claude_cli.{
-    build_claude_args, parse_claude_json_response, parse_claude_stream_line,
+    build_claude_stream_args, build_claude_args, parse_claude_json_response, parse_claude_stream_line,
     claude_cli_send, claude_cli_stream
 }
 use std.mcp.helpers.{LB, RB, Q, escape_json}
