@@ -1,7 +1,7 @@
 #!/bin/sh
 # Which specs CI runs, and in which group.
 #
-# Every *_spec.spl under test/ runs unless test/specs_not_in_ci.txt lists it with
+# Every tracked *_spec.spl under test/ runs unless test/specs_not_in_ci.txt lists it with
 # a reason, so a new spec is run without being named anywhere. A listed path that
 # no longer exists, is listed twice or has no reason is an error.
 #
@@ -18,7 +18,9 @@ windows=$(sed -nE 's/^([^#][^ ]*) \| windows *\r?$/\1/p' test/spec_areas.txt)
 size=40
 
 [ -s "$list" ] || { echo "ERROR: $list is missing or empty" >&2; exit 2; }
-specs=$(find test -type f -name '*_spec.spl' | sort)
+# Not the files in the folder: CI copies specs of ormastes/simple into it.
+specs=$(git ls-files 'test/*_spec.spl' | sort)
+[ -n "$specs" ] || { echo "ERROR: git lists no spec" >&2; exit 2; }
 groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/B /' test/spec_areas.txt; sed 's/^/L /' "$list"; echo "$specs" | sed 's/^/S /'; } | awk -v size="$size" '
     { sub(/\r$/, "") }
     /^[LB] *(#.*)?$/ { next }
