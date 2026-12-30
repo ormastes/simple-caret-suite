@@ -50,6 +50,8 @@ out=test/helpers/native_specs
 build() { # <source file> <program>
     timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1 && return
     echo "::error::$1 does not build for $group (exit $?)"
+    ! grep -qs '^oom_kill [1-9]' "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events" ||
+        echo "::error::the compiler needed more memory than the limit in ci.yml: make the group $group smaller"
     # Each error once, without the snapshot folder and the prefix that differ.
     grep -E 'rror' "$2.log" | grep -vE 'phase=|W-|^\[(bootstrap|hir|codegen|NATIVE|collect|driver)|\[WARN\]' |
         sed -E 's|/[^ ]*scv-revision-v2-[0-9a-f]*/||g; s/^(\[[A-Za-z-]*\]|error:) *//' | awk '!seen[$0]++' | tail -n 100

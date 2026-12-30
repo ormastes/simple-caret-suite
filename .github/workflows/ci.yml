@@ -397,13 +397,21 @@ jobs:
       # The compiler needs about 13 MB for each module, a large group has over 1500.
       - name: Add swap space
         run: |
-          sudo fallocate -l 24G /mnt/specs.swap
-          sudo chmod 600 /mnt/specs.swap
-          sudo mkswap /mnt/specs.swap
-          sudo swapon /mnt/specs.swap
-          free -g
+          swap=/swap.specs
+          if mountpoint -q /mnt && [ "$(df --output=avail -k /mnt | tail -1)" -gt 27000000 ]; then swap=/mnt/swap.specs; fi
+          sudo fallocate -l 24G "$swap"
+          sudo chmod 600 "$swap"
+          sudo mkswap "$swap"
+          sudo swapon "$swap"
+          free -h
+          df -h / /mnt
 
       - name: Build the specs natively and run them
         env:
           SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
-        run: sh scripts/ci/run_specs.shs "${{ matrix.group }}"
+        # 13 of the 16 GB RAM and 20 GB swap: a build that needs more is killed
+        # (exit 137), the runner is not lost.
+        run: >-
+          sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)"
+          -p MemoryMax=13G -p MemorySwapMax=20G -p OOMPolicy=continue
+          env PATH="$PATH" HOME="$HOME" sh scripts/ci/run_specs.shs "${{ matrix.group }}"
