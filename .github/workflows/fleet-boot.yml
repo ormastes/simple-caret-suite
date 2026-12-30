@@ -54,19 +54,18 @@ jobs:
           sudo systemctl stop tgt open-iscsi iscsid.socket iscsid 2>/dev/null || true
           echo "FLEET_LAB_KVER=$(ls /usr/lib/modules | grep -- -generic | sort -V | tail -n 1)" >> "$GITHUB_ENV"
 
-      - name: Build the fleet command natively
+      - name: Get the compiler
+        id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci/fetch_compiler.shs linux-x86_64
+
+      - name: Build the fleet command natively
+        env:
+          simple: ${{ steps.sdk.outputs.bin }}
         run: |
           set -eu
-          tag=$SIMPLE_COMPILER_LINUX
-          mkdir -p "$RUNNER_TEMP/rc" "$RUNNER_TEMP/sdk" build
-          gh release download "$tag" -R ormastes/simple -D "$RUNNER_TEMP/rc" -p 'simple-bootstrap-*-linux-x86_64.spk' -p 'simple-bootstrap-*-linux-x86_64.spk.sha256'
-          (cd "$RUNNER_TEMP/rc" && sha256sum -c ./*.sha256)
-          sh scripts/ci/check_compiler.shs "$RUNNER_TEMP"/rc/*.spk "$tag"
-          tar -xzf "$RUNNER_TEMP"/rc/*.spk -C "$RUNNER_TEMP/sdk" --strip-components=1
-          simple=$(find "$RUNNER_TEMP/sdk" -maxdepth 3 -type f -name simple | head -n 1)
-          "$simple" --version
+          mkdir -p build
           [ -e src/lib ] || cp -RL _simple_stdlib/src/lib src/lib
           export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$simple"
           timeout 2400 "$simple" compile src/app/orchestrator/fleet/main.spl --format=native -o build/fleet >build/fleet.log 2>&1 || {
