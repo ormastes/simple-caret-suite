@@ -83,7 +83,10 @@ fn _protection_text(object: any, key: text) -> Result<text, text>:
 fn _protection_number(object: any, key: text) -> Result<u64, text>:
     val value = _protection_field(object, key)?
     if json_get_type(value) != "number": return Err("SCVDB_PROTECTION_SCHEMA")
-    val number: f64 = value.1
+    # A native build misreads a float taken straight from an `any`; see
+    # doc/08_tracking/bug/native_float_from_any_tuple_is_misread_2026-12-30.md
+    val pair: (text, f64) = value
+    val number = pair.1
     if number < 1 or number > 9007199254740991: return Err("SCVDB_PROTECTION_SCHEMA")
     val integer = number as u64
     if integer as f64 != number: return Err("SCVDB_PROTECTION_SCHEMA")

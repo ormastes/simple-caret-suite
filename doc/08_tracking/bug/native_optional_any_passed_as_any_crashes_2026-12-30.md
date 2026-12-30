@@ -51,5 +51,7 @@ A released proxy was not tried.
 
 The rest of this repository reads JSON with `std.common.json.value`, which has a type.
 Three SCV files use `json_parse_with_error` or `json_parse_strict_with_error` and
-`json_get_type` and are not checked for this form: `github_issue_bridge.spl`,
-`github_provider.spl` and `receipt_protection.spl` in `src/app/scv/db`.
+`json_get_type`: `github_issue_bridge.spl`, `github_provider.spl` and
+`receipt_protection.spl` in `src/app/scv/db`. A native program with their functions does
+not crash with rc.87; it does with rc.89. It showed another fault, in reading numbers: see
+native_float_from_any_tuple_is_misread_2026-12-30.md.
