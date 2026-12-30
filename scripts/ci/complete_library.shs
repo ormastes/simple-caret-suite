@@ -1,0 +1,14 @@
+#!/bin/sh
+# TEMPORARY, until SIMPLE_LIBRARY in pins.shs has ormastes/simple PR #22469: the async
+# family's json.spl does not pass on three names that jsonrpc.spl and the server modules
+# of mcp_sdk import from it (E-HIR-IMPORT-NAME-004).
+set -eu
+facade=src/lib/nogc_async_mut/mcp_sdk/core/json.spl
+file=_simple_stdlib/$facade
+if ! grep -q extract_top_level_field_raw "$file" && grep -q 'extract_nested, extract_nested_raw' "$file"; then
+    # Not sed -i: macOS has another form of it.
+    sed 's/extract_nested, extract_nested_raw/&, extract_top_level_field_raw, is_valid_json_id, _parse_json_i64/' "$file" > "$file.new"
+    mv "$file.new" "$file"
+elif git -C _simple_stdlib diff --quiet -- "$facade"; then # not changed by an earlier call
+    echo "::error::$facade no longer needs this step, or has another form: remove or correct it"; exit 1
+fi

@@ -1,0 +1,14 @@
+#!/bin/sh
+# The compiler and the library of ormastes/simple for tests and releases: the only place.
+# A workflow step runs this once, later steps read the variables from their environment.
+#
+# SIMPLE_COMPILER_LINUX: not the highest number. rc.87 is from the release line and has
+# the fix for a crash of the compiler (034129badcf) and for i32 values from branches
+# (2db85905710). rc.89 is from main and has neither. rc.87 has no packages for macOS and
+# Windows: those use the newest candidate that has one.
+# SIMPLE_LIBRARY: the same commit as in simple-ide. Move both together.
+set -eu
+cat >> "$GITHUB_ENV" <<'PINS'
+SIMPLE_COMPILER_LINUX=rc-1.0.0-rc.87
+SIMPLE_LIBRARY=da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+PINS

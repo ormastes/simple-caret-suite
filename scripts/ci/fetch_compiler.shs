@@ -1,6 +1,6 @@
 #!/bin/sh
-# Downloads the released Simple compiler $SIMPLE_COMPILER (a tag), or the newest one if
-# that is empty, for a platform. Checks its SHA-256 and writes `bin=<path>` and
+# Downloads the released Simple compiler for a platform: for Linux the pinned one of
+# pins.shs, else the newest that has a package. Checks its SHA-256 and writes `bin=<path>` and
 # `sdk_dir=<path>` to $GITHUB_OUTPUT. Needs gh and GH_TOKEN.
 #
 # usage: sh scripts/ci/fetch_compiler.shs linux-x86_64|windows-x86_64
@@ -8,7 +8,7 @@ set -eu
 platform=$1
 dir=$(mktemp -d)
 mkdir "$dir/sdk" "$dir/cache"
-tag=${SIMPLE_COMPILER:-}
+case $platform in linux-*) tag=$SIMPLE_COMPILER_LINUX ;; *) tag="" ;; esac
 [ -n "$tag" ] || tag=$(gh api 'repos/ormastes/simple/releases?per_page=40' --jq "
     [ .[] | select(.tag_name | startswith(\"rc-1.0.0-rc.\"))
           | ([.assets[].name]) as \$n
