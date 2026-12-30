@@ -70,7 +70,7 @@ describe "One-use host helper stream settlement":
     it "missing actual terminal proof preserves the full native owner and publishes no settlement":
         val fixture = host_helper_settlement_fixture_v1()
         val native = host_helper_settlement_metadata_v1(fixture)
-        val retained = settlement_spec_retained_v1(fixture, PipedProcessOwnedSpawnV2.CleanupRequired(native, nil, "metadata-only"))
+        val retained = settlement_spec_retained_v1(fixture, PipedProcessOwnedSpawnV2.CleanupRequired(native, None, "metadata-only"))
         val result = host_helper_settle_output_v1(fixture.owner, retained)
         assert(result.retained.?)
         assert(not result.ack.?)
@@ -127,7 +127,7 @@ describe "One-use host helper stream settlement":
         # NOT native cleanup evidence and must never cause capacity release.
         val changed = daemon_operation_record_outcome_v2(fixture.owner.journal, fixture.helper.operation, "completed", "e".repeat(64)).unwrap()
         val result = host_helper_settle_output_v1(fixture.owner,
-            settlement_spec_retained_v1(fixture, PipedProcessOwnedSpawnV2.CleanupRequired(native, nil, "no-proof")))
+            settlement_spec_retained_v1(fixture, PipedProcessOwnedSpawnV2.CleanupRequired(native, None, "no-proof")))
         assert(result.error != "")
         assert(result.retained.?)
         assert(not result.ack.?)
