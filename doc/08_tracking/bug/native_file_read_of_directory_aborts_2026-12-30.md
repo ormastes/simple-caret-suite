@@ -2,7 +2,8 @@
 
 - **Id:** native_file_read_of_directory_aborts_2026-12-30
 - **Severity:** P2: a wrong path ends the program instead of giving an error
-- **Status:** open in ormastes/simple (`src/runtime/runtime_native.c`)
+- **Status:** open; the fix for `src/runtime/runtime_native.c` is made in ormastes/simple, branch
+  `work/r4-read-directory-20261230`
 
 `file_read_bytes_result(<directory>)` in a native Linux build ends the program with
 `panic: out of memory: array: 9223372036854775807 x 1 bytes`. Seen in CI with rc.87:
