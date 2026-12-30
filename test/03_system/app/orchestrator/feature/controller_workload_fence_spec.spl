@@ -124,13 +124,13 @@ describe "controller assignment workload fence projections":
         val binding = fence_binding()
         val operation = fence_control_operation(binding)
         expect(controller_assignment_match_v1(binding, operation).unwrap()).to_equal(true)
-        var altered = operation
+        var altered = fence_control_operation(binding)
         altered.payload_digest = "e".repeat(64)
         expect(controller_assignment_match_v1(binding, altered).is_err()).to_equal(true)
-        altered = operation
+        altered = fence_control_operation(binding)
         altered.policy_revision = 2
         expect(controller_assignment_match_v1(binding, altered).is_err()).to_equal(true)
-        altered = operation
+        altered = fence_control_operation(binding)
         altered.host_id = "other-controller"
         expect(controller_assignment_match_v1(binding, altered).is_err()).to_equal(true)
 
@@ -155,13 +155,13 @@ describe "controller assignment workload fence projections":
         step("Rejects scope changes generation skips and revision overflow")
         val binding = fence_binding()
         val initial = fence_initial(binding)
-        var different = binding
+        var different = fence_binding()
         different.controller_epoch = 2
         expect(controller_workload_bind_v1(initial, 1, different).is_err()).to_equal(true)
-        different = binding
+        different = fence_binding()
         different.workload_uid = "other-workload"
         expect(controller_workload_bind_v1(initial, 1, different).is_err()).to_equal(true)
-        different = binding
+        different = fence_binding()
         different.host_intent.reservation.assignment_generation = 2
         different.host_intent = host_reservation_bind_intent_v1(different.host_intent).unwrap()
         different.host_operation.payload_digest = different.host_intent.reservation.payload_digest

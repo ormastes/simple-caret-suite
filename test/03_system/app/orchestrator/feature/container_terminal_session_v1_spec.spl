@@ -141,13 +141,13 @@ describe "tagged terminal owner rejection and retained retirement":
         step("requires virgin controlled state rather than an inactive revoked slot")
         val virgin = terminal_virgin_state_v1()
         expect(container_primary_attach_input_state_validate_v1(virgin).is_ok()).to_equal(true)
-        var changed = virgin
+        var changed = terminal_virgin_state_v1()
         changed.controlled = false
         expect(container_primary_attach_input_state_validate_v1(changed).is_err()).to_equal(true)
-        changed = virgin
+        changed = terminal_virgin_state_v1()
         changed.active = true
         expect(container_primary_attach_input_state_validate_v1(changed).is_err()).to_equal(true)
-        changed = virgin
+        changed = terminal_virgin_state_v1()
         changed.revision = 1
         changed.expires_monotonic_ns = 100
         changed.target_digest = "a".repeat(64)
@@ -159,7 +159,7 @@ describe "tagged terminal owner rejection and retained retirement":
         val virgin = terminal_virgin_state_v1()
         for field in ["expiry", "sequence", "last-sequence", "accepted", "status", "disposition", "last-revision",
                 "last-expiry", "target", "nonce", "last-target", "last-nonce"]:
-            var changed = virgin
+            var changed = terminal_virgin_state_v1()
             match field:
                 case "expiry": changed.expires_monotonic_ns = 1
                 case "sequence": changed.current_attempt_sequence = 1

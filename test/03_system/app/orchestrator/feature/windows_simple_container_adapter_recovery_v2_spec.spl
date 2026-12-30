@@ -46,7 +46,7 @@ describe "Windows common Container API uncertain-create recovery":
         expect(intent.phase).to_equal("unknown")
         expect(windows_adapter_consumed_fixture_v2(owner)).to_equal(6)
         step("Refuse wrong-ID recovery and ordinary launch/cleanup before validated reconciliation")
-        var wrong = intent
+        var wrong = simple_container_intent_v2(owner, request).unwrap()
         wrong.native_id = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
         val rejected = simple_container_recover_v2(owner, request, wrong)
         expect(rejected.operation.status).to_equal("blocked")

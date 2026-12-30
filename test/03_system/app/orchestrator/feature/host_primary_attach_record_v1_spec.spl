@@ -99,12 +99,12 @@ describe "Host primary attach consumed record contract":
         step("refuses another operation and nonpositive expiry on encode and decode")
         val original = primary_consumed_fixture_v1()
         val source = host_primary_attach_consumed_encode_v1(original).unwrap()
-        var changed = original
+        var changed = primary_consumed_fixture_v1()
         changed.operation_id = "another-operation"
         expect(host_primary_attach_consumed_encode_v1(changed).is_err()).to_equal(true)
         expect(host_primary_attach_consumed_decode_v1(primary_consumed_wire_v1(source, "operationId", SdnValue.String(changed.operation_id))).is_err()).to_equal(true)
         for expiry in [0, -1]:
-            changed = original
+            changed = primary_consumed_fixture_v1()
             changed.deadline_unix_ms = expiry
             expect(host_primary_attach_consumed_encode_v1(changed).is_err()).to_equal(true)
             expect(host_primary_attach_consumed_decode_v1(primary_consumed_wire_v1(source, "deadlineUnixMs", SdnValue.Int(expiry))).is_err()).to_equal(true)
@@ -115,7 +115,7 @@ describe "Host primary attach consumed record contract":
         val source = host_primary_attach_consumed_encode_v1(original).unwrap()
         for invalid in ["", "a".repeat(63), "g".repeat(64)]:
             for key in ["operationDigest", "packetDigest", "executionProofDigest", "preparedReceiptDigest"]:
-                var changed = original
+                var changed = primary_consumed_fixture_v1()
                 if key == "operationDigest": changed.operation_digest = invalid
                 if key == "packetDigest": changed.packet_digest = invalid
                 if key == "executionProofDigest": changed.execution_proof_digest = invalid
@@ -127,7 +127,7 @@ describe "Host primary attach consumed record contract":
         step("refuses nested launch argument and request digest mutation")
         val original = primary_consumed_fixture_v1()
         val source = host_primary_attach_consumed_encode_v1(original).unwrap()
-        var changed = original
+        var changed = primary_consumed_fixture_v1()
         changed.primary_plan.launch_template.request.args = ["attach", "substituted-native-id"]
         changed.primary_plan.launch_template.request.child_argv_digest = group_process_child_argv_digest_v2(
             changed.primary_plan.launch_template.request.program, changed.primary_plan.launch_template.request.args)
@@ -136,7 +136,7 @@ describe "Host primary attach consumed record contract":
         val original_plan_source = container_primary_attach_plan_encode_v1(original.primary_plan).unwrap()
         val changed_args_plan = primary_consumed_wire_v1(original_plan_source, "launchTemplate", SdnValue.String(changed_template))
         expect(host_primary_attach_consumed_decode_v1(primary_consumed_wire_v1(source, "primaryPlan", SdnValue.String(changed_args_plan))).is_err()).to_equal(true)
-        changed = original
+        changed = primary_consumed_fixture_v1()
         changed.primary_plan.request_digest = "0".repeat(64)
         expect(host_primary_attach_consumed_encode_v1(changed).is_err()).to_equal(true)
         val plan_source = container_primary_attach_plan_encode_v1(original.primary_plan).unwrap()

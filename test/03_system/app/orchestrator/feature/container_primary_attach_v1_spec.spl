@@ -112,7 +112,7 @@ describe "distinct primary attach plan retained integrity":
         val plan = primary_fixture_v1()
         val original = primary_helper_v1(plan)
         for field in ["intent", "planhash", "payload", "receipt", "resources", "scope", "action", "deadline"]:
-            var changed = original
+            var changed = primary_helper_v1(plan)
             if field == "intent": changed.intent.reservation.nonce = "changed"
             if field == "planhash": changed.intent.plan_digest = "9".repeat(64)
             if field == "payload": changed.operation.payload_digest = changed.intent.plan_digest
@@ -126,22 +126,22 @@ describe "distinct primary attach plan retained integrity":
     it "refuses unsupported platform mode containment and generated planning fields":
         step("refuses unsupported platform mode containment and generated planning fields")
         val original = primary_fixture_v1()
-        var changed = original
+        var changed = primary_fixture_v1()
         changed.terminal_mode = "none"
         expect(container_primary_attach_plan_digest_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = primary_fixture_v1()
         changed.workload.backend = "windows-docker-process"
         expect(container_primary_attach_plan_digest_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = primary_fixture_v1()
         changed.containment_profile_digest = "a".repeat(64)
         expect(container_primary_attach_plan_digest_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = primary_fixture_v1()
         changed.launch_template.transport_generation = 1
         expect(container_primary_attach_plan_digest_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = primary_fixture_v1()
         changed.launch_template.request.launch_deadline_unix_ms = 1000
         expect(container_primary_attach_plan_digest_v1(changed).is_err()).to_equal(true)
-        changed = original
+        changed = primary_fixture_v1()
         changed.runtime.native_id = "short"
         expect(container_primary_attach_plan_digest_v1(changed).is_err()).to_equal(true)
 

@@ -10,10 +10,13 @@
 # Windows: rc.86, the last one that worked there. rc.87 to rc.89 have no package.
 # macOS: rc.88, the only recent one with a package.
 # SIMPLE_LIBRARY: the same commit as in simple-ide. Move all of them together.
+# SIMPLE_OS_SMUX: the smux of ormastes/simple-os. Its main had a type error on 2026-12-30
+#   that kept three groups from building; e946879b3 repairs it.
 set -eu
 cat >> "$GITHUB_ENV" <<'PINS'
 SIMPLE_COMPILER_LINUX=rc-1.0.0-rc.87
 SIMPLE_COMPILER_WINDOWS=rc-1.0.0-rc.86
 SIMPLE_COMPILER_MACOS=rc-1.0.0-rc.88
 SIMPLE_LIBRARY=da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+SIMPLE_OS_SMUX=9aa6704e1dc0a4b72fad5765e0439cbd09478bbc
 PINS
