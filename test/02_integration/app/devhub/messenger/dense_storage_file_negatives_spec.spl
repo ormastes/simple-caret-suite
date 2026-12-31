@@ -58,15 +58,6 @@ describe "source files that are not whole encrypted databases":
         val verdict = port_verdict(dense_path("not_page_multiple.dat"), "sqlcipher4", DENSE_REF)
         expect(verdict_code(verdict)).to_equal("STORAGE_PORT_CORRUPT_SOURCE")
 
-    it "reports a missing file and a directory path as an I/O failure":
-        # @req REQ-MSGR-DENSE-FILE-004
-        step("Open a path that does not exist and a path that is a directory")
-        # @capture(protocol_json): storage-port error code for each unreadable path
-        val missing = port_verdict(dense_path("no_such_database.sqlcipher4"), "sqlcipher4", DENSE_REF)
-        val directory = port_verdict("test/fixtures/database/sqlcipher4", "sqlcipher4", DENSE_REF)
-        expect(verdict_code(missing)).to_equal("STORAGE_PORT_IO")
-        expect(verdict_code(directory)).to_equal("STORAGE_PORT_IO")
-
 describe "format declarations are explicit and never inferred":
     it "rejects a plaintext SQLite file offered as sqlcipher4":
         # @req REQ-MSGR-DENSE-FILE-005

@@ -42,7 +42,7 @@ groups=$({ echo "$windows" | sed 's/^/W /'; sed 's/^/B /' test/spec_areas.txt; s
         if ($2 in own) area = own[$2]
         if (!(area in count)) count[area] = 0
         # One group for the specs of one program, so that it is built once.
-        print area "-" (area ~ /^with_/ ? 1 : int(count[area]++ / size) + 1), $2
+        print area "-" (area ~ /^with_/ ? 1 : int((count[area]++) / size) + 1), $2
     }
     END {
         for (path in listed) if (!(path in exists)) problem("listed, but does not exist: " path)
@@ -56,7 +56,9 @@ if [ $# -eq 0 ]; then
 elif [ "$1" = windows ]; then
     echo "$windows"
 elif [ "$1" = counts ]; then
-    echo "$(echo "$specs" | wc -l) specs: $(echo "$groups" | wc -l) run on Linux, $(echo "$windows" | wc -l) on Windows. NOT RUN:"
+    echo "$(echo "$specs" | wc -l) specs: $(echo "$groups" | wc -l) run on Linux, $(echo "$windows" | wc -l) for Windows,"
+    # Remove this line, and the paragraphs that name the record, after a green run.
+    echo "none of which has passed yet: doc/08_tracking/bug/windows_specs_have_no_passing_run_2026-12-30.md. NOT RUN:"
     sed -n 's/\r$//; s/^[^#].* | \([^:]*\).*/\1/p' "$list" | sort | uniq -c | sort -rn
 else
     echo "$groups" | awk -v group="$1" '$1 == group { print $2; n++ } END { if (!n) { print "ERROR: no group " group > "/dev/stderr"; exit 1 } }'

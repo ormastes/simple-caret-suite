@@ -493,7 +493,9 @@ pub fn scv_ci_submission_encode_v1(sub: ScvCiSubmissionV1) -> Result<text, text>
 pub fn scv_ci_submission_decode_v1(bytes: [u8]) -> Result<ScvCiSubmissionV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: SCV_CI_MAX_ENVELOPE_BYTES_V1,
         max_depth: 8, max_nodes: 16384, max_rows: 0, max_cells: 0, max_columns: 24)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "submission", [
         "version", "record_type", "operation_id", "repository_id", "target_branch",
         "pinned_base", "tree_sha256", "candidate_id", "submitter_id", "policy_version",
@@ -558,7 +560,9 @@ pub fn scv_ci_local_pending_encode_v1(pending: ScvCiLocalPendingV1) -> Result<te
 pub fn scv_ci_local_pending_decode_v1(bytes: [u8]) -> Result<ScvCiLocalPendingV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
         max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "local_pending", [
         "version", "record_type", "operation_id", "repository_id", "target_branch",
         "pinned_base", "tree_sha256", "candidate_id", "submitter_id", "policy_version",
@@ -613,7 +617,9 @@ pub fn scv_ci_intake_receipt_encode_v1(receipt: ScvCiIntakeReceiptV1) -> Result<
 pub fn scv_ci_intake_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiIntakeReceiptV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
         max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "intake_receipt", [
         "version", "record_type", "intake_id", "operation_id", "repository_id",
         "target_branch", "pinned_base", "tree_sha256", "candidate_id", "submitter_id",
@@ -676,7 +682,9 @@ pub fn scv_ci_run_receipt_encode_v1(receipt: ScvCiRunReceiptV1) -> Result<text, 
 pub fn scv_ci_run_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiRunReceiptV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
         max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "run_receipt", [
         "version", "record_type", "run_id", "intake_id", "operation_id", "repository_id",
         "target_branch", "pinned_base", "tree_sha256", "candidate_id", "toolchain",
@@ -746,7 +754,9 @@ pub fn scv_ci_approval_receipt_encode_v1(receipt: ScvCiApprovalReceiptV1) -> Res
 pub fn scv_ci_approval_receipt_decode_v1(bytes: [u8]) -> Result<ScvCiApprovalReceiptV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 16384, max_depth: 4,
         max_nodes: 128, max_rows: 0, max_cells: 0, max_columns: 24)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "approval_receipt", [
         "version", "record_type", "approval_id", "intake_id", "operation_id", "repository_id",
         "target_branch", "pinned_base", "tree_sha256", "candidate_id", "content_sha256",
@@ -802,7 +812,9 @@ pub fn scv_ci_pipeline_status_encode_v1(status: ScvCiPipelineStatusV1) -> text:
 pub fn scv_ci_pipeline_status_decode_v1(bytes: [u8]) -> Result<ScvCiPipelineStatusV1, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4,
         max_nodes: 64, max_rows: 0, max_cells: 0, max_columns: 16)
-    val doc = sdn_parse_strict_bytes_v1(bytes, limits)?
+    val doc = match sdn_parse_strict_bytes_v1(bytes, limits):
+        case Ok(parsed): parsed
+        case Err(_): return Err("SCV_CI_ENCODING")
     val fields = scv_config_dict_v1(doc.value, "pipeline_status", [
         "version", "record_type", "operation_id", "repository_id",
         "local_saved", "received_by_a", "ci", "approved", "github", "publication"

@@ -52,8 +52,8 @@ an executable filename alone is insufficient.
 
 The scenarios cover:
 
-- production wrapper runtime selection;
-- real DevHub source-entrypoint dispatch;
+- the wrapper starts the native DevHub program (selection: devhub_launcher_spec);
+- real DevHub entrypoint dispatch;
 - terminal help visibility;
 - shared TUI output-surface argument parsing;
 - application version identity;
@@ -120,16 +120,14 @@ at the canonical system-test path.
 
 ## Failure handling
 
-If help shows compiler usage or reports an unknown `run` command, inspect the
-runtime selected by `bin/devhub` and confirm its help contains the full CLI
-surface. If the TUI scenario fails after normal help passes, inspect global
+If the wrapper ends with 127, build the native program with the command it prints. If the TUI scenario fails after normal help passes, inspect global
 prefix parsing in `_itf_global_log_args` and `_itf_clean_global_log_args`. If
 version output contains a compiler identity, confirm dispatch reached
 `handle_itf` in the DevHub entrypoint.
 
 ## Pass criteria
 
-The runner must discover one spec with ten examples. All ten examples must
+The runner must discover one spec with nine examples. All nine examples must
 pass, the process exits must match the matrix, and the TUI capture must be
 written and read back byte-for-byte. A zero-example result, a bootstrap
 identity response, or a static source-only assertion is not acceptance.
@@ -150,8 +148,6 @@ use std.spec.*
 use app.io.mod.{process_run, dir_create_all, file_read, file_write}
 use app.devhub.gui.{devhub_gui_html, devhub_gui_status_json}
 use app.devhub.gui_server.{devhub_gui_options}
-use app.ui.electron.app_launcher.{resolve_electron_app_launch,
-    electron_app_launch_args}
 
 val TUI_CAPTURE_DIR = "build/test-artifacts/03_system/app/devhub/feature/devhub_terminal_ui"
 val TUI_CAPTURE_PATH = TUI_CAPTURE_DIR + "/help_tui.txt"
@@ -271,20 +267,6 @@ describe "REQ-DEVHUB-TERM-001: launch the real DevHub app on terminal and TUI su
         expect(browser_options.0).to_equal(9876)  # oracle: pinned constant asserted by this scenario
         expect(browser_options.1).to_equal("browser")
 
-    it "should launch the resolved Electron application instead of its welcome screen":
-        # @req REQ-DEVHUB-TERM-001
-        step("Resolve the managed Electron package and build the launch arguments")
-        val launch = resolve_electron_app_launch(".")
-        val args = electron_app_launch_args(launch.package_dir,
-            "http://127.0.0.1:8765/", "")
-
-        step("Require a real package manifest and an explicit application path")
-        expect(launch.ready).to_be(true)
-        expect(launch.package_dir).to_end_with("tools/electron-shell")
-        expect(args[1]).to_equal(launch.package_dir)
-        expect(args[2]).to_equal("--url")
-        expect(args[3]).to_equal("http://127.0.0.1:8765/")
-
     it "should reject an unsafe GUI port before opening a window":
         # @req REQ-SSPEC-SYSTEM
         step("should reject an unsafe GUI port before opening a window")
@@ -304,8 +286,8 @@ describe "REQ-DEVHUB-TERM-001: launch the real DevHub app on terminal and TUI su
         expect(quiet_stdout.trim()).to_equal("devhub 0.1.0")
         expect(quiet_stderr.trim()).to_equal("")
 
-        step("Enable verbose compiler and launch diagnostics")
+        step("Enable verbose launch diagnostics")
         val (verbose_stdout, verbose_stderr, verbose_exit) = run_devhub(["--verbose", "--version"])
         expect(verbose_exit).to_equal(0)  # oracle: pinned constant asserted by this scenario
         expect(verbose_stdout.trim()).to_equal("devhub 0.1.0")
-        expect(verbose_stderr).to_contain("warning")
+        expect(verbose_stderr).to_contain("[devhub] mode=ordinary program=")

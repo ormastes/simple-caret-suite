@@ -1,0 +1,49 @@
+ok call, var c = a, field
+ok call, var c = a, nested field
+ok call, var c = a, nested list element
+ok call, c = it, field
+ok call, c = it, nested field
+ok result unwrap, var c = a, field
+ok result unwrap, var c = a, nested field
+ok result unwrap, var c = a, nested list element
+ok result unwrap, c = it, field
+ok result unwrap, c = it, nested field
+ok option unwrap, var c = a, field
+ok option unwrap, var c = a, nested field
+ok option unwrap, var c = a, nested list element
+ok option unwrap, c = it, field
+ok option unwrap, c = it, nested field
+ok list element, var c = it, field
+ok list element, var c = it, nested field
+ok list element, var c = it, nested list element
+ok list element, c = it, field
+ok list element, c = it, nested field
+ok dict value, var c = it, field
+ok dict value, var c = it, nested field
+ok dict value, var c = it, nested list element
+ok dict value, c = it, field
+ok dict value, c = it, nested field
+ok struct field, var c = it, field
+ok struct field, var c = it, nested field
+ok struct field, var c = it, nested list element
+ok struct field, c = it, field
+ok struct field, c = it, nested field
+ok match on Result, var c = a, field
+ok match on Result, var c = a, nested field
+ok match on Result, var c = a, nested list element
+ok match on Result, c = it, field
+ok match on Result, c = it, nested field
+ok list literal [a], then change a copy of its element
+ok push(a), then change a copy of its element
+ok push(a), then change the original
+ok stored in a struct, changed there
+ok unwrapped, stored in a struct, changed there
+ok field store p.out = a, changed there
+ok parameter, var c = b
+ok field of a parameter, nested field
+ok question mark, var c = a
+ok if val, var c = a
+ok enum payload in match, var c = a
+ok loop variable, var c = a
+ok field of a field, var c = o.pair.out
+wrong 0

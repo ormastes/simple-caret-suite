@@ -27,6 +27,7 @@ case $group in
     *) specs=$(sh scripts/ci/spec_groups.shs "$group") ;;
 esac
 export SIMPLE_HOME="$PWD/_simple_stdlib" SIMPLE_LIB="$PWD/_simple_stdlib/src" SIMPLE_BINARY="$SIMPLE_BIN"
+sh scripts/ci/complete_library.shs
 # These load the shader tables, which the compiler cannot take as they are.
 case $group in browser-* | graphics-* | windows) sh scripts/ci/pack_spirv_tables.shs _simple_stdlib build/decode.spl ;; esac
 # The modules this repository imports but does not hold. Nothing here is replaced.
@@ -39,6 +40,9 @@ for from in _simple_stdlib/src/lib _simple_stdlib/src/app/* _simple_stdlib/src/c
     mkdir -p "$(dirname "$to")"
     cp -RL "$from" "$to"
 done
+# caret_native_closure_abi_spec reads these. With a src/runtime in its way the compiler
+# could take it for its own, so it gets there after the build.
+[ ! -d _simple_stdlib/src/runtime ] || { mkdir -p build; mv _simple_stdlib/src/runtime build/library-runtime; }
 # Files that specs read or import, added to the folders of this repository.
 (cd _simple_stdlib && find test scripts config -type f 2>/dev/null) | while IFS= read -r file; do
     [ -e "$file" ] || { mkdir -p "$(dirname "$file")"; cp -p "_simple_stdlib/$file" "$file"; }
@@ -50,7 +54,9 @@ if [ "$(uname -s)" = Linux ]; then
     # The compiler links OpenSSL only if it finds the headers here.
     [ -f /usr/include/openssl/ssl.h ] || { echo "ERROR: install libssl-dev" >&2; exit 2; }
     export SIMPLE_NATIVE_RUNTIME_BUNDLE=core-c-bootstrap
+    exe=""
 else
+    exe=.exe # the linker adds it, and the compiler looks for the name it was given
     # With src/lib here, the compiler takes this folder for a checkout of itself and
     # on Windows does not look for the C runtime it brings along.
     SIMPLE_ASSET_ROOT=$(cd "$(dirname "$SIMPLE_BIN")/.." && { pwd -W 2>/dev/null || pwd; })
@@ -68,18 +74,10 @@ if [ "$group" = --convert ]; then
     exit "$bad"
 fi
 
-compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2" > "$2.log" 2>&1; }
+compile() { timeout "${BUILD_SECONDS:-14400}" "$SIMPLE_BIN" compile "$1" --format=native -o "$2$exe" > "$2.log" 2>&1; }
 
 build() { # <source file> <program>
     rc=0; compile "$1" "$2" || rc=$?
-    # rc.89 can read a freed record of a module without code and crash (ormastes/simple:
-    # stage4_debug_cli_native_build_objectless_module_name_segv_2026-12-22, fixed by
-    # 034129badcf). Remove this with the first compiler that has the fix.
-    if [ "$rc" -eq 139 ]; then
-        tail -n 3 "$2.log"
-        echo "::warning::$1: the compiler crashed (exit 139), second attempt" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
-        rc=0; compile "$1" "$2" || rc=$?
-    fi
     [ "$rc" -ne 0 ] || {
         if [ -r /proc/self/cgroup ]; then
             (cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && grep . memory.peak memory.swap.peak) 2>/dev/null || :
@@ -98,7 +96,9 @@ build() { # <source file> <program>
 }
 
 # These specs start src/app/<app>/main.spl. It is built once: bin/simple stands in
-# for the compiler and starts the program for `run <that file>`, nothing else.
+# for the compiler and starts the program for `run <that file>`. With devhub it also
+# starts the HTTP server of test/fixtures/devhub/emulated; nothing else.
+emulator=test/fixtures/devhub/emulated/emu_http_server.spl
 case $group in with_*)
     app=${group#with_}; app=${app%-*}
     # Not build/scv: the compiler keeps its snapshots there.
@@ -108,28 +108,33 @@ case $group in with_*)
 #!/bin/sh
 case "\$1 \$2" in
     "run src/app/$app/main.spl" | "run $PWD/src/app/$app/main.spl") shift 2; exec "$PWD/build/app-$app" "\$@" ;;
+    "run $emulator") exec "$PWD/build/emulator" ;;
 esac
 echo "bin/simple of CI only runs src/app/$app/main.spl, not: \$*" >&2
 exit 2
 SH
     chmod +x bin/simple
-    if [ "$app" = devhub ]; then export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"; fi ;;
+    if [ "$app" = devhub ]; then
+        export DEVHUB_NATIVE_BIN="$PWD/build/app-devhub" DEVHUB_SYSTEM_BIN="$PWD/build/app-devhub"
+        build "$emulator" build/emulator
+    fi ;;
 esac
 
 if [ -f build/decode.spl ]; then
     build build/decode.spl build/decode
-    [ "$(./build/decode | tr -d '\r')" = decoded ] || { echo "::error::native code does not decode the packed shader tables"; exit 1; }
+    [ "$("./build/decode$exe" | tr -d '\r')" = decoded ] || { echo "::error::native code does not decode the packed shader tables"; exit 1; }
 fi
 sh scripts/native_specs.shs "$out" $specs
 build "$out/main.spl" build/specs
-[ -f build/specs ] || [ ! -f build/specs.exe ] || mv build/specs.exe build/specs
+[ -e src/runtime ] || [ ! -d build/library-runtime ] || cp -R build/library-runtime src/runtime
 
 number=0; passed=0; skipped=0; all_skipped=""; bad=""
 for spec in $specs; do
     number=$((number + 1)); rc=0
+    stand_in=""; ! grep -q 'emulated\.emu_harness' "$spec" || stand_in="SIMPLE_BINARY=$PWD/bin/simple"
     # A spec that starts Simple source would build it at each start and time out.
-    env -u SIMPLE_ASSET_ROOT -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB NATIVE_SPEC=$number \
-        timeout 900 ./build/specs > build/spec.out 2>&1 || rc=$?
+    env -u SIMPLE_ASSET_ROOT -u SIMPLE_BIN -u SIMPLE_BINARY -u SIMPLE_HOME -u SIMPLE_LIB ${stand_in:+"$stand_in"} NATIVE_SPEC=$number \
+        timeout 900 "./build/specs$exe" > build/spec.out 2>&1 || rc=$?
     cat build/spec.out
     tr -d '\r' < build/spec.out > build/spec.out.lf
     # Counted in the spec. The exit code alone would let a program that stops early pass.
@@ -179,3 +184,4 @@ if [ "$group" = --prove-red ]; then
 fi
 echo "$group: $number specs, $passed examples passed, $skipped skipped$all_skipped$bad" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 [ -z "$bad" ] || { echo "::error::specs of $group fail"; exit 1; }
+[ "$passed" -gt 0 ] || { echo "::error::no example of $group ran"; exit 1; }

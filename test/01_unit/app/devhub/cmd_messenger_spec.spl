@@ -14,6 +14,7 @@
 
 use std.spec.{describe, it, expect}
 use app.devhub.messenger.config.{parse_messenger_config, MessengerConfig}
+use app.devhub.messenger.plugin_access.{messenger_reset_adapters}
 use app.devhub.cmd_messenger.{
     messenger_targets_json, messenger_doctor_json, messenger_error_json
 }
@@ -111,6 +112,8 @@ describe "devhub messenger targets verb":
 describe "devhub messenger doctor verb":
 
     it "reports the adapter truthfully as unintegrated with a warning":
+        # Another spec of the same native program registers the real adapter when it starts.
+        messenger_reset_adapters()
         val parsed = parse_messenger_config(_full_fixture())
         expect(parsed.ok).to_be(true)
         val payload = messenger_doctor_json(parsed.config.targets[0], "messenger.sdn default_target", [])

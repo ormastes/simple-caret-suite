@@ -92,30 +92,28 @@ describe "native host placement proposals":
 
     it "should require current authorization health and enforcement":
         step("Refuse unauthorized, draining, unhealthy and unenforced host snapshots")
-        val base = placement_host("host", [], 4000, 8000)
-        var host = base
+        var host = placement_host("host", [], 4000, 8000)
         host.authorized = false
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("host-not-authorized")
-        host = base
+        host = placement_host("host", [], 4000, 8000)
         host.draining = true
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("host-draining")
-        host = base
+        host = placement_host("host", [], 4000, 8000)
         host.healthy = false
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("host-unhealthy")
-        host = base
+        host = placement_host("host", [], 4000, 8000)
         host.limits_enforced = false
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("resource-enforcement-unavailable")
 
     it "should reject stale continuity and mismatched runtime eligibility":
         step("Refuse uncertain inventory and mismatched execution targets")
-        val base = placement_host("host", [], 4000, 8000)
-        var host = base
+        var host = placement_host("host", [], 4000, 8000)
         host.ledger.continuity_proven = false
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("host-reconciliation-required")
-        host = base
+        host = placement_host("host", [], 4000, 8000)
         host.runtime_class = "docker-process"
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("runtime-class-mismatch")
-        host = base
+        host = placement_host("host", [], 4000, 8000)
         host.architecture = "x86_64"
         expect(plan_host_placement_v1(placement_request(), [host]).unwrap().rejected[0].reason).to_equal("architecture-mismatch")
 
@@ -163,7 +161,7 @@ describe "native host placement proposals":
         offer.allocation.requires_gpu_resolution = true
         val unresolved = PlacementPlanV1(offers: [offer], rejected: [], selected_index: 0)
         expect(placement_reservation_intent_v1(unresolved, identity).unwrap_err()).to_equal("unresolved-device-claim")
-        offer = plan.offers[0]
+        offer = plan_host_placement_v1(placement_request(), [placement_host("host", [], 4000, 8000)]).unwrap().offers[0]
         offer.allocation.cpu_cap_millis = 4000
         val uncapped = PlacementPlanV1(offers: [offer], rejected: [], selected_index: 0)
         expect(placement_reservation_intent_v1(uncapped, identity).unwrap_err()).to_equal("allocation-cap-mismatch")

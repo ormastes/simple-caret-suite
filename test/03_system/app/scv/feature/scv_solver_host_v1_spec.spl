@@ -70,6 +70,7 @@ use compiler.driver.scv.solver_budget_v1.*
 use test.fixtures.scv.solver_host_v1_fixture.*
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.sdn.strict_types_v1.{sdn_strict_limits_v1}
+use std.string_core.{char_from_code}
 use std.nogc_sync_mut.env.platform.{get_temp_dir}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw, file_write_bytes}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}

@@ -1,4 +1,6 @@
 name: CI
+# A run of some groups says so in its title: it is no proof for the others.
+run-name: ${{ inputs.groups && format('CI, only {0}', inputs.groups) || '' }}
 
 on:
   push:
@@ -8,18 +10,18 @@ on:
   schedule:
     - cron: '30 3 * * 1'
   workflow_dispatch:
+    inputs:
+      groups:
+        description: 'Only these spec groups, with spaces between (empty: all)'
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  # The library of ormastes/simple, the same commit in ci.yml, stop-control.yml and in
-  # simple-ide. Move together with the release candidate.
-  SIMPLE_LIBRARY: da5dcbbd8e84d4493bbad39083e79fd0b0b6330f
+  # A run takes hours: on main the next merge must not end it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify-scv-attestation:
@@ -87,11 +89,15 @@ jobs:
     timeout-minutes: 30
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
+      complete: ${{ steps.groups.outputs.complete }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Read the pinned compiler and library
+        run: sh scripts/ci/pins.shs
 
       - name: Checkout the Simple modules and fixtures
         uses: actions/checkout@v4
@@ -130,6 +136,7 @@ jobs:
             src/app/ui.render
             src/os/smf
             src/plugins
+            src/runtime/simple_core
             config
             scripts/check
             scripts/lib
@@ -174,12 +181,26 @@ jobs:
       # Fails if test/specs_not_in_ci.txt lists a spec that is gone.
       - name: Every spec runs or is listed with a reason
         id: groups
+        env:
+          ONLY: ${{ inputs.groups }}
         run: |
           set -eu
           groups=$(sh scripts/ci/spec_groups.shs)
+          sorted() { printf %s "$1" | tr -d '[]' | tr , '\n' | sort -u; }
+          all=$(sorted "$groups")
+          if [ -n "$ONLY" ]; then
+            groups=""
+            for group in $ONLY; do
+              sh scripts/ci/spec_groups.shs "$group" > /dev/null
+              groups="$groups${groups:+,}\"$group\""
+            done
+            groups="[$groups]"
+          fi
           echo "$groups"
           sh scripts/ci/spec_groups.shs counts | tee -a "$GITHUB_STEP_SUMMARY"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          # All of them by name, to choose the order, is a full run too.
+          if [ "$(sorted "$groups")" = "$all" ]; then echo "complete=true"; else echo "complete=false"; fi >> "$GITHUB_OUTPUT"
 
       - name: Enforce default file -> obj builds (no phased/whole-program scripts)
         run: sh scripts/check/check-no-phased-build-scripts.shs
@@ -187,7 +208,13 @@ jobs:
       - name: Check what the spec conversion refuses
         run: sh scripts/ci/native_specs_test.shs
 
-      - name: Get the compiler
+      - name: Check the verdict of the last job
+        run: sh scripts/ci/all_groups_passed.shs --selftest
+
+      - name: Check what stops a release with a faulty compiler
+        run: sh scripts/ci/check_compiler_values.shs --selftest
+
+      - name: Download and SHA-256 verify the released compiler
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
@@ -315,6 +342,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read the pinned compiler and library
+        run: sh scripts/ci/pins.shs
+
       - name: Checkout the modules and fixtures the specs import
         uses: actions/checkout@v4
         with:
@@ -329,7 +359,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ormastes/simple-os
-          ref: main
+          ref: ${{ env.SIMPLE_OS_SMUX }}
           path: _simple_os
           fetch-depth: 1
           sparse-checkout: |
@@ -363,3 +393,29 @@ jobs:
           sudo -E systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)"
           -p MemoryMax=13G -p MemorySwapMax=20G -p OOMPolicy=continue
           env PATH="$PATH" HOME="$HOME" sh scripts/ci/run_specs.shs "${{ matrix.group }}"
+
+  # The one job that says "all specs are green". A matrix job has no such name, and
+  # GitHub counts skipped jobs as passed. Red for a part of the groups and for an
+  # attestation that replaced the specs.
+  all-groups:
+    name: Every spec group succeeded
+    needs: [verify-scv-attestation, build-and-test, specs]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+
+      - name: Every spec group ran and succeeded
+        env:
+          ATTESTATION: ${{ needs.verify-scv-attestation.result }}
+          SKIP_CI: ${{ needs.verify-scv-attestation.outputs.skip_ci }}
+          SKIP_REASON: ${{ needs.verify-scv-attestation.outputs.reason }}
+          CHECKS: ${{ needs.build-and-test.result }}
+          COMPLETE: ${{ needs.build-and-test.outputs.complete }}
+          SPECS: ${{ needs.specs.result }}
+        run: sh scripts/ci/all_groups_passed.shs

@@ -138,7 +138,7 @@ fn parse_config_text(raw: text) -> text:
     ""
 
 # Helper functions to work around var mutation in closures
-fn check(v):
+fn check(v: bool):
     expect(v).to_equal(true)
 
 fn _test_parse_defaults() -> bool:

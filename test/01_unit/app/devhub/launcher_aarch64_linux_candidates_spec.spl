@@ -9,9 +9,11 @@ bin/devhub, bin/caret, bin/itf, bin/dash, bin/portal, bin/sj and
 bin/simple-interp listed only x86_64 Linux (plus macOS/Windows) release
 paths, so on an aarch64 Linux host they never looked at
 `bin/release/aarch64-unknown-linux-gnu/simple` -- the path `bin/simple`
-itself resolves to there -- and exited 127. The provenance gate in
-bin/devhub (scripts/lib/simple-runtime-provenance.shs, which
-refuses a Rust seed) is deliberate and is NOT changed by this fix.
+itself resolves to there -- and exited 127.
+
+This repository has bin/caret, which lists them, and bin/devhub, which since
+2026-12-30 starts the native DevHub program and no Simple runtime. The other
+launchers are in ormastes/simple, whose copy of this spec checks them.
 """
 
 use std.spec.step
@@ -21,15 +23,18 @@ extern fn rt_file_read_text(path: text) -> text?
 val _AARCH64 = "release/aarch64-unknown-linux-gnu/simple"
 
 describe "App launchers list the aarch64 Linux release runtime":
-    it "lists it in every launcher that lists the x86_64 Linux runtime":
+    it "lists it in bin/caret, which lists the x86_64 Linux runtime":
         # @req REQ-SSPEC-APP
-        step("read each launcher and check its candidate list")
-        for name in ["devhub", "caret", "itf", "dash", "portal", "sj", "simple-interp"]:
-            val source = rt_file_read_text("bin/" + name) ?? ""
-            expect(source).to_contain("release/x86_64-unknown-linux-gnu/simple")
-            expect(source).to_contain(_AARCH64)
+        step("read the launcher and check its candidate list")
+        val source = rt_file_read_text("bin/caret") ?? ""
+        expect(source).to_contain("release/x86_64-unknown-linux-gnu/simple")
+        expect(source).to_contain(_AARCH64)
 
-    it "keeps the seed-refusing provenance gate in devhub":
+    it "starts no Simple runtime in devhub, so no seed either":
         # @req REQ-SSPEC-APP
-        step("the admission boundary is unchanged")
-        expect(rt_file_read_text("bin/devhub") ?? "").to_contain("simple_runtime_provenance_admits")
+        step("the launcher only starts the native DevHub program")
+        val source = rt_file_read_text("bin/devhub") ?? ""
+        expect(source).to_contain("DEVHUB_NATIVE_BIN")
+        expect(source).to_not_contain("SIMPLE_BINARY")
+        expect(source).to_not_contain("bin/simple\"")
+        expect(source).to_not_contain("bin/release")

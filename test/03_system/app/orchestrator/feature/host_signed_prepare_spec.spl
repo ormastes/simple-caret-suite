@@ -123,7 +123,10 @@ describe "Signed preparation through the actual host owner":
     it "rejects corrupted signatures and expiry after verification before publishing a reservation":
         val fixture = signed_prepare_fixture_v1()
         var corrupted = fixture.request
-        corrupted.approval.signature[0] = ((corrupted.approval.signature[0] as i64 + 1) % 256) as u8
+        var flipped: [u8] = []
+        for byte in fixture.request.approval.signature: flipped.push(byte)
+        flipped[0] = ((flipped[0] as i64 + 1) % 256) as u8
+        corrupted.approval.signature = flipped
         expect(host_authorized_prepare_reply_v1(fixture.owner, host_prepare_request_encode_v1(corrupted).unwrap(),
             fixture.snapshot, 7, signed_prepare_clock_v1(), signed_prepare_clock_v1).unwrap_err()).to_equal("APPROVAL_SIGNATURE_INVALID")
         expect(host_authorized_prepare_reply_v1(fixture.owner, host_prepare_request_encode_v1(fixture.request).unwrap(),

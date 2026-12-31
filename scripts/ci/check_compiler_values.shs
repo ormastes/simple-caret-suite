@@ -1,0 +1,71 @@
+#!/bin/sh
+# A release stops here if its compiler gives wrong values. Builds the programs in
+# compiler_values/ the way release.yml builds the packages, runs them and compares
+# what they print with <name>.expected.
+#
+# rc.87 lets two copies of a struct share their contents and calls equal structs
+# different. The tests cannot show every place where that hurts, so nothing is
+# published with such a compiler. A compiler without the faults opens this by itself.
+#
+# usage: sh scripts/ci/check_compiler_values.shs <compiler> <src directory of the library>
+#        sh scripts/ci/check_compiler_values.shs --selftest
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+programs=${PROGRAMS:-$here/compiler_values}
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+
+if [ "$1" = --selftest ]; then
+    mkdir -p "$work/p" "$work/lib/compiler/80.driver/scv" "$work/lib/lib"
+    # A "compiler" that copies the source, a shell script here, to the program.
+    printf '#!/bin/sh\n[ "$FAKE" != stops ] || { echo "error: no"; exit 1; }\nwhile [ "$1" != -o ]; do case $1 in *.spl) from=$1 ;; esac; shift; done\n[ "$FAKE" = silent ] || cp "$from" "$2"\n' > "$work/compiler"
+    chmod +x "$work/compiler"
+    try() { # <exit code> <text of the answer> <compiler does> <program> <expected>
+        rm -f "$work"/p/*; [ -z "$4" ] || printf '#!/bin/sh\n%s\n' "$4" > "$work/p/a.spl"
+        [ -z "$5" ] || printf '%s\n' "$5" > "$work/p/a.expected"
+        chmod +x "$work"/p/* 2>/dev/null || :
+        rc=0; said=$(FAKE=$3 PROGRAMS="$work/p" sh "$0" "$work/compiler" "$work/lib" 2>&1) || rc=$?
+        case $said in *"$2"*) ;; *) rc=wrong ;; esac
+        [ "$rc" = "$1" ] || { echo "FAIL: '$2' gave: $said"; exit 1; }
+    }
+    try 0 "PASS: 1 program" works 'echo ok one' 'ok one'
+    try 1 "a gives wrong values" works 'echo WRONG one' 'ok one'
+    try 1 "a gives wrong values" works 'echo ok one; exit 1' 'ok one'
+    try 1 "a gives wrong values" works ':' 'ok one'
+    try 1 "a cannot be built" stops 'echo ok one' 'ok one'
+    try 1 "a cannot be built" silent 'echo ok one' 'ok one'
+    try 1 "a.expected is missing" works 'echo ok one' ''
+    try 1 "no program" works '' ''
+    echo "PASS: 8 cases"
+    exit
+fi
+
+compiler=$1 count=0 bad=0
+SIMPLE_LIB=$(cd "$2" && pwd); export SIMPLE_LIB
+if command -v cygpath > /dev/null 2>&1; then SIMPLE_LIB=$(cygpath -m "$SIMPLE_LIB"); fi
+case $compiler in /*|?:*) ;; *) compiler=$PWD/$compiler ;; esac
+# A directory of its own, with the library in src/ as where the programs of a release
+# are built: imports of compiler.* are only looked for there, and without src/lib
+# native-build wants an inventory that the packages of the compiler do not have.
+mkdir -p "$work/run/src/compiler/80.driver"
+cp -r "$2/compiler/80.driver/scv" "$work/run/src/compiler/80.driver/"
+cp -r "$2/lib" "$work/run/src/"
+cp "$programs"/*.spl "$work/run/src/" 2>/dev/null || { echo "::error::no program in $programs"; exit 1; }
+# The compiler only builds sources that are in a commit.
+(cd "$work/run" && git init -q . && git add src && git -c user.name=ci -c user.email=ci@localhost commit -qm values)
+for source in "$programs"/*.spl; do
+    name=$(basename "$source" .spl); count=$((count + 1))
+    [ -s "$programs/$name.expected" ] || { echo "::error::$name.expected is missing"; exit 1; }
+    out=$work/$name.exe
+    if ! (cd "$work/run" && SIMPLE_FILE_WORKERS=1 "$compiler" native-build "src/$name.spl" --opt-level=aggressive -o "$out") > "$work/log" 2>&1 || [ ! -s "$out" ]; then
+        tail -n 20 "$work/log"; echo "::error::$name cannot be built with this compiler"; bad=1; continue
+    fi
+    rc=0; "$out" > "$work/raw" 2>&1 || rc=$?
+    tr -d '\r' < "$work/raw" > "$work/said"
+    if [ "$rc" != 0 ] || ! cmp -s "$programs/$name.expected" "$work/said"; then
+        diff "$programs/$name.expected" "$work/said" || :
+        echo "::error::$name gives wrong values (exit code $rc): nothing may be published with this compiler"; bad=1; continue
+    fi
+    echo "$name: right"
+done
+[ "$bad" = 0 ] || exit 1
+echo "PASS: $count program(s)"

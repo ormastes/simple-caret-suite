@@ -21,7 +21,7 @@ if /I "%~1"=="--mode" (
     shift
 ) else if /I "%~1"=="--mode=ordinary" (
     set "MODE=ordinary"
-    set "MODE_CONTROL=1"
+    set "MODE_CONTROL=2"
     shift
 ) else if /I "%~1"=="--mode=loading" (
     set "MODE=loading"
@@ -52,6 +52,17 @@ if not "%DEVHUB_SH%"=="" (
     goto :dispatch_done
 )
 
+rem A native DevHub program comes first, in the order of bin/devhub.
+set "BUILD_OUTPUT=build\bootstrap\caret-package\simple-devhub.exe"
+set "NATIVE=%DEVHUB_NATIVE_BIN%"
+if defined NATIVE if not exist "%NATIVE%" (
+    echo error: DEVHUB_NATIVE_BIN does not exist: "%NATIVE%" 1>&2
+    exit /b 127
+)
+if not defined NATIVE if exist "%SCRIPT_DIR%simple-devhub.exe" set "NATIVE=%SCRIPT_DIR%simple-devhub.exe"
+if not defined NATIVE if exist "%REPO_ROOT%\%BUILD_OUTPUT%" set "NATIVE=%REPO_ROOT%\%BUILD_OUTPUT%"
+if defined NATIVE goto :launch_native
+
 set "HOST_ARCH=%PROCESSOR_ARCHITEW6432%"
 if "%HOST_ARCH%"=="" set "HOST_ARCH=%PROCESSOR_ARCHITECTURE%"
 if /I "%HOST_ARCH%"=="AMD64" set "HOST_ARCH=x86_64"
@@ -65,7 +76,6 @@ set "HOST_TARGET=%HOST_ARCH%-pc-windows-%HOST_ABI%"
 set "RUNTIME="
 set "RECEIPT="
 set "VERSION="
-set "CHECKED="
 for %%C in (
     "%SIMPLE_BINARY%"
     "%REPO_ROOT%\bin\simple.exe"
@@ -77,9 +87,7 @@ for %%C in (
 ) do if not defined RUNTIME call :try_runtime "%%~fC"
 
 if not defined RUNTIME (
-    echo error: no Simple runtime found for devhub 1>&2
-    echo mode=ordinary; no fallback was attempted; deploy an admitted runnable runtime 1>&2
-    echo checked: !CHECKED! 1>&2
+    echo error: no native DevHub program and no Simple runtime found for devhub; build it in "%REPO_ROOT%" with: simple native-build src/app/devhub/main.spl -o %BUILD_OUTPUT:\=/% 1>&2
     exit /b 127
 )
 
@@ -124,10 +132,20 @@ if /I "%RUNTIME_EXT%"==".cmd" (
 :dispatch_done
 exit /b %ERRORLEVEL%
 
+:launch_native
+rem Delayed expansion would take the ! out of the arguments.
+setlocal DisableDelayedExpansion
+set ARGS=%*
+rem 2: the option came as one word, which cmd.exe only keeps in quotes.
+if "%MODE_CONTROL%"=="1" set ARGS=%ARGS:*ordinary=%
+if "%MODE_CONTROL%"=="2" set ARGS=%ARGS:*ordinary"=%
+for %%A in (%*) do if /I "%%~A"=="--verbose" echo [devhub] mode=ordinary program=%NATIVE% 1>&2
+"%NATIVE%" %ARGS%
+exit /b %ERRORLEVEL%
+
 :try_runtime
 set "CANDIDATE=%~1"
 if not exist "!CANDIDATE!" exit /b 0
-set "CHECKED=!CHECKED! !CANDIDATE!"
 set "CANDIDATE_EXT=!CANDIDATE:~-4!"
 if /I not "!CANDIDATE_EXT!"==".exe" if not "%SIMPLE_HOST_RESOLVER_FIXTURE_MODE%"=="1" exit /b 0
 
