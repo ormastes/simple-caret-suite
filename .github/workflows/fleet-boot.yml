@@ -11,6 +11,7 @@ on:
       - 'scripts/check/fleet_lab/**'
       - '.github/workflows/fleet-boot.yml'
       - 'scripts/ci/pins.shs'
+      - 'scripts/ci/check_compiler.shs'
   pull_request:
     paths: *fleet
   schedule:

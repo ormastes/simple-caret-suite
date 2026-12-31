@@ -17,13 +17,13 @@ it ends with 127 and one line with the build command.
 
 Other files in `bin/`, checked the same day:
 
-- `caret`, `cs`, `caret_suite`: read nothing from `scripts/lib`. They do not know the
-  names `simple-caret` and `simple-caret-studio` that release.yml packs.
-- `devhub.cmd`: reads no missing script, but knows no native DevHub program. It starts a
-  Simple runtime with a receipt, and this repository holds none.
+- `caret`, `cs`, `caret_suite`: read nothing from `scripts/lib`, but did not know the names
+  `simple-caret` and `simple-caret-studio` that release.yml packs. Fixed.
+- `devhub.cmd`: knew no native DevHub program and needed a Simple runtime with a receipt,
+  which this repository does not hold. Fixed; the runtime comes after the native program.
+- `cs.cmd`, `caret_suite.cmd`: did not know `simple-caret-studio.exe`, ended in
+  `bin\simple.cmd`, which is not here, and lost the exit code of the program. Fixed.
 - `smux`, `smux.cmd`: start `src/app/hosted_apps/smux_client.spl`, which is in
-  ormastes/simple, with `bin/simple`. They cannot work from this repository alone.
-- `cs.cmd`, `caret_suite.cmd`: end in `bin\simple.cmd`, which is not here, if they find no
-  native program.
+  ormastes/simple, with `bin/simple`. They cannot work from this repository alone. Open.
 - The native release archive holds the programs but no launcher; the noarch archive holds
-  the launchers but no program.
+  the launchers but no program. Unpacked over each other they work.

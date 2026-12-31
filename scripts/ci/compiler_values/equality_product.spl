@@ -1,0 +1,99 @@
+# == / != / contains on the exact types Caret compares, each side built on its own.
+# Prints one line per place; expected: every line "ok", then "wrong 0", exit 0.
+use compiler.driver.scv.db_pages.{DbPageRecord, DbPageKind, DbPageManifest, DbPageEntry, DbPageQuota}
+use compiler.driver.scv.db_reducer.{DbAcceptedBatch, DbRow}
+use compiler.driver.scv.db_patch.{DbField, DbValue}
+use compiler.driver.scv.db_conflict_catalog.{DbConflictReceipt}
+use compiler.driver.scv.db_conflict_model.{DbConflictRecord}
+use compiler.driver.scv.distributed_identity.{EntityRef, SettledAlias}
+use compiler.driver.scv.distributed_identity_map.{IdentityMapHighWater}
+use std.nogc_sync_mut.io.path_identity.{HostFinalPath}
+use std.common.contracts.container.runtime_v1.{RuntimeIdentityV1}
+use std.nogc_sync_mut.orchestration.controller_dispatch_config_v1.{ControllerDispatchConfigV1}
+use std.common.sdn.value.{SdnValue}
+struct Projection:
+    pages: DbPageManifest
+    high_water: [IdentityMapHighWater]
+    projection_digest: text
+struct Image:
+    accepted: Dict<text, DbAcceptedBatch>
+fn t(s: text) -> text:
+    s + "x"
+fn batch(n: u64) -> DbAcceptedBatch:
+    DbAcceptedBatch(batch_id: t("b"), canonical_digest: t("d"), actor: t("a"), actor_counter: n, prior_revision: t("p"))
+fn image(n: u64) -> Image:
+    var d: Dict<text, DbAcceptedBatch> = {}
+    d[t("b")] = batch(n)
+    Image(accepted: d)
+fn page(k: text, n: u64) -> DbPageRecord:
+    DbPageRecord(key: t(k), kind: DbPageKind.HighWater(n), payload: [1u8, 2u8])
+fn page_row(k: text, b: u8) -> DbPageRecord:
+    DbPageRecord(key: t(k), kind: DbPageKind.Row, payload: [1u8, b])
+fn found(k: text, b: u8) -> Result<(i64, DbPageRecord?), text>:
+    Ok((1, Some(page_row(k, b))))
+fn row(v: text) -> DbRow:
+    DbRow(entity: t("e"), kind: t("k"), fields: [DbField(name: t("n"), value: DbValue.Text(t(v)))], revision: t("r"), tombstoned: true)
+fn receipt(v: text) -> DbConflictReceipt:
+    DbConflictReceipt(conflict_id: t("c"), reviewer: t("w"), resolution_batch: t("b"), provenance: t(v), resulting_revision: t("r"))
+fn record(v: text) -> DbConflictRecord:
+    DbConflictRecord(conflict_id: t("c"), repository: t("r"), epoch: 3u64, entity: EntityRef(provisional: None, settled: Some(SettledAlias(database_namespace: t("n"), authority_epoch: 1u64, entity_kind: t("k"), sequence: 4u64))), field: t("f"), code: t("c"), base_revision: t("b"), local_revision: t("l"), incoming_revision: t("i"), base: DbValue.Absent, local: DbValue.Text(t(v)), incoming: DbValue.Unsigned(4u64))
+fn quota() -> DbPageQuota:
+    DbPageQuota(max_page_bytes: 5u64, max_page_records: 6u64, max_records: 7u64)
+fn projection(n: u64) -> Projection:
+    Projection(pages: DbPageManifest(quota: quota(), entries: [DbPageEntry(bucket: t("b"), digest: t("d"), count: 2u64)], root: t("r")), high_water: [IdentityMapHighWater(entity_kind: t("k"), sequence: n)], projection_digest: t("p"))
+fn place(v: text) -> HostFinalPath:
+    HostFinalPath(path: t("/p"), identity: t(v))
+fn place_result(v: text) -> Result<HostFinalPath, text>:
+    Ok(place(v))
+fn runtime(n: i64) -> RuntimeIdentityV1:
+    RuntimeIdentityV1(pod_uid: t("p"), attempt: n, provider_generation: 2, operation_id: t("o"), engine: t("e"), native_id: t("n"), node_boot_id: t("b"))
+fn config(n: i64) -> ControllerDispatchConfigV1:
+    ControllerDispatchConfigV1(controller_id: t("c"), controller_epoch: n, target: t("t"), host_root: t("h"), host_authority_id: t("a"), provider_identity_digest: t("p"), authority_policy_digest: t("q"))
+fn reply(fields: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    if not fields.contains_key(key): return Err("no " + key)
+    match fields[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("text " + key)
+fn reply_int(fields: Dict<text, SdnValue>, key: text) -> Result<i64, text>:
+    match fields[key]:
+        case SdnValue.Int(value): Ok(value)
+        case _: Err("number " + key)
+fn say(name: text, same: bool, other: bool) -> i64:
+    if same and not other:
+        print "ok {name}"
+        return 0
+    print "WRONG {name}: equal contents give {same}, other contents give {other}"
+    1
+fn swap(o: text, id: text) -> bool:
+    val fields: Dict<text, SdnValue> = {"operationId": SdnValue.String(t(o))}
+    reply(fields, "operationId") == Ok(id)
+fn main() -> i64:
+    var w = 0
+    val i = image(4u64)
+    val same = batch(4u64)
+    val other = batch(5u64)
+    w = w + say("checkpoint_store:212 accepted.get != Some(batch)", not (i.accepted.get(same.batch_id) != Some(same)), not (i.accepted.get(other.batch_id) != Some(other)))
+    val hit = found("k", 2u8)
+    if hit.is_ok():
+        val pair = hit.unwrap()
+        val old = page_row("k", 2u8)
+        val old2 = page_row("k", 3u8)
+        w = w + say("checkpoint_store:256 found.1 != Some(old)", not (pair.1 != Some(old)), not (pair.1 != Some(old2)))
+        w = w + say("checkpoint_store:249 next.unwrap() != old", not (pair.1.unwrap() != old), not (pair.1.unwrap() != old2))
+    w = w + say("page record, kind with number", page("k", 9u64) == page("k", 9u64), page("k", 9u64) == page("k", 8u64))
+    w = w + say("checkpoint_validation:274 row != row", not (row("v") != row("v")), not (row("v") != row("u")))
+    w = w + say("resolutions.contains(receipt)", [receipt("a"), receipt("v")].contains(receipt("v")), [receipt("a"), receipt("v")].contains(receipt("u")))
+    w = w + say("records.contains(record)", [record("a"), record("v")].contains(record("v")), [record("a"), record("v")].contains(record("u")))
+    w = w + say("paged owner projection ==", projection(3u64) == projection(3u64), projection(3u64) == projection(4u64))
+    w = w + say("paged owner projection !=", not (projection(3u64) != projection(3u64)), not (projection(3u64) != projection(4u64)))
+    w = w + say("HostFinalPath !=", not (place("i") != place("i")), not (place("i") != place("j")))
+    val r = place_result("i")
+    if r.is_ok(): w = w + say("HostFinalPath from Result !=", not (r.unwrap() != place("i")), not (r.unwrap() != place("j")))
+    w = w + say("RuntimeIdentityV1 !=", not (runtime(1) != runtime(1)), not (runtime(1) != runtime(2)))
+    w = w + say("ControllerDispatchConfigV1 !=", not (config(1) != config(1)), not (config(1) != config(2)))
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(2)}
+    w = w + say("remote_run_frames:117 number == Ok(2)", reply_int(fields, "version") == Ok(2), reply_int(fields, "version") == Ok(3))
+    w = w + say("remote_run_frames:119 text == Ok(id)", swap("o", t("o")), swap("o", t("q")))
+    print "wrong {w}"
+    if w > 0: return 1
+    0

@@ -15,6 +15,10 @@ on:
         description: 'ormastes/simple RC tag of the compiler (rc-1.0.0-rc.<number>, newer than 91); there is no default'
         required: true
         type: string
+      simple_rc_sha256:
+        description: 'The SHA-256 of the .spk files of that compiler, one for each platform, with spaces between'
+        required: true
+        type: string
       publish:
         description: 'Publish GitHub Release (always true on v* tag push; default false on workflow_dispatch)'
         required: false
@@ -43,6 +47,7 @@ jobs:
       - name: Check the chosen compiler
         env:
           INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
+          SHA256_BY_HAND: ${{ inputs.simple_rc_sha256 }}
         run: |
           stop() { echo "::error::$1"; exit 1; }
           [ -n "$INPUT_RC_TAG" ] || stop "No compiler chosen. Start this workflow by hand and give simple_rc_tag."
@@ -52,6 +57,7 @@ jobs:
           esac
           # Up to 91 all are known to be faulty or not measured.
           [ "$n" -gt 91 ] || stop "No release with rc.91 or older: they are faulty or not measured. A Caret built with rc.87 answers 'corrupt chunk' on restore."
+          [ -n "$SHA256_BY_HAND" ] || stop "Give the SHA-256 of the compiler packages as simple_rc_sha256."
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -148,6 +154,7 @@ jobs:
         id: sdk
         env:
           GH_TOKEN: ${{ github.token }}
+          SHA256_BY_HAND: ${{ inputs.simple_rc_sha256 }}
           INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
         run: |
           set -eu
@@ -216,6 +223,7 @@ jobs:
           curl -fsSL "$RC_URL" -o "$cache_dir/$RC_SPK"
           curl -fsSL "$RC_SHA_URL" -o "$cache_dir/${RC_SPK}.sha256"
           (cd "$cache_dir" && sha256sum -c "${RC_SPK}.sha256")
+          sh scripts/ci/check_compiler.shs "$cache_dir/$RC_SPK" "$RC_TAG"
           tar -xzf "$cache_dir/$RC_SPK" -C "$sdk_dir" --strip-components=1
           simple_bin=$(find "$sdk_dir" -maxdepth 3 -type f -name 'simple' | head -n 1)
           [ -n "$simple_bin" ] && [ -x "$simple_bin" ] || { echo "ERROR: simple binary not found" >&2; exit 1; }
@@ -557,6 +565,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          SHA256_BY_HAND: ${{ inputs.simple_rc_sha256 }}
           INPUT_RC_TAG: ${{ inputs.simple_rc_tag }}
           PLATFORM: ${{ matrix.platform }}
           ASSET_REGEX: ${{ matrix.asset_regex }}
@@ -641,6 +650,7 @@ jobs:
           else
             (cd "$cache_dir" && shasum -a 256 -c "${RC_SPK}.sha256")
           fi
+          sh scripts/ci/check_compiler.shs "$cache_dir/$RC_SPK" "$RC_TAG"
           tar -xzf "$cache_dir/$RC_SPK" -C "$sdk_dir" --strip-components=1
           simple_bin=$(find "$sdk_dir" -maxdepth 3 -type f \( -name 'simple' -o -name 'simple.exe' \) | head -n 1)
           [ -n "$simple_bin" ] || { echo "ERROR: simple binary not found" >&2; exit 1; }
@@ -675,6 +685,13 @@ jobs:
         if: steps.sdk.outputs.skipped != 'true'
         shell: bash
         run: sh scripts/ci/complete_library.shs
+
+      - name: Stop if this compiler gives wrong values
+        if: steps.sdk.outputs.skipped != 'true'
+        shell: bash
+        env:
+          SIMPLE_BIN: ${{ steps.sdk.outputs.bin }}
+        run: sh scripts/ci/check_compiler_values.shs "$SIMPLE_BIN" _simple_stdlib/src
 
       - name: Compile check, attempt native entrypoint builds, and package when buildable
         id: native

@@ -1,0 +1,33 @@
+#!/bin/sh
+# The verdict of ci.yml: passes only if every spec group ran and succeeded.
+# usage, with the results GitHub gives in `needs`:
+#   SKIP_CI= SKIP_REASON= ATTESTATION= CHECKS= SPECS= COMPLETE= sh scripts/ci/all_groups_passed.shs
+#   sh scripts/ci/all_groups_passed.shs --selftest
+set -eu
+if [ "${1:-}" = --selftest ]; then
+    try() { # <exit code> <text of the answer> <variables>
+        want=$1; text=$2; shift 2; rc=0
+        said=$(env SKIP_CI=false SKIP_REASON=none ATTESTATION=success CHECKS=success SPECS=success COMPLETE=true "$@" sh "$0" 2>&1) || rc=$?
+        case $said in *"$text"*) ;; *) rc=wrong ;; esac
+        [ "$rc" = "$want" ] || { echo "FAIL: $* gave: $said"; exit 1; }
+    }
+    try 0 "every spec group" COMPLETE=true
+    for result in failure cancelled skipped ""; do
+        try 1 "the spec groups ended with" SPECS="$result"
+        try 1 "the checks before the specs ended with" CHECKS="$result"
+        try 1 "the attestation job ended with" ATTESTATION="$result"
+    done
+    try 1 "only some spec groups" COMPLETE=false
+    try 1 "only some spec groups" COMPLETE=
+    try 1 "NOTHING WAS TESTED HERE" SKIP_CI=true CHECKS=skipped SPECS=skipped COMPLETE=
+    try 1 "NOTHING WAS TESTED HERE" SKIP_CI=true
+    echo "PASS: 17 cases"
+    exit
+fi
+red() { echo "::error::$1"; [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "**Not a full run:** $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+[ "$ATTESTATION" = success ] || red "the attestation job ended with '$ATTESTATION'"
+[ "$SKIP_CI" != true ] || red "NOTHING WAS TESTED HERE: a signed SCV attestation replaced the checks and all specs ($SKIP_REASON). This is no green run of the spec groups."
+[ "$CHECKS" = success ] || red "the checks before the specs ended with '$CHECKS'"
+[ "$COMPLETE" = true ] || red "only some spec groups were asked for"
+[ "$SPECS" = success ] || red "the spec groups ended with '$SPECS'"
+echo "PASS: every spec group ran and succeeded"

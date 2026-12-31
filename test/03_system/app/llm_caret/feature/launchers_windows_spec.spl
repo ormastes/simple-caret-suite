@@ -1,0 +1,38 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+"""
+# The Windows launchers start the native programs of a release
+
+A copy of cmd.exe stands in for the program: it shows that the arguments and the exit
+code are handed on. Runs on Windows only (test/spec_areas.txt).
+"""
+
+use std.spec.*
+use std.spec.step
+use app.io.mod.{process_run, file_write}
+
+val PLACE = "build\\launchers windows"
+
+fn started(launcher: text, program: text, arguments: text) -> (text, text, i64):
+    val lines = ["@echo off", "for %%V in (DEVHUB_NATIVE_BIN DEVHUB_SH DEVHUB_MODE SIMPLE_BINARY SIMPLE_CS_NATIVE SIMPLE_CARET_SUITE_NATIVE) do set \"%%V=\"",
+        "if exist \"{PLACE}\" rd /s /q \"{PLACE}\"", "mkdir \"{PLACE}\\bin\"", "copy /y bin\\*.cmd \"{PLACE}\\bin\" >nul",
+        (if program == "": "rem no program" else: "copy /y \"%SystemRoot%\\System32\\cmd.exe\" \"{PLACE}\\bin\\{program}\" >nul"),
+        "call \"{PLACE}\\bin\\{launcher}\" {arguments}", "exit /b %errorlevel%"]
+    val made = file_write("build\\launchers_windows.cmd", lines.join("\r\n") + "\r\n")
+    if not made:
+        fail("cannot write build/launchers_windows.cmd")
+    process_run("cmd.exe", ["/d", "/c", "build\\launchers_windows.cmd"])
+
+describe "devhub.cmd, cs.cmd and caret_suite.cmd":
+    it "start the packaged program or say how to build it":
+        for pair in [("devhub.cmd", "simple-devhub.exe"), ("cs.cmd", "simple-caret-studio.exe"), ("caret_suite.cmd", "simple-caret-studio.exe")]:
+            step("start the packaged program")
+            val (out, _, code) = started(pair.0, pair.1, "/d /c \"echo two  words& exit 7\"")
+            expect(out.trim()).to_equal("two  words")
+            expect(code).to_equal(7)
+            step("start without a program")
+            val (none, err, missing) = started(pair.0, "", "--version")
+            expect(missing).to_equal(127)
+            expect(none.trim()).to_equal("")
+            expect(err.trim().split("\n").len()).to_equal(1)
+            expect(err).to_contain("with: simple native-build src/app/")

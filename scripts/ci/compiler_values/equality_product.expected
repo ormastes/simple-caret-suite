@@ -1,0 +1,16 @@
+ok checkpoint_store:212 accepted.get != Some(batch)
+ok checkpoint_store:256 found.1 != Some(old)
+ok checkpoint_store:249 next.unwrap() != old
+ok page record, kind with number
+ok checkpoint_validation:274 row != row
+ok resolutions.contains(receipt)
+ok records.contains(record)
+ok paged owner projection ==
+ok paged owner projection !=
+ok HostFinalPath !=
+ok HostFinalPath from Result !=
+ok RuntimeIdentityV1 !=
+ok ControllerDispatchConfigV1 !=
+ok remote_run_frames:117 number == Ok(2)
+ok remote_run_frames:119 text == Ok(id)
+wrong 0

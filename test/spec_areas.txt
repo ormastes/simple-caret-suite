@@ -235,6 +235,7 @@ test/03_system/app/scv/feature/scv_tags_immutability_spec.spl | large_f
 test/01_unit/app/llm_caret/pane_backend_spec.spl | windows
 test/03_system/app/llm_caret/feature/caret_session_stop_spec.spl | windows
 test/03_system/app/llm_caret/feature/caret_stop_control_spec.spl | windows
+test/03_system/app/llm_caret/feature/launchers_windows_spec.spl | windows
 test/01_unit/app/scv/scv_merge_one_side_edit_loss_spec.spl | scv_merge
 test/02_integration/app/scv_build_invalidation_spec.spl | scv_merge
 test/02_integration/app/scv_merge_validation_spec.spl | scv_merge

@@ -3,6 +3,11 @@
 # is gone. CI prints how many specs each kind has.
 # "The next release candidate" is one after rc.91, which is not usable (pins.shs).
 # Records are in doc/08_tracking/bug/.
+#
+# NOT PROVEN, though not listed below: the specs of the group windows in
+# test/spec_areas.txt. No run of stop-control.yml has ever been green, and it starts
+# only when its files change, so a commit without a red Stop control proves nothing for
+# them. See windows_specs_have_no_passing_run_2026-12-30.md.
 test/01_unit/app/dev_server/api_router_and_spk_package_spec.spl | fails: line 188, 189; see doc/08_tracking/bug/spk_path_traversal_reported_as_invalid_zip_2026-12-30.md
 test/01_unit/app/llm_caret/auth/browser_bridge_and_tunnel_spec.spl | starts Simple source, which the released compiler builds anew at each start: line 185
 test/01_unit/app/llm_caret/claude_cli_structured_output_spec.spl | waits for the next release candidate: its one example, moved from claude_cli_spec, reads numbers with json_to_number; see native_float_from_any_tuple_is_misread_2026-12-30.md

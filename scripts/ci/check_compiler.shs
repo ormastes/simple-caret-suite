@@ -1,0 +1,24 @@
+#!/bin/sh
+# Checks a downloaded compiler package against the SHA-256 in pins.shs, which has to run
+# before. A release gives the SHA-256 of its packages by hand instead, in $SHA256_BY_HAND
+# with spaces between; so has everything else that takes a tag pins.shs does not name.
+# usage: sh scripts/ci/check_compiler.shs <package.spk> <tag>
+set -eu
+case $1 in
+    *-linux-x86_64.spk) pinned=$SIMPLE_COMPILER_LINUX; want=$SIMPLE_COMPILER_LINUX_SHA256 ;;
+    *-linux-aarch64.spk) pinned=$SIMPLE_COMPILER_LINUX; want=$SIMPLE_COMPILER_LINUX_ARM_SHA256 ;;
+    *-windows-x86_64.spk) pinned=$SIMPLE_COMPILER_WINDOWS; want=$SIMPLE_COMPILER_WINDOWS_SHA256 ;;
+    *-darwin-arm64.spk) pinned=$SIMPLE_COMPILER_MACOS; want=$SIMPLE_COMPILER_MACOS_SHA256 ;;
+    *) pinned=none ;;
+esac
+by=pinned
+if [ -n "${SHA256_BY_HAND:-}" ]; then by="given by hand"; want=$SHA256_BY_HAND
+elif [ "$2" != "$pinned" ]; then want=; fi
+[ -n "$want" ] || { echo "::error::no SHA-256 is pinned for ${1##*/} of $2: give it as simple_rc_sha256"; exit 1; }
+if command -v sha256sum > /dev/null 2>&1; then got=$(sha256sum < "$1"); else got=$(shasum -a 256 < "$1"); fi
+got=${got%% *}
+[ "${#got}" -eq 64 ] || { echo "::error::cannot read $1"; exit 1; }
+case " $want " in
+    *" $got "*) echo "${1##*/} has the SHA-256 $by" ;;
+    *) echo "::error::${1##*/} has SHA-256 $got, $by: $want"; exit 1 ;;
+esac

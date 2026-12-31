@@ -16,6 +16,7 @@ echo "Using $tag"
 gh release download "$tag" --repo ormastes/simple --dir "$dir/cache" \
     --pattern "simple-bootstrap-*-$platform.spk" --pattern "simple-bootstrap-*-$platform.spk.sha256"
 (cd "$dir/cache" && sha256sum -c ./*.sha256)
+sh scripts/ci/check_compiler.shs "$dir"/cache/*.spk "$tag"
 tar -xzf "$dir"/cache/*.spk -C "$dir/sdk" --strip-components=1
 bin=$(find "$dir/sdk" -maxdepth 3 -type f \( -name simple -o -name simple.exe \) | head -n 1)
 [ -n "$bin" ] || { echo "ERROR: no compiler in the package" >&2; exit 1; }
