@@ -9,6 +9,7 @@ spm install simple-caret-suite --source --install-dir="$HOME/packages"
 cd "$HOME/packages/simple-caret-suite"
 sh tools/remote/build.sh
 ./remote shell lab
+./remote run lab ./report.shs "one argument"
 ./remote exec lab printf '%s\n' 'one argument'
 ```
 
@@ -33,3 +34,29 @@ with a POSIX login shell, OpenSSH client and server, Python 3 and
 util-linux script. The test uses disposable loopback keys and checks
 literal arguments, remote status, stderr, PTY and host-key change denial.
 It does not exercise the GUI, pane attachment, reconnect or non-Linux hosts.
+
+## Running a local script on a trusted host
+
+`remote run HOST SCRIPT [ARG ...]` uses a noninteractive, strict-host-key
+SSH connection. Supply a trusted regular local file. The remote account
+must have a POSIX login shell, sh, mktemp, cat, sha256sum, rm and the
+[hosted SHS runtime](https://github.com/ormastes/simple/blob/release/1.0.0/src/app/shs/main.spl)
+on its trusted PATH. The command returns 127 when SHS is unavailable.
+There is no fallback to executing the script with another shell.
+
+The client hashes the file and streams it through SSH stdin. The host
+writes a private temporary file under /tmp, verifies the uploaded bytes,
+then calls SHS with that path and the supplied arguments. A digest
+mismatch returns 125. This comparison detects incomplete transfers and
+changes between hashing and upload. It does not establish publisher
+identity. Script stdin is at EOF. The working directory is the remote
+login directory. Only the selected script is sent.
+
+The host removes the temporary file at shell exit, including a failed
+script or a handled hangup. Abrupt machine loss or an uncatchable kill
+can leave a private file behind. The smoke test uses a recording SHS
+provider to check staging permissions, exact bytes, argument boundaries,
+nonzero status propagation, cleanup and rejection of a wrong digest.
+
+Set SHS_BIN to an absolute hosted SHS executable to also test a live
+script with the installed runtime in the loopback fixture.
