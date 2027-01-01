@@ -23,6 +23,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AllowUsers $(id -un)
 DisableForwarding yes
+SetEnv PATH=$d:/usr/bin:/bin
 SERVER
 cat > "$d/client.conf" <<CLIENT
 Host fixture
@@ -65,6 +66,39 @@ for i in range(50):
 else:
     sys.exit("sshd did not start")
 PY
+if [ -n "${SHS_BIN:-}" ]; then
+    ln -s "$(realpath "$SHS_BIN")" "$d/shs"
+    printf "echo caret-runtime-check\n" > "$d/live.shs"
+    expect_code 0 run fixture "$d/live.shs"
+    grep -qx caret-runtime-check "$d/out"
+    unlink "$d/shs"
+fi
+# A recording provider checks the transport contract independently of SHS.
+script="$d/sample '한글'.shs"
+printf 'echo caller-selected-script\n' > "$script"
+expect_code 2 run fixture "$d"
+expect_code 2 run fixture -
+cat > "$d/shs" <<'PROVIDER'
+#!/bin/sh
+set -eu
+root=$(dirname "$0")
+test "$(stat -c %a "$1")" = 600
+cmp "$1" "$root/sample '한글'.shs"
+printf '%s\n' "$1" > "$root/staged"
+printf '<%s>\n' "$2" "$3"
+exit 23
+PROVIDER
+chmod 700 "$d/shs"
+arg="a'b c; \$(echo unsafe) 한글"
+expect_code 23 run fixture "$script" "$arg" ''
+printf '<%s>\n' "$arg" '' > "$d/expected"
+cmp "$d/expected" "$d/out"
+test -s "$d/staged"
+test ! -e "$(cat "$d/staged")"
+# Simulate failure to match the staged bytes by changing the host digest.
+printf '#!/bin/sh\necho invalid\n' > "$d/sha256sum"
+chmod 700 "$d/sha256sum"
+expect_code 125 run fixture "$script" "$arg" ''
 expect_code 2 exec -V true
 expect_code 2 shell 'bad host'
 expect_code 2 exec fixture

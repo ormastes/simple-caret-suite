@@ -2,6 +2,47 @@
 extern fn rt_get_args() -> [text]?
 extern fn rt_process_run_inherit(cmd: text, args: [text]) -> i64
 
+extern fn rt_process_run(cmd: text, args: [text]) -> (text, text, i64)
+
+fn shell_word(word: text) -> text:
+    val escaped = word.replace("'", "'\"'\"'")
+    return "'{escaped}'"
+
+# Stdin transports the script only. A disconnected upload must never run
+# a valid-looking prefix. Compare a digest before invoking the host runtime.
+fn run_script(argv: [text], args: [text], index: i64) -> i64:
+    val path = args[index]
+    if path == "-" or rt_process_run_inherit("/usr/bin/test", ["-f", path]) != 0:
+        print "Select a regular script file"
+        return 2
+    val (result, diagnostic, status) = rt_process_run("/usr/bin/sha256sum", ["--zero", "--", path])
+    if status != 0 or result.len() < 64:
+        print "Cannot hash selected script"
+        return 1
+    val digest = result.substring(0, 64)
+    # Only fixed commands are interpreted locally. Pass every input as argv.
+    var local_args: [text] = ["-c", "file=$1; shift; exec /usr/bin/ssh \"$@\" < \"$file\"", "remote", path]
+    for item in argv:
+        local_args.push(item)
+    val stage = "set -e; command -v shs >/dev/null || exit 127; umask 077; " +
+        "file=$(mktemp /tmp/caret-remote.XXXXXXXXXX); " +
+        "trap 'rm -f -- \"$file\"' EXIT; trap 'exit 125' HUP INT TERM; " +
+        "cat > \"$file\"; actual=$(sha256sum < \"$file\"); " +
+        "test \"$actual\" = \"$1  -\" || exit 125; shift; shs \"$file\" \"$@\""
+    local_args.push("sh")
+    local_args.push("-c")
+    local_args.push(shell_word(stage))
+    local_args.push("remote")
+    local_args.push(shell_word(digest))
+    var i = index + 1
+    while i < args.len():
+        local_args.push(shell_word(args[i]))
+        i = i + 1
+    val code = rt_process_run_inherit("/bin/sh", local_args)
+    if code < 0:
+        return 255
+    return code
+
 fn valid_alias(host: text) -> bool:
     if host.len() == 0 or host.len() > 253 or host.starts_with("-"):
         return false
@@ -16,6 +57,7 @@ fn valid_alias(host: text) -> bool:
 fn usage() -> i64:
     print "remote [--config /trusted/ssh_config] shell HOST"
     print "remote [--config /trusted/ssh_config] exec HOST PROGRAM [ARG ...]"
+    print "remote [--config /trusted/ssh_config] run HOST SCRIPT [ARG ...]"
     return 2
 
 fn main() -> i64:
@@ -37,7 +79,7 @@ fn main() -> i64:
         return usage()
     if mode == "shell" and args.len() == pos + 2:
         argv.push("-t")
-    elif mode == "exec" and args.len() > pos + 2:
+    elif (mode == "exec" or mode == "run") and args.len() > pos + 2:
         argv.push("-T")
         argv.push("-o")
         argv.push("BatchMode=yes")
@@ -45,12 +87,13 @@ fn main() -> i64:
         return usage()
     argv.push("--")
     argv.push(host)
+    if mode == "run":
+        return run_script(argv, args, pos + 2)
     if mode == "exec":
         # SSH sends a command string. Encode each word for a POSIX login shell.
         var i = pos + 2
         while i < args.len():
-            val escaped = args[i].replace("'", "'\"'\"'")
-            argv.push("'{escaped}'")
+            argv.push(shell_word(args[i]))
             i = i + 1
     val status = rt_process_run_inherit("/usr/bin/ssh", argv)
     if status < 0:
