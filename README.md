@@ -4,6 +4,8 @@
 
 Multi-agent terminal/GUI workbench and developer tooling written in [Simple](https://github.com/ormastes/simple): **`caret`** (single-agent CLI/chat/messaging), **`cs` / `caret_suite`** (multi-agent TUI, Desktop GUI & future Mobile GUI), **`simple-cs-server`**, **`simple-scv`**, **`simple-orchestrator`**, **`simple-devhub`**, and **`simple-dev-server`**.
 
+[Remote shell and command execution for hosted Linux](tools/remote/README.md) ship as source in this package.
+
 Part of the [Simple](https://github.com/ormastes/simple) ecosystem ([Simple language](https://github.com/ormastes/simple), [simply](https://github.com/ormastes/simply)). See [`doc/README.md`](doc/README.md) and [`doc/04_architecture/caret_suite_mdsoc_plus_architecture.md`](doc/04_architecture/caret_suite_mdsoc_plus_architecture.md) for the canonical MDSOC+ architecture and component relation map.
 
 ## Components

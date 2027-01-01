@@ -1,0 +1,58 @@
+# Linux terminal adapter. OpenSSH owns PTY, signals and channel I/O.
+extern fn rt_get_args() -> [text]?
+extern fn rt_process_run_inherit(cmd: text, args: [text]) -> i64
+
+fn valid_alias(host: text) -> bool:
+    if host.len() == 0 or host.len() > 253 or host.starts_with("-"):
+        return false
+    var i = 0
+    while i < host.byte_len():
+        val b = host.byte_at(i) as i64
+        if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 45 or b == 95 or b == 46):
+            return false
+        i = i + 1
+    return true
+
+fn usage() -> i64:
+    print "remote [--config /trusted/ssh_config] shell HOST"
+    print "remote [--config /trusted/ssh_config] exec HOST PROGRAM [ARG ...]"
+    return 2
+
+fn main() -> i64:
+    val args = rt_get_args() ?? []
+    # Match Caret workbench host_setup_build_ssh_argv_v1 trust policy.
+    var argv: [text] = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=none"]
+    var pos = 1
+    if args.len() > 2 and args[1] == "--config":
+        if not args[2].starts_with("/"):
+            return usage()
+        argv.push("-F")
+        argv.push(args[2])
+        pos = 3
+    if args.len() < pos + 2:
+        return usage()
+    val mode = args[pos]
+    val host = args[pos + 1]
+    if not valid_alias(host):
+        return usage()
+    if mode == "shell" and args.len() == pos + 2:
+        argv.push("-t")
+    elif mode == "exec" and args.len() > pos + 2:
+        argv.push("-T")
+        argv.push("-o")
+        argv.push("BatchMode=yes")
+    else:
+        return usage()
+    argv.push("--")
+    argv.push(host)
+    if mode == "exec":
+        # SSH sends a command string. Encode each word for a POSIX login shell.
+        var i = pos + 2
+        while i < args.len():
+            val escaped = args[i].replace("'", "'\"'\"'")
+            argv.push("'{escaped}'")
+            i = i + 1
+    val status = rt_process_run_inherit("/usr/bin/ssh", argv)
+    if status < 0:
+        return 255
+    return status
