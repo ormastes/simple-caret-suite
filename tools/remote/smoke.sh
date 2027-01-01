@@ -1,0 +1,82 @@
+#!/bin/sh
+# Disposable unprivileged loopback fixture, no changes to account SSH settings.
+set -eu
+remote=$(realpath "$1")
+d=$(mktemp -d "$HOME/.caret-ssh.XXXXXX")
+server=
+cleanup() {
+    if [ -n "$server" ]; then kill "$server" 2>/dev/null || true; fi
+    rm -r "$d"
+}
+trap cleanup EXIT
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+for key in host client other; do
+    ssh-keygen -q -t ed25519 -N '' -f "$d/$key"
+done
+cat > "$d/server" <<SERVER
+ListenAddress 127.0.0.1
+Port $port
+PidFile $d/pid
+HostKey $d/host
+AuthorizedKeysFile $d/client.pub
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AllowUsers $(id -un)
+DisableForwarding yes
+SERVER
+cat > "$d/client.conf" <<CLIENT
+Host fixture
+    HostName 127.0.0.1
+    Port $port
+    UserKnownHostsFile $d/known
+    GlobalKnownHostsFile /dev/null
+    IdentitiesOnly yes
+    IdentityFile $d/client
+CLIENT
+pin() {
+    printf '[127.0.0.1]:%s ' "$port" > "$d/known"
+    cat "$d/$1.pub" >> "$d/known"
+}
+run() {
+    timeout 10 "$remote" --config "$d/client.conf" "$@"
+}
+expect_code() {
+    expected=$1
+    shift
+    code=0
+    run "$@" > "$d/out" 2> "$d/err" || code=$?
+    if [ "$code" != "$expected" ]; then
+        cat "$d/out" "$d/err"
+        echo "expected $expected got $code"
+        exit 1
+    fi
+}
+pin host
+/usr/sbin/sshd -D -e -f "$d/server" &
+server=$!
+python3 - "$port" <<'PY'
+import socket, sys, time
+for i in range(50):
+    try:
+        socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=.1).close()
+        break
+    except OSError:
+        time.sleep(.05)
+else:
+    sys.exit("sshd did not start")
+PY
+expect_code 2 exec -V true
+expect_code 2 shell 'bad host'
+expect_code 2 exec fixture
+word="a'b c; \$(echo unsafe) 한글"
+run exec fixture printf '<%s>\n' "$word" '' > "$d/actual"
+printf '<%s>\n' "$word" '' > "$d/expected"
+cmp "$d/expected" "$d/actual"
+expect_code 37 exec fixture sh -c 'echo diagnostic >&2; exit 37'
+grep -qx diagnostic "$d/err"
+printf 'test -t 0 && echo PTY_""OK\nexit\n' | timeout 10 script -qec "$remote --config $d/client.conf shell fixture" /dev/null > "$d/pty"
+grep -q 'PTY_OK' "$d/pty"
+pin other
+expect_code 255 exec fixture true
+grep -q 'HOST IDENTIFICATION HAS CHANGED' "$d/err"
+echo 'PASS Linux OpenSSH loopback'
