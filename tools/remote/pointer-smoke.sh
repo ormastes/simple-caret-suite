@@ -53,10 +53,12 @@ for i in $(seq 1 60); do
     if [ -d "$HOME/.caret-view.$view/used" ]; then break; fi
     sleep .05
 done
-if [ "$3" = --key-only ]; then
-    python3 "$4/key-smoke.py" "$remote" "$d" "$view" &
+if [ "$3" = --key-only ] || [ "$3" = --motion-only ]; then
+    probe=key-smoke.py
+    if [ "$3" = --motion-only ]; then probe=motion-smoke.py; fi
+    python3 "$4/$probe" "$remote" "$d" "$view" &
     checker=$!
-    for i in $(seq 1 150); do
+    for i in $(seq 1 400); do
         if [ -e "$d/drop-view" ]; then break; fi
         kill -0 "$checker"
         sleep .05
