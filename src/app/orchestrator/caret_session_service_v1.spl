@@ -25,7 +25,7 @@ use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
 use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.io.signal_stubs.{signal_handler_install, signal_dispatch_pending}
-use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
+use std.common.build_manager.contracts.builder_identifier_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.{sdn_encode_canonical, sdn_encoded_text_size_v1}
@@ -65,11 +65,16 @@ use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
     cs_container_records_load_v1,
     cs_container_reconcile_v1, cs_container_crashed_records_v1, cs_container_close_record_v1,
     cs_container_cleanup_old_v1}
-use app.llm_caret.pane_backend.{pane_list, pane_cleanup_session, pane_send_raw, pane_capture, pane_resize}
+use app.llm_caret.cs_container.{cs_container_instance, cs_container_present}
+use app.llm_caret.pane_backend.{pane_list, pane_kill, pane_cleanup_session, pane_send_raw, pane_capture, pane_resize}
+use app.orchestrator.caret_container_observe_v1.{CaretContainerObservationV1,
+    caret_container_image_id_v1, caret_container_await_v1}
+use std.nogc_sync_mut.container_session.podman_session_v1.podman_session_host_runner_v1
 
 const ORCH_CARET_CRASHED_MAX_ITEMS_V1: i64 = 64
 const ORCH_CARET_CLEANUP_MAX_ITEMS_V1: i64 = 128
 const ORCH_CARET_REPLY_BYTE_BUDGET_V1: i64 = 48000
+const ORCH_CARET_CONTAINER_START_MS_V1: i64 = 60000
 
 var _caret_serve_signal_stop_v1: bool = false
 
@@ -136,10 +141,10 @@ pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name:
     val runtime_class = orchestrator_caret_runtime_class_v1(os_name, launch_args)
     val requested_image = _orch_caret_container_arg_v1(launch_args)
     val pod_provider = if provider_name == "codex-manual": "codex" else: provider_name
-    val pod_image = if (provider_name == "codex-manual" and requested_image.starts_with("sha256:") and
-            builder_digest_valid_v1(requested_image.substring(7, requested_image.byte_len()))):
-        requested_image
-    else: "local/simple-agent:1.0.0"
+    # The schema requires an image; "none" when the launch selects none. A
+    # native or pure-Simple launch names its runtime in the container argument.
+    val has_image = requested_image != "" and runtime_class != "native-process" and runtime_class != "simple-pure-process"
+    val pod_image = if has_image: requested_image else: "none"
     ("apiVersion: orchestration.simple/v1alpha1\n" +
      "kind: AgentSession\n" +
      "metadata:\n" +
@@ -166,7 +171,7 @@ pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name:
      "            name: " + os_name + "\n" +
      "        containers:\n" +
      "            - name: agent\n" +
-     "              image: \"" + pod_image + "\"\n")
+     "              image: " + sdn_encode_canonical(SdnValue.String(pod_image)) + "\n")
 
 fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: text,
         launch_args: [text]) -> text:
@@ -388,36 +393,58 @@ fn _orch_caret_worker_harness_spec_v1(plan: CaretLaunchPlanV1) -> text:
     val p = plan.provider.trim()
     if p == "" or p == "shell": "sh" else: p
 
+# Receipt of a plan that runs nothing. It names no container or image: none was observed.
+fn _orch_caret_refused_receipt_v1(cur: CaretServiceStateV1, plan: CaretLaunchPlanV1, generation: i64,
+        intent_retained: bool, provider_state: text, error_code: text) -> CaretWorkerReceiptV1:
+    CaretWorkerReceiptV1(
+        request_uid: plan.request_uid, plan_digest: plan.plan_digest,
+        worker_id: cur.worker_id, allocation_id: "", container_id: "",
+        image_digest: "", workspace_digest: "", worktree_path: "",
+        read_only_mount: plan.role == "reviewer", provider_pid: -1,
+        smux_session: cur.dash.session, smux_pane: "", generation: generation,
+        intent_retained: intent_retained, process_started: false, provider_answered: false,
+        provider_state: provider_state, error_code: error_code
+    )
+
+# Waits for the launched container and checks that it runs the planned image.
+fn _orch_caret_confirm_container_v1(rec: CsContainerSessionRecordV1,
+        image_digest: text) -> Result<CaretContainerObservationV1, text>:
+    val seen = caret_container_await_v1(rec.name, cs_container_instance(), rec.attempt_dir + "/exit_code",
+        ORCH_CARET_CONTAINER_START_MS_V1, podman_session_host_runner_v1)?
+    if seen.image_id != image_digest:
+        return Err("container " + rec.name + " runs image " + seen.image_id)
+    Ok(seen)
+
+# Ends a launch whose container was not confirmed. A container that crashed by
+# itself keeps its record and stderr for /relaunch.
+fn _orch_caret_discard_container_v1(session: text, agent_id: text, pane_id: text) -> text:
+    for rec in cs_container_crashed_records_v1(session, _orch_caret_live_pane_ids_v1(session)):
+        if rec.agent_id == agent_id:
+            return "container " + rec.name + " exited " + rec.exit_code.to_text()
+    val _killed = pane_kill(session, pane_id)
+    val (_closed, note) = cs_container_close_record_v1(session, agent_id, [], true)
+    note
+
 fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state: CaretServiceStateV1,
         plan: CaretLaunchPlanV1, generation: i64) -> (CaretServiceStateV1, CaretWorkerReceiptV1, text):
     var cur = state
     if plan.worker_id != "" and plan.worker_id != cur.worker_id:
-        val bad = CaretWorkerReceiptV1(
-            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
-            worker_id: cur.worker_id, allocation_id: "", container_id: "",
-            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
-            read_only_mount: plan.role == "reviewer", provider_pid: -1,
-            smux_session: cur.dash.session, smux_pane: "", generation: generation,
-            intent_retained: false, process_started: false, provider_answered: false,
-            provider_state: "rejected", error_code: "worker-id-mismatch"
-        )
-        return (cur, bad, "worker-id-mismatch")
-    if plan.environment_kind == "container" and plan.image_arch != "" and plan.image_arch != sosix_fs_host_arch():
-        val arch_bad = CaretWorkerReceiptV1(
-            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
-            worker_id: cur.worker_id, allocation_id: "", container_id: "",
-            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
-            read_only_mount: plan.role == "reviewer", provider_pid: -1,
-            smux_session: cur.dash.session, smux_pane: "", generation: generation,
-            intent_retained: true, process_started: false, provider_answered: false,
-            provider_state: "rejected", error_code: "worker-image-arch-mismatch"
-        )
-        return (cur, arch_bad, "worker-image-arch-mismatch")
-    val host_os_now = orchestrator_caret_os_name_v1(sosix_host_os())
-    val pod_launch_args = if plan.environment_kind == "container":
-        ["--container", (if plan.image_ref != "": plan.image_ref else: "local/simple-agent:1.0.0")]
-    else:
-        ["--container", "host-process"]
+        return (cur, _orch_caret_refused_receipt_v1(cur, plan, generation, false, "rejected", "worker-id-mismatch"),
+            "worker-id-mismatch")
+    val in_container = plan.environment_kind == "container"
+    if in_container and plan.image_arch != "" and plan.image_arch != sosix_fs_host_arch():
+        return (cur, _orch_caret_refused_receipt_v1(cur, plan, generation, true, "rejected", "worker-image-arch-mismatch"),
+            "worker-image-arch-mismatch")
+    # A tag can move between check and launch, so the confirmed image ID is
+    # what the manifest names and the engine starts.
+    if in_container:
+        val image_error = match caret_container_image_id_v1(plan.image_ref, podman_session_host_runner_v1):
+            case Ok(id): if id == plan.image_digest: "" else: "container-image-digest-mismatch"
+            case Err(reason): reason
+        if image_error != "":
+            return (cur, _orch_caret_refused_receipt_v1(cur, plan, generation, false, "rejected", image_error), image_error)
+    val container_arg = if in_container: "sha256:" + plan.image_digest else: "host-process"
+    val pod_launch_args = ["--container", container_arg]
     val uid_short = sha256_text(plan.request_uid).substring(0, 12)
     val pod_name = "agent-" + uid_short
     val pod_task_ref = "task-" + uid_short
@@ -426,77 +453,58 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
         ["submit", info.state_root, info.controller_id, plan.request_uid, "framed-source", "caret", pod_name],
         Some(pod_sdn)))
     if sub_res.exit_code != 0:
-        val sub_err = CaretWorkerReceiptV1(
-            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
-            worker_id: cur.worker_id, allocation_id: "", container_id: "",
-            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
-            read_only_mount: plan.role == "reviewer", provider_pid: -1,
-            smux_session: cur.dash.session, smux_pane: "", generation: generation,
-            intent_retained: false, process_started: false, provider_answered: false,
-            provider_state: "submit-failed", error_code: "controller-submit-failed"
-        )
-        return (cur, sub_err, "controller-submit-failed")
+        return (cur, _orch_caret_refused_receipt_v1(cur, plan, generation, false, "submit-failed", "controller-submit-failed"),
+            "controller-submit-failed")
     val harness = _orch_caret_worker_harness_spec_v1(plan)
     var cmd_line = "/launch " + cs_quote_word_if_needed(harness)
-    if plan.environment_kind == "container":
-        val img = if plan.image_ref != "": plan.image_ref
-            elif host_os_now == "macos": "macos-seatbelt"
-            else: ""
-        if img == "":
-            val no_img = CaretWorkerReceiptV1(
-                request_uid: plan.request_uid, plan_digest: plan.plan_digest,
-                worker_id: cur.worker_id, allocation_id: "", container_id: "",
-                image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
-                read_only_mount: plan.role == "reviewer", provider_pid: -1,
-                smux_session: cur.dash.session, smux_pane: "", generation: generation,
-                intent_retained: true, process_started: false, provider_answered: false,
-                provider_state: "failed", error_code: "container-image-missing"
-            )
-            return (cur, no_img, "container-image-missing")
-        cmd_line = cmd_line + " --container " + cs_quote_word_if_needed(img)
+    if in_container:
+        cmd_line = cmd_line + " --container " + container_arg
         if plan.role == "reviewer":
             cmd_line = cmd_line + " --container-network none"
     if plan.role == "writer":
         cmd_line = cmd_line + " --worktree"
     val (d1, cs_action) = cs_handle_command(cur.dash, cmd_line)
     if not cs_action.starts_with("launch:"):
-        val rej = CaretWorkerReceiptV1(
-            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
-            worker_id: cur.worker_id, allocation_id: "", container_id: "",
-            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
-            read_only_mount: plan.role == "reviewer", provider_pid: -1,
-            smux_session: cur.dash.session, smux_pane: "", generation: generation,
-            intent_retained: true, process_started: false, provider_answered: false,
-            provider_state: "rejected", error_code: "caret-launch-rejected"
-        )
-        return (cur, rej, cs_action)
+        return (cur, _orch_caret_refused_receipt_v1(cur, plan, generation, true, "rejected", "caret-launch-rejected"), cs_action)
     val (d2, outcome) = cs_apply_action(d1, cs_action)
     cur.dash = cs_refresh(d2)
     val ok = outcome.starts_with("launched ")
     if not ok:
-        val fail_rcpt = CaretWorkerReceiptV1(
-            request_uid: plan.request_uid, plan_digest: plan.plan_digest,
-            worker_id: cur.worker_id, allocation_id: "", container_id: "",
-            image_digest: plan.image_digest, workspace_digest: "", worktree_path: "",
-            read_only_mount: plan.role == "reviewer", provider_pid: -1,
-            smux_session: cur.dash.session, smux_pane: "", generation: generation,
-            intent_retained: true, process_started: false, provider_answered: false,
-            provider_state: "launch-failed",
-            error_code: (if plan.environment_kind == "container": "container-start-failed" else: "process-start-failed")
-        )
-        return (cur, fail_rcpt, outcome)
+        val start_error = if in_container: "container-start-failed" else: "process-start-failed"
+        return (cur, _orch_caret_refused_receipt_v1(cur, plan, generation, true, "launch-failed", start_error), outcome)
     val agent_id = if cur.dash.agents.len() > 0: cur.dash.agents[cur.dash.agents.len() - 1].agent_id else: ""
     var pane_id = ""
+    var pane_pid: i64 = -1
     for a in cur.dash.agents:
         if a.agent_id == agent_id:
             pane_id = a.pane_id
+            pane_pid = a.pid
             break
     var container_id = ""
     var worktree_path = ""
+    var image_digest = ""
+    # A bare POSIX pane execs the provider. Recorded launches and Windows panes
+    # run it below a shell, whose process is not the provider's.
+    var provider_pid: i64 = if sosix_host_os() != "windows" and pane_pid > 0: pane_pid else: -1
     for rec in cs_container_records_load_v1(cur.dash.session):
         if rec.agent_id == agent_id:
             container_id = rec.name
             worktree_path = rec.worktree_path
+            provider_pid = -1
+            if in_container:
+                match _orch_caret_confirm_container_v1(rec, plan.image_digest):
+                    case Ok(seen):
+                        image_digest = seen.image_id
+                        provider_pid = seen.provider_pid
+                    case Err(reason):
+                        val note = _orch_caret_discard_container_v1(cur.dash.session, agent_id, pane_id)
+                        cur.dash = cs_refresh(cur.dash)
+                        var refused = _orch_caret_refused_receipt_v1(cur, plan, generation, true, "launch-failed",
+                            "container-image-unconfirmed")
+                        refused.container_id = rec.name
+                        # Only the engine can say that it is gone.
+                        refused.process_started = cs_container_present(cur.dash.session, agent_id) != ""
+                        return (cur, refused, reason + "; " + note)
     if pane_id != "" and plan.pty_cols > 0 and plan.pty_rows > 0:
         val _rsz = pane_resize(cur.dash.session, pane_id, plan.pty_cols, plan.pty_rows)
         val _att = pane_mux_attach_v1(cur.mux, cur.worker_id, plan.request_uid, pane_id,
@@ -511,11 +519,11 @@ fn _orch_caret_execute_worker_plan_v1(info: OrchestratorCaretServerInfoV1, state
         worker_id: cur.worker_id,
         allocation_id: agent_id,
         container_id: container_id,
-        image_digest: plan.image_digest,
+        image_digest: image_digest,
         workspace_digest: ws_digest,
         worktree_path: worktree_path,
         read_only_mount: plan.role == "reviewer",
-        provider_pid: if pane_id != "": 1 else: -1,
+        provider_pid: provider_pid,
         smux_session: cur.dash.session,
         smux_pane: pane_id,
         generation: generation,

@@ -1,0 +1,74 @@
+# What the container engine reports about a worker's image and container.
+#
+# The launch plan carries the image the controller REQUESTED; only the values
+# read here may be reported as observed. `podman_session_v1` has no such reader
+# at the library revision this repository pins, so the two read-only queries are
+# spelled here. Every function takes the engine runner, `podman_session_host_runner_v1`
+# in production.
+use std.common.build_manager.contracts.builder_digest_valid_v1
+use std.nogc_sync_mut.container_session.podman_session_v1.{PODMAN_SESSION_PROGRAM_V1,
+    PODMAN_SESSION_INSTANCE_LABEL_V1, PODMAN_SESSION_CONTROL_TIMEOUT_MS_V1}
+use std.nogc_sync_mut.io.file_ops.file_exists
+use std.sosix.time.{sosix_sleep_ms, sosix_time_now_monotonic_ms}
+
+const CARET_CONTAINER_POLL_MS_V1: i64 = 100
+
+# reason: the process ID is a host scalar reported on the wire.
+@allow(primitive_api)
+pub struct CaretContainerObservationV1:
+    image_id: text
+    provider_pid: i64
+
+fn _caret_bare_digest_v1(value: text) -> text:
+    value.trim().replace("sha256:", "")
+
+# ID of the image `image_ref` names in local storage, as bare lowercase sha256
+# hex. Never pulls.
+# reason: the runner type is std podman_session_v1's; its timeout is in ms.
+@allow(primitive_api)
+pub fn caret_container_image_id_v1(image_ref: text,
+        runner: fn([text], i64) -> (text, text, i64)) -> Result<text, text>:
+    val seen = runner([PODMAN_SESSION_PROGRAM_V1, "image", "inspect", "--format", "{{{{.Id}}}}", "--", image_ref],
+        PODMAN_SESSION_CONTROL_TIMEOUT_MS_V1)
+    if seen.2 != 0: return Err("container-image-unavailable")
+    val id = _caret_bare_digest_v1(seen.0)
+    if not builder_digest_valid_v1(id): return Err("container-image-unavailable")
+    Ok(id)
+
+# Image and first process of the running container `name`, if this supervisor
+# (`instance`) started it.
+# reason: the runner type is std podman_session_v1's; its timeout is in ms.
+@allow(primitive_api)
+pub fn caret_container_observe_v1(name: text, instance: text,
+        runner: fn([text], i64) -> (text, text, i64)) -> Result<CaretContainerObservationV1, text>:
+    val format = "{{{{.Id}}}}|{{{{.Image}}}}|{{{{.State.Pid}}}}|{{{{index .Config.Labels \"" +
+        PODMAN_SESSION_INSTANCE_LABEL_V1 + "\"}}}}"
+    val seen = runner([PODMAN_SESSION_PROGRAM_V1, "container", "inspect", "--format", format, name],
+        PODMAN_SESSION_CONTROL_TIMEOUT_MS_V1)
+    if seen.2 != 0: return Err("container not found")
+    val fields = seen.0.trim().split("|")
+    if fields.len() != 4: return Err("container inspect output malformed")
+    if fields[3] != instance: return Err("container belongs to another supervisor")
+    val image_id = _caret_bare_digest_v1(fields[1])
+    if not builder_digest_valid_v1(image_id): return Err("container image ID malformed")
+    val pid = fields[2].to_int() ?? 0
+    # 0 until the first process exists, and again once it has ended.
+    if pid <= 0: return Err("container not running")
+    Ok(CaretContainerObservationV1(image_id: image_id, provider_pid: pid))
+
+# Waits until the container runs; the launch returns before the engine has
+# created it. Stops early once the launch runner has written `exit_file`.
+# reason: the runner type is std podman_session_v1's; its timeout is in ms.
+@allow(primitive_api)
+pub fn caret_container_await_v1(name: text, instance: text, exit_file: text, timeout_ms: i64,
+        runner: fn([text], i64) -> (text, text, i64)) -> Result<CaretContainerObservationV1, text>:
+    val deadline = sosix_time_now_monotonic_ms() + timeout_ms
+    while true:
+        val ended = file_exists(exit_file)
+        match caret_container_observe_v1(name, instance, runner):
+            case Ok(seen): return Ok(seen)
+            case Err(reason):
+                if ended: return Err("container ended before it was observed")
+                if sosix_time_now_monotonic_ms() >= deadline: return Err(reason)
+        sosix_sleep_ms(CARET_CONTAINER_POLL_MS_V1)
+    Err("container not observed")

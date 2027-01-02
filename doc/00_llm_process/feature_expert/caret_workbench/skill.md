@@ -243,12 +243,22 @@ stub `codex` on PATH). The seed does not dispatch `simple cs`; run
 
 `/orchestrator launch-plan <plan.sdn>` with `environmentKind: "container"`
 runs through the server's own worker (`_orch_caret_execute_worker_plan_v1`),
-which issues cs `/launch <provider> --container <imageRef>` (+
+which issues cs `/launch <provider> --container sha256:<imageDigest>` (+
 `--container-network none` for `role: "reviewer"`). The container is named
 `cs-<session>-orch-<hash>-<agent>` and `/orchestrator stop` removes it.
 Plan fields: `imageDigest` is bare lowercase sha256 hex (the podman image
 id, no `sha256:`), `imageArch` must equal the worker's `sosix_fs_host_arch()` (caret_session_service_v1.spl) (`aarch64`, not
-podman's `arm64`). No mount field is needed for a stub: `cs_container_argv`
+podman's `arm64`). Before any launch
+the worker asks the engine for the ID of `imageRef` in local storage (it never
+pulls) and refuses with `container-image-unavailable` or
+`container-image-digest-mismatch`. After the launch it reads the running
+container (`caret_container_observe_v1.spl`); the receipt's `imageDigest` and
+`providerPid` are those observed values, "" and -1 when there is none, and
+never copies of the plan. A container that cannot be confirmed is removed
+(`container-image-unconfirmed`). The controller admits a container receipt only
+if the observed image equals the planned one. A macOS Seatbelt launch has no
+engine image, so a container plan cannot select it; use `/orchestrator launch`.
+Pinned by `caret_container_receipt_v1_spec`. No mount field is needed for a stub: `cs_container_argv`
 bind-mounts the provider binary resolved on PATH read-only at its host path,
 so a stub `claude` runs inside stock alpine. Pinned by the second case of
 `test/03_system/app/llm_caret/cs_orchestrator_live_spec.spl`
