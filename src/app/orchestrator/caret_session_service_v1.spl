@@ -25,7 +25,7 @@ use std.nogc_sync_mut.sosix.entropy.sosix_random_hex
 use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
 use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
 use std.nogc_sync_mut.io.signal_stubs.{signal_handler_install, signal_dispatch_pending}
-use std.common.build_manager.contracts.builder_identifier_valid_v1
+use std.common.build_manager.contracts.{builder_identifier_valid_v1, builder_digest_valid_v1}
 use std.common.crypto.sha256.sha256_text
 use std.common.sdn.value.SdnValue
 use std.common.sdn.encode.{sdn_encode_canonical, sdn_encoded_text_size_v1}
@@ -84,7 +84,7 @@ fn _caret_serve_cleanup_state_root_v1(runtime_dir: text, state_root: text):
 
 fn _orch_caret_provider_v1(spec_arg: text) -> text:
     val head = spec_arg.split(":")[0].split("/")[0].trim().lower()
-    if ["codex", "claude", "gemini", "kimi", "agy"].contains(head):
+    if ["codex-manual", "codex", "claude", "gemini", "kimi", "agy"].contains(head):
         return head
     "gemini"
 
@@ -134,6 +134,12 @@ pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name:
         task_ref: text, host_os: text, launch_args: [text]) -> text:
     val os_name = orchestrator_caret_os_name_v1(host_os)
     val runtime_class = orchestrator_caret_runtime_class_v1(os_name, launch_args)
+    val requested_image = _orch_caret_container_arg_v1(launch_args)
+    val pod_provider = if provider_name == "codex-manual": "codex" else: provider_name
+    val pod_image = if (provider_name == "codex-manual" and requested_image.starts_with("sha256:") and
+            builder_digest_valid_v1(requested_image.substring(7, requested_image.byte_len()))):
+        requested_image
+    else: "local/simple-agent:1.0.0"
     ("apiVersion: orchestration.simple/v1alpha1\n" +
      "kind: AgentSession\n" +
      "metadata:\n" +
@@ -144,7 +150,7 @@ pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name:
      "    hostPoolRef: same-host-pool\n" +
      "    runtimeClassRef: " + runtime_class + "\n" +
      "    agent:\n" +
-     "        provider: " + provider_name + "\n" +
+     "        provider: " + pod_provider + "\n" +
      "        taskRef: " + task_ref + "\n" +
      "    workspace:\n" +
      "        repositoryRef: simple-local\n" +
@@ -160,7 +166,7 @@ pub fn orchestrator_caret_pod_sdn_for_os_v1(ns: text, name: text, provider_name:
      "            name: " + os_name + "\n" +
      "        containers:\n" +
      "            - name: agent\n" +
-     "              image: \"local/simple-agent:1.0.0\"\n")
+     "              image: \"" + pod_image + "\"\n")
 
 fn _orch_caret_pod_sdn_v1(ns: text, name: text, provider_name: text, task_ref: text,
         launch_args: [text]) -> text:
@@ -777,6 +783,18 @@ fn _orch_caret_handle_request_state_v1(info: OrchestratorCaretServerInfoV1, stat
         # stale or lease-expired one is probed here, before placement, instead
         # of being refused 60 s after its last probe.
         val plan_wid = decoded_plan.worker_id
+        if decoded_plan.provider == "codex-manual":
+            if (decoded_plan.controller_id != info.controller_id or plan_wid == st.worker_id or
+                    not st.dispatch.workers.contains_key(plan_wid)):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String("manual-cli-remote-worker-required")}))
+            val worker = st.dispatch.workers[plan_wid]
+            if (worker.listen_addr == "" or worker.listen_addr == info.listen_addr or
+                    worker.os_name != "linux" or worker.runtime_class != "podman-rootless"):
+                return (st, false, _orch_caret_encode_reply_v1({
+                    "ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                    "code": SdnValue.String("manual-cli-linux-worker-required")}))
         if plan_wid != "" and st.dispatch.workers.contains_key(plan_wid):
             val pw = st.dispatch.workers[plan_wid]
             if pw.listen_addr != "" and pw.listen_addr != info.listen_addr:

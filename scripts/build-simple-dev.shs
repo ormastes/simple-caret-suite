@@ -1,0 +1,27 @@
+#!/bin/sh
+# Arguments: item 2 driver, row, engine, local tag, prepared image context.
+set -eu
+[ "$#" -eq 5 ] || { echo 'expected DRIVER ROW ENGINE TAG CONTEXT' >&2; exit 2; }
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../config/container" && pwd)
+case $2 in
+    linux-arm64|linux-amd64|mac-arm64|mac-amd64)
+        recipe_dir=$root/simple-dev
+        prompt=simple-dev-manual
+        suffix=
+        ;;
+    windows-amd64)
+        recipe_dir=$root/simple-dev-windows
+        prompt=simple-dev-manual.ps1
+        suffix=.exe
+        ;;
+    *) echo 'unsupported Simple dev image row' >&2; exit 2 ;;
+esac
+context=$5
+[ -x "$context/sdk/bin/simple$suffix" ] && [ -x "$context/codex$suffix" ] &&
+    { [ -n "$suffix" ] || [ -x "$context/$prompt" ]; } &&
+    cmp -s "$recipe_dir/$prompt" "$context/$prompt" &&
+    cmp -s "$recipe_dir/.dockerignore" "$context/.dockerignore" || {
+        echo 'context needs the target SDK, Codex, recipe prompt and matching .dockerignore' >&2
+        exit 2
+    }
+exec sh "$1" build "$2" "$3" "$4" "$recipe_dir/Containerfile" "$context"

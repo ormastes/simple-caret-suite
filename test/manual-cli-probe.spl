@@ -1,0 +1,21 @@
+# Pure probe. It builds argv and decodes a fixture plan without starting a client.
+use app.llm_caret.harness_spec.parse_harness_spec
+use app.llm_caret.cs_container.cs_manual_cli_argv_v1
+use app.orchestrator.caret_worker_dispatch_v1.caret_launch_plan_decode_v1
+use std.nogc_sync_mut.sosix.host.file_read_regular_no_follow_bounded
+
+fn main() -> i32:
+    if not parse_harness_spec("codex-manual").valid or parse_harness_spec("codex-manual@acct").valid:
+        return 1
+    val plan = caret_launch_plan_decode_v1(file_read_regular_no_follow_bounded("plan.sdn", 4096).unwrap()).unwrap()
+    if plan.worker_id != "worker-b" or plan.auto_place or plan.image_ref != "sha256:" + plan.image_digest:
+        return 2
+    val argv = cs_manual_cli_argv_v1("fixture", "a1", plan.image_ref, "instance").unwrap()
+    if argv[argv.len() - 1] != "/usr/local/bin/simple-dev-manual" or argv[argv.len() - 2] != plan.image_ref:
+        return 3
+    if not argv.contains("--pull=never") or not argv.contains("none") or argv.contains("--volume"):
+        return 4
+    if cs_manual_cli_argv_v1("fixture", "a1", "mutable:latest", "instance").is_ok():
+        return 5
+    print "manual-cli-probe-ok"
+    return 0

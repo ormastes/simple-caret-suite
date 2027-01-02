@@ -1,0 +1,5 @@
+**
+!sdk/
+!sdk/**
+!codex.exe
+!simple-dev-manual.ps1

@@ -220,6 +220,11 @@ pub fn caret_launch_plan_finalize_v1(plan: CaretLaunchPlanV1) -> Result<CaretLau
         return Err("launch-plan-revision-ref-invalid")
     if plan.profile_ref != "" and not _caret_safe_ref_v1(plan.profile_ref, 256):
         return Err("launch-plan-profile-ref-invalid")
+    if plan.provider == "codex-manual":
+        if (plan.environment_kind != "container" or plan.role != "reviewer" or plan.profile_ref != "" or
+                plan.worker_id == "" or plan.worker_id == "local" or plan.auto_place or
+                plan.image_ref != "sha256:" + plan.image_digest):
+            return Err("manual-cli-plan-invalid")
     if plan.environment_kind == "container":
         if not _caret_safe_ref_v1(plan.image_ref, 512):
             return Err("launch-plan-image-ref-invalid")

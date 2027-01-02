@@ -30,7 +30,7 @@ use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbel
 use app.llm_caret.cs_container.{CsContainerRequest, cs_container_request, cs_container_argv,
     cs_container_name, cs_container_owner, cs_container_reap, cs_container_real_path,
     cs_container_present, cs_container_reap_session, cs_container_instance,
-    cs_container_mark_launched, cs_container_launched}
+    cs_container_mark_launched, cs_container_launched, CS_MANUAL_CLI_V1, cs_manual_cli_argv_v1}
 use app.llm_caret.cs_container_lifecycle_v1.{CsContainerSessionRecordV1,
     cs_host_canonical_path_v1,
     cs_worktree_extract_flag_v1, cs_strip_workspace_for_cli_harness_v1,
@@ -1449,9 +1449,9 @@ fn cs_repo_root() -> text:
 
 fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe: text,
         args: [text], worktree_path: text, worktree_owned: bool,
-        container: CsContainerRequest, sub_id_resolved: text = "") -> (CsDashboard, text):
+        container: CsContainerRequest, sub_id_resolved: text = "", manual: bool = false) -> (CsDashboard, text):
     val base_repo = cs_repo_root()
-    val real_exe = cs_host_canonical_path_v1(exe)
+    val real_exe = if manual: CS_MANUAL_CLI_V1 else: cs_host_canonical_path_v1(exe)
     val repo_root = cs_host_canonical_path_v1(base_repo)
     if real_exe == "" or repo_root == "":
         if worktree_owned and worktree_path != "":
@@ -1460,14 +1460,18 @@ fn _cs_launch_in_container(d: CsDashboard, agent_id: text, spec_shown: text, exe
     if macos_seatbelt_image_selected_v1(container.image, sosix_host_os()):
         return _cs_launch_macos_seatbelt(d, agent_id, spec_shown, real_exe, args, repo_root,
             worktree_path, worktree_owned, container, sub_id_resolved)
-    val podman_exe = cs_container_real_path(exe)
-    val podman_repo = cs_container_real_path(base_repo)
-    if podman_exe == "" or podman_repo == "":
-        if worktree_owned and worktree_path != "":
-            val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
-        return (d, "cannot launch " + agent_id + ": could not resolve the binary or repo path")
-    val engine_argv = match cs_container_argv(d.session, agent_id, podman_exe, args, podman_repo,
-            env_get("TERM") ?? "", env_get("HOME") ?? "", cs_container_instance(), container):
+    val engine_request = if manual:
+        cs_manual_cli_argv_v1(d.session, agent_id, container.image, cs_container_instance())
+    else:
+        val podman_exe = cs_container_real_path(exe)
+        val podman_repo = cs_container_real_path(base_repo)
+        if podman_exe == "" or podman_repo == "":
+            if worktree_owned and worktree_path != "":
+                val _rm = cs_worktree_remove_owned_v1(repo_root, worktree_path)
+            return (d, "cannot launch " + agent_id + ": could not resolve the binary or repo path")
+        cs_container_argv(d.session, agent_id, podman_exe, args, podman_repo,
+            env_get("TERM") ?? "", env_get("HOME") ?? "", cs_container_instance(), container)
+    val engine_argv = match engine_request:
         case Ok(value): value
         case Err(reason):
             if worktree_owned and worktree_path != "":
@@ -1924,6 +1928,13 @@ fn cs_apply_action_with_subscriptions(
         val parsed_spec = parse_harness_spec(spec_text)
         if not parsed_spec.valid:
             return (d, "cannot launch " + spec_text + ": invalid spec")
+        if parsed_spec.harness == "codex-manual":
+            if (sosix_host_os() != "linux" or raw_extras.len() != 4 or
+                    raw_extras[0] != "--container" or not container.image.starts_with("sha256:") or
+                    raw_extras[2] != "--container-network" or raw_extras[3] != "none"):
+                return (d, "codex-manual requires a Linux worker, --container <config-id> --container-network none")
+            return _cs_launch_in_container(d, agent_id, "codex-manual --container " + container.image +
+                " --container-network none", CS_MANUAL_CLI_V1, [], "", false, container, "", true)
         val sub_profile_opt = match _resolve_launch_subscription(parsed_spec.harness, parsed_spec.subscription, store_opt):
             case Ok(opt): opt
             case Err(reason):

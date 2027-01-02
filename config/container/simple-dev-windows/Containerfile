@@ -1,0 +1,9 @@
+# Pre-staged Server Core dev base matching the Windows host's build, with git
+# and Windows PowerShell. Inputs are the matching Windows SDK and Codex.
+FROM localhost/simple-windows-dev-base:1
+COPY sdk/ C:/simple/
+COPY codex.exe C:/simple-cli/codex.exe
+COPY simple-dev-manual.ps1 C:/simple-cli/simple-dev-manual.ps1
+RUN C:\simple\bin\simple.exe --version && git --version && C:\simple-cli\codex.exe --version
+USER ContainerUser
+CMD ["powershell.exe", "-NoLogo", "-NoProfile", "-File", "C:/simple-cli/simple-dev-manual.ps1"]
