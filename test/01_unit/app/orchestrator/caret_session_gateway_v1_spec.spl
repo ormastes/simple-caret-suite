@@ -1,0 +1,320 @@
+# @cover src/app/orchestrator/caret_session_gateway_v1.spl
+# @cover src/app/orchestrator/caret_session_relay_v1.spl
+# @cover src/app/orchestrator/caret_session_link_v1.spl
+# @cover src/app/orchestrator/controller_gateway_v1.spl
+use std.spec
+use std.nogc_sync_mut.fs.host_path.host_path_is_absolute
+use std.nogc_sync_mut.io.file_ops.secure_temp_dir
+use std.nogc_sync_mut.io.tcp.TcpListener
+use std.nogc_sync_mut.sosix.host.{set_permissions}
+use std.nogc_sync_mut.io_runtime.{dir_remove, remove_file_if_exists}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+use app.orchestrator.owned_reply_v1.OrchestratorOwnedReplyV1
+use app.orchestrator.controller_gateway_v1.*
+use app.orchestrator.caret_session_gateway_v1.*
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_bool_v1, orchestrator_caret_int_v1}
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1, orchestrator_caret_server_info_save_v1}
+
+val FIXTURE_ROOT = if host_path_is_absolute("/tmp"): "" else: "C:"
+val TMP_ROOT: text = get_temp_dir().replace("\\", "/")
+val TOKEN = "0123456789abcdef0123456789abcdef"
+val PROFILE = "version: 1\nstateRoot: \"" + FIXTURE_ROOT + "/private/controller\"\ncontrollerId: controller-a\nserverName: xeon\n"
+
+fn session_body_v1(verb: text) -> Dict<text, SdnValue>:
+    var body: Dict<text, SdnValue> = {}
+    if ["attach", "output", "detach", "take-control", "release-control", "input"].contains(verb):
+        body["clientId"] = SdnValue.String("client-a")
+    if verb == "create": body["args"] = SdnValue.Array([SdnValue.String("claude"), SdnValue.String("--worktree")])
+    if verb == "attach":
+        body["cols"] = SdnValue.Int(120)
+        body["rows"] = SdnValue.Int(40)
+    if verb == "take-control": body["ttlMs"] = SdnValue.Int(30000)
+    if verb == "take-control" or verb == "input": body["leaseId"] = SdnValue.String("lease-a")
+    if verb == "release-control" or verb == "input": body["epoch"] = SdnValue.Int(3)
+    if verb == "input":
+        body["inputSeq"] = SdnValue.Int(7)
+        body["data"] = SdnValue.String("echo nonce\r")
+    body
+
+fn session_request_v1(verb: text) -> CaretSessionRequestV1:
+    val named = verb != "create" and verb != "list"
+    val fenced = ["attach", "take-control", "input"].contains(verb)
+    CaretSessionRequestV1(request_uid: "request-a", controller_id: "controller-a", verb: verb,
+        session_id: (if named: "a1" else: ""), expected_generation: (if fenced: 2 else: 0), body: session_body_v1(verb))
+
+fn session_gateway_v1(envelope: text) -> ControllerGatewayRequestV1:
+    ControllerGatewayRequestV1(action: "caret-session", controller_id: "controller-a", request_uid: "request-a",
+        source: envelope, ns: "", name: "", source_digest: "")
+
+fn session_config_v1(runtime_dir: text, actions: [text]) -> ControllerGatewayConfigV1:
+    ControllerGatewayConfigV1(state_root: FIXTURE_ROOT + "/private/controller", controller_id: "controller-a",
+        allowed_actions: actions, server_name: "xeon", caret_runtime_dir: runtime_dir)
+
+fn session_dispatch_v1(config: ControllerGatewayConfigV1, verb: text) -> OrchestratorOwnedReplyV1:
+    val envelope = caret_session_request_encode_v1(session_request_v1(verb)).unwrap()
+    val source = controller_gateway_request_encode_v1(session_gateway_v1(envelope)).unwrap()
+    controller_gateway_dispatch_v1(config, controller_gateway_header_v1(source).unwrap(), source).unwrap()
+
+fn session_code_v1(output: text) -> text:
+    orchestrator_caret_str_v1(orchestrator_caret_parse_dict_v1(output).unwrap(), "code")
+
+fn session_server_info_v1(addr: text, controller: text) -> OrchestratorCaretServerInfoV1:
+    OrchestratorCaretServerInfoV1(controller_id: controller, state_root: "/unused", listen_addr: addr, token: TOKEN,
+        pid: 1, session: "test-session", server_name: "caret-server", context_name: "test-context")
+
+fn session_remove_v1(root: text):
+    val _file = remove_file_if_exists(root + "/server.sdn")
+    val _dir = dir_remove(root, false)
+
+fn session_server_reply_v1(fields: Dict<text, SdnValue>) -> text:
+    var out = fields
+    out["version"] = SdnValue.Int(1)
+    out["kind"] = SdnValue.String("orchestrator-caret-reply")
+    sdn_encode_canonical(SdnValue.Dict(out)) + "\n"
+
+# The reply that caret-serve gives to a successful call for `verb`.
+fn session_server_ok_v1(verb: text) -> text:
+    var fields: Dict<text, SdnValue> = {"ok": SdnValue.Bool(true), "status": SdnValue.String("done"),
+        "sessionId": SdnValue.String("a1"), "agentId": SdnValue.String("a1"), "target": SdnValue.String("a1")}
+    for key in ["containerName", "outcome", "agentStatus", "containerState", "screen", "permission", "snapshot", "leaseId"]:
+        fields[key] = SdnValue.String("text")
+    for key in ["exitCode", "snapshotSeq", "epoch", "expiresAtMs", "inputSeq"]: fields[key] = SdnValue.Int(4)
+    for key in ["hasSnapshot", "preservedForRelaunch", "worktreeDeleted", "tempFilesDeleted"]: fields[key] = SdnValue.Bool(true)
+    fields["frameCount"] = SdnValue.Int(1)
+    fields["frames"] = SdnValue.Array([SdnValue.Dict({"seq": SdnValue.Int(1), "cols": SdnValue.Int(80),
+        "rows": SdnValue.Int(24), "data": SdnValue.String("nonce")})])
+    fields["stateRoot"] = SdnValue.String("/private/state")
+    session_server_reply_v1(fields)
+
+describe "caret-session envelope":
+    it "round-trips every verb in one canonical spelling":
+        for verb in ["list", "create", "attach", "output", "input", "detach", "resume", "stop", "inspect",
+                "take-control", "release-control"]:
+            val source = caret_session_request_encode_v1(session_request_v1(verb)).unwrap()
+            val decoded = caret_session_request_decode_v1(source).unwrap()
+            expect(decoded.verb).to_equal(verb)
+            expect(caret_session_request_encode_v1(decoded).unwrap()).to_equal(source)
+            expect(caret_session_request_decode_v1(source + "\n").is_err()).to_equal(true)
+
+    it "refuses an unknown verb, extra or missing fields and another version":
+        val source = caret_session_request_encode_v1(session_request_v1("inspect")).unwrap()
+        expect(caret_session_request_encode_v1(session_request_v1("shutdown")).unwrap_err()).to_equal("caret-session-verb")
+        var body = session_body_v1("attach")
+        body["paneId"] = SdnValue.String("pane-b")
+        var extra = session_request_v1("attach")
+        extra.body = body
+        expect(caret_session_request_encode_v1(extra).unwrap_err()).to_equal("caret-session-body-fields")
+        val fields = orchestrator_caret_parse_dict_v1(source).unwrap()
+        var other = fields
+        other["version"] = SdnValue.Int(2)
+        expect(caret_session_request_decode_v1(sdn_encode_canonical(SdnValue.Dict(other)) + "\n").unwrap_err()).to_equal("caret-session-version")
+        var more = orchestrator_caret_parse_dict_v1(source).unwrap()
+        more["caretRuntimeDir"] = SdnValue.String("/elsewhere")
+        expect(caret_session_request_decode_v1(sdn_encode_canonical(SdnValue.Dict(more)) + "\n").unwrap_err()).to_equal("caret-session-fields")
+        expect(caret_session_request_decode_v1("").is_err()).to_equal(true)
+        expect(caret_session_request_decode_v1("not an envelope").is_err()).to_equal(true)
+
+    it "bounds the envelope, the launch words and the input":
+        expect(caret_session_request_decode_v1("x".repeat(65537)).unwrap_err()).to_equal("caret-session-too-large")
+        var input = session_request_v1("input")
+        var data = session_body_v1("input")
+        data["data"] = SdnValue.String("x".repeat(8192))
+        input.body = data
+        expect(caret_session_request_encode_v1(input).is_ok()).to_equal(true)
+        var long = session_request_v1("input")
+        var long_data = session_body_v1("input")
+        long_data["data"] = SdnValue.String("x".repeat(8193))
+        long.body = long_data
+        expect(caret_session_request_encode_v1(long).unwrap_err()).to_equal("caret-session-body-data")
+        for words in [["x".repeat(8193)], ["claude", "line\nbreak"]]:
+            var create = session_request_v1("create")
+            var items: [SdnValue] = []
+            for word in words: items.push(SdnValue.String(word))
+            val args: Dict<text, SdnValue> = {"args": SdnValue.Array(items)}
+            create.body = args
+            expect(caret_session_request_encode_v1(create).unwrap_err()).to_equal("caret-session-body-args")
+
+    it "takes a generation only where the server compares it":
+        var attach = session_request_v1("attach")
+        attach.expected_generation = 0
+        expect(caret_session_request_encode_v1(attach).unwrap_err()).to_equal("caret-session-generation")
+        var stop = session_request_v1("stop")
+        stop.expected_generation = 2
+        expect(caret_session_request_encode_v1(stop).unwrap_err()).to_equal("caret-session-generation-not-checked")
+
+    it "maps each verb to the arguments that caret-serve reads":
+        val attach = caret_session_call_v1(session_request_v1("attach"), "local", "pane-1").unwrap()
+        expect(attach.action).to_equal("pane-attach")
+        expect(attach.args.join(" ")).to_equal("local pane-1 2 controller-a client-a 120 40")
+        val lease = caret_session_call_v1(session_request_v1("take-control"), "", "").unwrap()
+        expect(lease.action + " " + lease.args.join(" ")).to_equal("pane-take-control 2 controller-a client-a lease-a 30000")
+        val input = caret_session_call_v1(session_request_v1("input"), "", "").unwrap()
+        expect(input.action + " " + input.args.join(" ")).to_equal("pane-input 2 client-a lease-a 3 7 echo nonce\r")
+        val create = caret_session_call_v1(session_request_v1("create"), "", "").unwrap()
+        expect(create.action + " " + create.args.join(" ")).to_equal("launch claude --worktree")
+        expect(caret_session_call_v1(session_request_v1("stop"), "", "").unwrap().action).to_equal("close")
+        for verb in ["list", "resume"]:
+            expect(caret_session_call_v1(session_request_v1(verb), "", "").unwrap_err()).to_equal("caret-session-verb-unsupported")
+
+describe "caret-session reply":
+    it "carries listed fields only and passes the client's check for every supported verb":
+        for verb in ["create", "attach", "output", "input", "detach", "stop", "inspect", "take-control", "release-control"]:
+            val request = session_request_v1(verb)
+            val reply = caret_session_project_v1(request, "xeon", TOKEN, true, session_server_ok_v1(verb))
+            expect(reply.exit_code).to_equal(0)
+            expect(reply.output.contains("stateRoot")).to_equal(false)
+            val envelope = caret_session_request_encode_v1(request).unwrap()
+            expect(caret_session_response_v1(envelope, 0, reply.output).unwrap()).to_equal(reply.output)
+            val fields = orchestrator_caret_parse_dict_v1(reply.output).unwrap()
+            expect(orchestrator_caret_str_v1(fields, "hostIdentity")).to_equal("xeon")
+            expect(orchestrator_caret_str_v1(fields, "sessionId")).to_equal("a1")
+
+    it "withholds a reply that holds the server's token in any field":
+        for key in ["screen", "agentStatus", "containerState"]:
+            var fields = orchestrator_caret_parse_dict_v1(session_server_ok_v1("inspect")).unwrap()
+            fields[key] = SdnValue.String("seen " + TOKEN)
+            val reply = caret_session_project_v1(session_request_v1("inspect"), "xeon", TOKEN, false, session_server_reply_v1(fields))
+            expect(reply.output.contains(TOKEN)).to_equal(false)
+            expect(session_code_v1(reply.output)).to_equal("caret-session-reply-withheld")
+        for key in ["code", "outcome", "status"]:
+            var refused: Dict<text, SdnValue> = {"ok": SdnValue.Bool(false)}
+            refused[key] = SdnValue.String(TOKEN)
+            val reply = caret_session_project_v1(session_request_v1("create"), "xeon", TOKEN, true, session_server_reply_v1(refused))
+            expect(reply.output.contains(TOKEN)).to_equal(false)
+            expect(reply.exit_code).to_equal(2)
+        # A token has the form of a refusal code.
+        val request = session_request_v1("attach")
+        val coded = caret_session_withhold_v1(request, "xeon", TOKEN, false, caret_session_refused_v1(request, "xeon", TOKEN))
+        expect(coded.output.contains(TOKEN)).to_equal(false)
+        expect(session_code_v1(coded.output)).to_equal("caret-session-reply-withheld")
+
+    it "names a refusal of the server and reports an unusable answer to an effect as unconfirmed":
+        val stale = session_server_reply_v1({"ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+            "code": SdnValue.String("pane-generation-stale")})
+        val refused = caret_session_project_v1(session_request_v1("input"), "xeon", TOKEN, true, stale)
+        expect(refused.exit_code).to_equal(1)
+        expect(session_code_v1(refused.output)).to_equal("pane-generation-stale")
+        # Launch checks for a manual provider: the client sees the server's own code.
+        for code in ["manual-cli-remote-worker-required", "manual-cli-linux-worker-required", "direct-local-launch-disabled"]:
+            val checked = session_server_reply_v1({"ok": SdnValue.Bool(false), "status": SdnValue.String("error"),
+                "code": SdnValue.String(code)})
+            val told = caret_session_project_v1(session_request_v1("create"), "xeon", TOKEN, true, checked)
+            expect(told.exit_code).to_equal(1)
+            expect(session_code_v1(told.output)).to_equal(code)
+            val envelope = caret_session_request_encode_v1(session_request_v1("create")).unwrap()
+            expect(caret_session_response_v1(envelope, 1, told.output).unwrap()).to_equal(told.output)
+        val free = session_server_reply_v1({"ok": SdnValue.Bool(false), "code": SdnValue.String("no such file: /private/x")})
+        expect(session_code_v1(caret_session_project_v1(session_request_v1("create"), "xeon", TOKEN, true, free).output)).to_equal("caret-session-server-refused")
+        for raw in ["", "garbage", session_server_reply_v1({"ok": SdnValue.Bool(true), "status": SdnValue.String("launched")})]:
+            val lost = caret_session_project_v1(session_request_v1("create"), "xeon", TOKEN, true, raw)
+            expect(lost.exit_code).to_equal(2)
+            expect(session_code_v1(lost.output)).to_equal("caret-session-outcome-unconfirmed")
+
+    it "refuses a reply for another operation, session or exit status":
+        val request = session_request_v1("detach")
+        val envelope = caret_session_request_encode_v1(request).unwrap()
+        val reply = caret_session_project_v1(request, "xeon", TOKEN, true, session_server_ok_v1("detach")).output
+        expect(caret_session_response_v1(envelope, 1, reply).unwrap_err()).to_equal("caret-session-reply-exit")
+        var later = session_request_v1("detach")
+        later.request_uid = "request-b"
+        expect(caret_session_response_v1(caret_session_request_encode_v1(later).unwrap(), 0, reply).unwrap_err()).to_equal("caret-session-reply-operation")
+        var other = session_request_v1("detach")
+        other.session_id = "a2"
+        expect(caret_session_response_v1(caret_session_request_encode_v1(other).unwrap(), 0, reply).unwrap_err()).to_equal("caret-session-reply-session")
+
+describe "caret-session gateway grant":
+    it "is absent by default and needs a pinned runtime directory and server name":
+        val granted = PROFILE + "allowedActions: [inspect, caret-session]\n"
+        expect(controller_gateway_config_decode_v1(granted).unwrap_err()).to_equal("controller-gateway-caret-session-profile")
+        expect(controller_gateway_config_decode_v1(granted + "caretRuntimeDir: relative/dir\n").unwrap_err()).to_equal("controller-gateway-caret-session-profile")
+        val pinned = controller_gateway_config_decode_v1(granted + "caretRuntimeDir: \"" + FIXTURE_ROOT + "/private/caret\"\n").unwrap()
+        expect(pinned.caret_runtime_dir).to_equal(FIXTURE_ROOT + "/private/caret")
+        val plain = controller_gateway_config_decode_v1(PROFILE + "allowedActions: [inspect]\n").unwrap()
+        expect(plain.caret_runtime_dir).to_equal("")
+
+    it "admits the granted action and denies it without the grant or for another controller":
+        val envelope = caret_session_request_encode_v1(session_request_v1("inspect")).unwrap()
+        val source = controller_gateway_request_encode_v1(session_gateway_v1(envelope)).unwrap()
+        val header = controller_gateway_header_v1(source).unwrap()
+        expect(header.action).to_equal("caret-session")
+        val granted = session_config_v1("/private/caret", ["caret-session"])
+        expect(controller_gateway_authorize_v1(granted, header, source).unwrap().source).to_equal(envelope)
+        val all_others = session_config_v1("/private/caret", ["submit", "inspect", "dispatch", "agent-invoke", "agent-pane"])
+        expect(controller_gateway_dispatch_v1(all_others, header, source).unwrap_err()).to_equal("controller-gateway-action-denied")
+        val foreign = ControllerGatewayConfigV1(state_root: "/private/b", controller_id: "controller-b",
+            allowed_actions: ["caret-session"], server_name: "xeon", caret_runtime_dir: "/private/caret")
+        expect(controller_gateway_dispatch_v1(foreign, header, source).unwrap_err()).to_equal("controller-gateway-controller-mismatch")
+
+    it "refuses an envelope for another controller or operation and a malformed or oversized one":
+        for field in ["controllerId", "requestUid"]:
+            var fields = orchestrator_caret_parse_dict_v1(caret_session_request_encode_v1(session_request_v1("inspect")).unwrap()).unwrap()
+            fields[field] = SdnValue.String("other")
+            val envelope = sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+            val expected = if field == "controllerId": "caret-session-controller" else: "caret-session-operation"
+            expect(controller_gateway_request_encode_v1(session_gateway_v1(envelope)).unwrap_err()).to_equal(expected)
+        expect(controller_gateway_request_encode_v1(session_gateway_v1("[open")).unwrap_err()).to_equal("caret-session-syntax")
+        expect(controller_gateway_request_encode_v1(session_gateway_v1("x".repeat(65537))).unwrap_err()).to_equal("caret-session-too-large")
+
+    it "passes on a peer's nonzero answer only as a checked reply or a typed gateway error":
+        val request = session_request_v1("create")
+        val envelope = caret_session_request_encode_v1(request).unwrap()
+        val source = controller_gateway_request_encode_v1(session_gateway_v1(envelope)).unwrap()
+        val refused = caret_session_refused_v1(request, "xeon", "orchestrator-caret-server-not-running")
+        expect(controller_gateway_nonzero_reply_v1(source, 1, refused.output).output).to_equal(refused.output)
+        val denied = sdn_encode_canonical(SdnValue.Dict({"version": SdnValue.Int(1), "kind": SdnValue.String("server-command-error"),
+            "code": SdnValue.String("controller-gateway-action-denied"), "reconciliationRequired": SdnValue.Bool(false)})) + "\n"
+        val passed = controller_gateway_nonzero_reply_v1(source, 1, denied)
+        expect(passed.exit_code).to_equal(1)
+        expect(session_code_v1(passed.output)).to_equal("controller-gateway-action-denied")
+        for raw in ["remote text", refused.output + "more"]:
+            val unknown = controller_gateway_nonzero_reply_v1(source, 1, raw)
+            expect(unknown.exit_code).to_equal(2)
+            expect(session_code_v1(unknown.output)).to_equal("caret-session-outcome-unconfirmed")
+            expect(unknown.output.contains("remote text")).to_equal(false)
+
+describe "caret-session relay":
+    it "refuses unsupported verbs before it looks for a server":
+        val config = session_config_v1(FIXTURE_ROOT + "/nonexistent/caret", ["caret-session"])
+        for verb in ["list", "resume"]:
+            val reply = session_dispatch_v1(config, verb)
+            expect(reply.exit_code).to_equal(1)
+            expect(session_code_v1(reply.output)).to_equal("caret-session-verb-unsupported")
+
+    it "reports a server that left no record or no longer listens, without its token":
+        val root = secure_temp_dir(TMP_ROOT, "caret-session-relay-").unwrap()
+        val config = session_config_v1(root, ["caret-session"])
+        val missing = session_dispatch_v1(config, "create")
+        val listener = TcpListener.bind("127.0.0.1:0").unwrap()
+        val addr = listener.local_addr().unwrap()
+        val _close = listener.close()
+        val saved = orchestrator_caret_server_info_save_v1(root, session_server_info_v1(addr, "controller-a"))
+        val closed = session_dispatch_v1(config, "create")
+        val asked = session_dispatch_v1(config, "attach")
+        session_remove_v1(root)
+        expect(saved).to_equal(true)
+        expect(session_code_v1(missing.output)).to_equal("orchestrator-caret-server-not-running")
+        for reply in [closed, asked]:
+            expect(reply.exit_code).to_equal(1)
+            expect(session_code_v1(reply.output)).to_equal("orchestrator-caret-connect-failed")
+            expect(reply.output.contains(TOKEN)).to_equal(false)
+
+    it "does not use the server of another controller":
+        val root = secure_temp_dir(TMP_ROOT, "caret-session-relay-").unwrap()
+        val saved = orchestrator_caret_server_info_save_v1(root, session_server_info_v1("127.0.0.1:9", "controller-b"))
+        val reply = session_dispatch_v1(session_config_v1(root, ["caret-session"]), "inspect")
+        session_remove_v1(root)
+        expect(saved).to_equal(true)
+        expect(session_code_v1(reply.output)).to_equal("caret-session-server-controller-mismatch")
+        expect(reply.output.contains(TOKEN)).to_equal(false)
+
+    it "does not read a server record that others may read":
+        val root = secure_temp_dir(TMP_ROOT, "caret-session-relay-").unwrap()
+        val saved = orchestrator_caret_server_info_save_v1(root, session_server_info_v1("127.0.0.1:9", "controller-a"))
+        val _opened = set_permissions(root + "/server.sdn", 0o644)
+        val reply = session_dispatch_v1(session_config_v1(root, ["caret-session"]), "inspect")
+        session_remove_v1(root)
+        expect(saved).to_equal(true)
+        expect(session_code_v1(reply.output)).to_equal("caret-session-runtime-private-required")

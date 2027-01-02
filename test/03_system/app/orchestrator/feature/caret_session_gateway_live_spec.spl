@@ -1,0 +1,144 @@
+# One Caret session through the `caret-session` gateway action, against a real
+# caret-serve that this spec starts: create, attach, write, read, detach, stop.
+# Same host and no SSH: it proves the peer side, not a client on another host.
+# The provider is a stub script, so no account is used.
+# @cover src/app/orchestrator/caret_session_relay_v1.spl
+# @cover src/app/orchestrator/caret_session_gateway_v1.spl
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+use std.spec.{describe, it, expect, pending, step}
+use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_exists, secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.env_ops.env_get
+use std.nogc_sync_mut.io.process_ops.{process_spawn_environment_overlay_native_v1, process_kill, process_run, process_is_running}
+use std.nogc_sync_mut.io.self_exe_ops.self_exe_path
+use std.nogc_sync_mut.sosix.time.sosix_sleep_ms
+use std.common.sdn.value.SdnValue
+use app.orchestrator.controller_gateway_v1.*
+use app.orchestrator.caret_session_gateway_v1.*
+use app.orchestrator.caret_session_link_v1.{orchestrator_caret_server_info_load_v1, orchestrator_caret_link_call_v1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1, orchestrator_caret_int_v1}
+
+fn live_binary_v1() -> text:
+    val configured = env_get("SIMPLE_BINARY")
+    if configured != "" and file_exists(configured): return configured
+    if val Some(exe) = self_exe_path(): return exe
+    ""
+
+fn live_verb_v1(runtime_dir: text, verb: text, session: text, generation: i64, body: Dict<text, SdnValue>) -> (i64, Dict<text, SdnValue>, text):
+    val config = ControllerGatewayConfigV1(state_root: runtime_dir, controller_id: "controller-live",
+        allowed_actions: ["caret-session"], server_name: "this-host", caret_runtime_dir: runtime_dir)
+    # Failures are values: the caller must always reach its teardown.
+    val none: Dict<text, SdnValue> = {}
+    val encoded = caret_session_request_encode_v1(CaretSessionRequestV1(request_uid: "live-" + verb,
+        controller_id: "controller-live", verb: verb, session_id: session, expected_generation: generation, body: body))
+    if encoded.is_err(): return (-1, none, encoded.unwrap_err())
+    val envelope = encoded.unwrap()
+    val wrapped = controller_gateway_request_encode_v1(ControllerGatewayRequestV1(action: "caret-session",
+        controller_id: "controller-live", request_uid: "live-" + verb, source: envelope, ns: "", name: "", source_digest: ""))
+    if wrapped.is_err(): return (-2, none, wrapped.unwrap_err())
+    val source = wrapped.unwrap()
+    val dispatched = controller_gateway_dispatch_v1(config, controller_gateway_header_v1(source).unwrap(), source)
+    if dispatched.is_err(): return (-3, none, dispatched.unwrap_err())
+    val reply = dispatched.unwrap()
+    # What the client would accept.
+    val accepted = caret_session_response_v1(envelope, reply.exit_code, reply.output)
+    if accepted.is_err(): return (-4, none, accepted.unwrap_err())
+    val checked = accepted.unwrap()
+    print "{verb}: exit={reply.exit_code} {checked.replace("\n", " ")}"
+    (reply.exit_code, orchestrator_caret_parse_dict_v1(checked).unwrap(), checked)
+
+describe "caret-session gateway on a live caret-serve":
+    it "creates, attaches, writes, reads, detaches and stops one session without showing the token":
+        val binary = live_binary_v1()
+        if binary == "" or not file_exists("/bin/sh"):
+            pending("BLOCKED: a Simple binary and /bin/sh required")
+            return
+        val work = secure_temp_dir("/tmp", "caret-session-live-").unwrap()
+        val runtime_dir = work + "/rt"
+        dir_create_all(runtime_dir)
+        file_write(work + "/claude", "#!/bin/sh\necho STUB_UP\nwhile read -r line; do echo \"GOT=$line\"; done\n")
+        val _mode = process_run("chmod", ["+x", work + "/claude"])
+        file_write(work + "/servers.sdn", "version: 1\ncurrentContext: live\nservers:\n    local:\n        transport: local\ncontexts:\n    live:\n        sharedServer: local\n")
+        val _private = process_run("chmod", ["600", work + "/servers.sdn"])
+        val name = work.split("/")[2]
+        val pid = process_spawn_environment_overlay_native_v1(binary, ["run", "./src/app/orchestrator/main.spl", "caret-serve",
+            "--runtime-dir", runtime_dir, "--config", work + "/servers.sdn", "--controller-id", "controller-live",
+            "--session", name], ["PATH=" + work + ":" + env_get("PATH"), "HOME=" + work, "SIMPLE_RUST_SEED_WARNING=0",
+            "SIMPLE_EXECUTION_MODE=interpret",
+            "SIMPLE_LIB=" + env_get("SIMPLE_LIB")])
+        var turn = 0
+        while turn < 1200 and not file_exists(runtime_dir + "/server.sdn"):
+            sosix_sleep_ms(200)
+            turn = turn + 1
+        val none: Dict<text, SdnValue> = {}
+        val client: Dict<text, SdnValue> = {"clientId": SdnValue.String("client-live")}
+        val started = file_exists(runtime_dir + "/server.sdn")
+        var token = ""
+        var said = ""
+        var screen = ""
+        var codes: [text] = []
+        var stop_state = ""
+        var unknown_code = ""
+        var left_over: i64 = -1
+        if started:
+            val info = orchestrator_caret_server_info_load_v1(runtime_dir).unwrap()
+            token = info.token
+            step("Create a session and bind this client to its pane")
+            val args: Dict<text, SdnValue> = {"args": SdnValue.Array([SdnValue.String("claude")])}
+            val (made, created, made_text) = live_verb_v1(runtime_dir, "create", "", 0, args)
+            val session = orchestrator_caret_str_v1(created, "sessionId")
+            said = said + made_text
+            codes.push("create=" + made.to_text())
+            if made == 0:
+                sosix_sleep_ms(1500)
+                val size: Dict<text, SdnValue> = {"clientId": SdnValue.String("client-live"), "cols": SdnValue.Int(100), "rows": SdnValue.Int(30)}
+                val (attached, _a, attach_text) = live_verb_v1(runtime_dir, "attach", session, 1, size)
+                val lease: Dict<text, SdnValue> = {"clientId": SdnValue.String("client-live"), "leaseId": SdnValue.String("lease-live"), "ttlMs": SdnValue.Int(60000)}
+                val (taken, control, lease_text) = live_verb_v1(runtime_dir, "take-control", session, 1, lease)
+                # Without a lease the epoch stays 0 and the input below is refused.
+                var epoch: i64 = 0
+                if control.contains_key("body"):
+                    match control["body"]:
+                        case SdnValue.Dict(found): epoch = orchestrator_caret_int_v1(found, "epoch", 0)
+                        case _: epoch = 0
+                step("Write a nonce as the lease holder and read the program's answer")
+                val typed: Dict<text, SdnValue> = {"clientId": SdnValue.String("client-live"), "leaseId": SdnValue.String("lease-live"),
+                    "epoch": SdnValue.Int(epoch), "inputSeq": SdnValue.Int(1), "data": SdnValue.String("nonce-4711\r")}
+                val (wrote, _w, input_text) = live_verb_v1(runtime_dir, "input", session, 1, typed)
+                sosix_sleep_ms(1500)
+                val (read, _r, output_text) = live_verb_v1(runtime_dir, "output", session, 0, client)
+                screen = output_text
+                val (stale, _s, stale_text) = live_verb_v1(runtime_dir, "input", session, 9, typed)
+                val (detached, _d, detach_text) = live_verb_v1(runtime_dir, "detach", session, 0, client)
+                val (stopped, ended, stop_text) = live_verb_v1(runtime_dir, "stop", session, 0, none)
+                stop_state = orchestrator_caret_str_v1(ended, "state")
+                # The ended session must take no input, and nothing of it may run on.
+                val late_keys: Dict<text, SdnValue> = {"clientId": SdnValue.String("client-live"), "leaseId": SdnValue.String("lease-live"),
+                    "epoch": SdnValue.Int(epoch), "inputSeq": SdnValue.Int(2), "data": SdnValue.String("too late\r")}
+                val (late, _l, late_text) = live_verb_v1(runtime_dir, "input", session, 1, late_keys)
+                val (_found, _err, search_code) = process_run("pgrep", ["-f", work + "/claude"])
+                left_over = search_code
+                val (unknown, refused, unknown_text) = live_verb_v1(runtime_dir, "stop", "a99", 0, none)
+                unknown_code = orchestrator_caret_str_v1(refused, "code")
+                codes = codes + ["attach=" + attached.to_text(), "lease=" + taken.to_text(), "input=" + wrote.to_text(),
+                    "output=" + read.to_text(), "stale=" + stale.to_text(), "detach=" + detached.to_text(),
+                    "stop=" + stopped.to_text(), "late=" + late.to_text(), "unknown=" + unknown.to_text()]
+                said = said + attach_text + lease_text + input_text + output_text + stale_text + detach_text + stop_text + late_text + unknown_text
+            val _shutdown = orchestrator_caret_link_call_v1(info, "this-host", "gateway", "shutdown", "", [], 10000)
+        # Stop what this spec started, and only that, before any assertion.
+        turn = 0
+        while turn < 50 and process_is_running(pid):
+            sosix_sleep_ms(100)
+            turn = turn + 1
+        if pid > 0 and process_is_running(pid):
+            val _killed = process_kill(pid)
+        dir_remove_all(work)
+        expect(started).to_equal(true)
+        expect(codes.join(" ")).to_equal("create=0 attach=0 lease=0 input=0 output=0 stale=1 detach=0 stop=0 late=1 unknown=1")
+        expect(screen).to_contain("GOT=nonce-4711")
+        expect(stop_state).to_equal("closed")
+        # pgrep answers 1 when it finds no process.
+        expect(left_over).to_equal(1)
+        expect(unknown_code).to_equal("caret-session-not-found")
+        expect(token.byte_len()).to_be_greater_than(31)
+        expect(said.contains(token)).to_equal(false)

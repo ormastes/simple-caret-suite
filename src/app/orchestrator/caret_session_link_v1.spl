@@ -1,0 +1,113 @@
+# The record a running `caret-serve` leaves in its runtime directory, and one
+# bounded call to the loopback address in it. The bearer token goes from that
+# private record into the request and nowhere else.
+#
+# A leaf on purpose: `caret_session_protocol_v1` selects a server and therefore
+# imports the gateway, and the gateway makes calls too.
+
+use std.nogc_sync_mut.sosix.host.{sosix_file_exists, file_read_regular_no_follow_bounded, sosix_platform_name}
+use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute, host_path_canonical_for}
+use std.nogc_sync_mut.io.tcp.{TcpStream}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1,
+    orchestrator_caret_str_v1, orchestrator_caret_int_v1}
+use app.orchestrator.caret_session_frame_v1.{orchestrator_caret_write_frame_v1,
+    orchestrator_caret_read_frame_v1}
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+
+pub struct OrchestratorCaretServerInfoV1:
+    controller_id: text
+    state_root: text
+    listen_addr: text
+    token: text
+    pid: i64
+    session: text
+    server_name: text
+    context_name: text
+
+pub fn orchestrator_caret_join_path_for_v1(base: text, leaf: text, platform: text) -> text:
+    val plat_low = platform.trim().lower()
+    var norm = host_path_canonical_for(base, plat_low)
+    while norm.byte_len() > 1 and norm.ends_with("/"):
+        if plat_low == "windows" and norm.byte_len() == 3 and norm.ends_with(":/"):
+            break
+        norm = norm.substring(0, norm.byte_len() - 1)
+    if leaf == "":
+        return norm
+    val clean_leaf = if leaf.starts_with("/"): leaf.substring(1, leaf.byte_len()) else: leaf
+    if norm == "" or norm.ends_with("/"):
+        return norm + clean_leaf
+    norm + "/" + clean_leaf
+
+pub fn orchestrator_caret_join_path_v1(base: text, leaf: text) -> text:
+    orchestrator_caret_join_path_for_v1(base, leaf, sosix_platform_name())
+
+# reason: A listen address is the host:port text that TcpListener.bind and connect_timeout take.
+@allow(primitive_api)
+pub fn orchestrator_caret_loopback_addr_valid_v1(addr: text) -> bool:
+    # caret-serve binds 127.0.0.1:0 and publishes the assigned port.
+    val prefix = "127.0.0.1:"
+    if not addr.starts_with(prefix) or addr.byte_len() > prefix.byte_len() + 5:
+        return false
+    val port_text = addr.substring(prefix.byte_len(), addr.byte_len())
+    val port = port_text.to_int() ?? 0
+    port >= 1 and port <= 65535 and port_text == port.to_text()
+
+pub fn orchestrator_caret_server_info_load_v1(runtime_dir: text) -> Result<OrchestratorCaretServerInfoV1, text>:
+    if not host_path_is_absolute(runtime_dir):
+        return Err("orchestrator-caret-runtime-dir-invalid")
+    val path = orchestrator_caret_join_path_v1(runtime_dir, "server.sdn")
+    if not sosix_file_exists(path):
+        return Err("orchestrator-caret-server-not-running")
+    val raw = file_read_regular_no_follow_bounded(path, 16384)
+    if raw.is_err():
+        return Err("orchestrator-caret-server-info-unreadable")
+    val d = orchestrator_caret_parse_dict_v1(raw.unwrap())?
+    if (orchestrator_caret_int_v1(d, "version", 0) != 1 or
+            orchestrator_caret_str_v1(d, "kind") != "orchestrator-caret-server"):
+        return Err("orchestrator-caret-server-info-invalid")
+    val listen_addr = orchestrator_caret_str_v1(d, "listenAddr")
+    if not orchestrator_caret_loopback_addr_valid_v1(listen_addr):
+        return Err("orchestrator-caret-listen-address-invalid")
+    Ok(OrchestratorCaretServerInfoV1(
+        controller_id: orchestrator_caret_str_v1(d, "controllerId"),
+        state_root: orchestrator_caret_str_v1(d, "stateRoot"),
+        listen_addr: listen_addr,
+        token: orchestrator_caret_str_v1(d, "token"),
+        pid: orchestrator_caret_int_v1(d, "pid", -1),
+        session: orchestrator_caret_str_v1(d, "session"),
+        server_name: orchestrator_caret_str_v1(d, "serverName"),
+        context_name: orchestrator_caret_str_v1(d, "contextName")
+    ))
+
+# reason: read_ms is the socket read timeout in milliseconds
+@allow(primitive_api)
+pub fn orchestrator_caret_link_call_v1(info: OrchestratorCaretServerInfoV1, client_server: text, client_context: text,
+        action: text, target: text, args: [text], read_ms: i64) -> Result<text, text>:
+    val stream = match TcpStream.connect_timeout(info.listen_addr, 10000):
+        case Ok(s): s
+        case Err(_): return Err("orchestrator-caret-connect-failed")
+    val _rt = stream.set_read_timeout(Some(read_ms))
+    val _wt = stream.set_write_timeout(Some(10000))
+    var arg_vals: [SdnValue] = []
+    for a in args:
+        arg_vals.push(SdnValue.String(a))
+    val req_fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1),
+        "kind": SdnValue.String("orchestrator-caret-request"),
+        "token": SdnValue.String(info.token),
+        "controllerId": SdnValue.String(info.controller_id),
+        "clientServer": SdnValue.String(client_server),
+        "clientContext": SdnValue.String(client_context),
+        "action": SdnValue.String(action),
+        "target": SdnValue.String(target),
+        "args": SdnValue.Array(arg_vals)
+    }
+    val payload = sdn_encode_canonical(SdnValue.Dict(req_fields)) + "\n"
+    val wrote = orchestrator_caret_write_frame_v1(stream, payload)
+    if wrote.is_err():
+        val _c = stream.close()
+        return Err(wrote.unwrap_err())
+    val reply = orchestrator_caret_read_frame_v1(stream)
+    val _c = stream.close()
+    reply
