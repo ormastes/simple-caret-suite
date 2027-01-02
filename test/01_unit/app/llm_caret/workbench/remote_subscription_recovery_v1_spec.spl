@@ -1,0 +1,54 @@
+# @cover src/app/llm_caret/workbench/remote_subscription_recovery_v1.spl
+use std.spec.{describe, it, expect}
+use app.llm_caret.workbench.remote_subscription_recovery_v1.{cs_select_checkpoint_v1, cs_recovery_uid_v1, cs_restore_inspected_v1}
+use app.llm_caret.workbench.remote_subscription_switch_v1.{RemoteHostSubscriptionTableV1}
+use app.orchestrator.caret_worker_dispatch_v1.{CaretLaunchPlanV1, CaretSessionAllocationV1,
+    CaretWorkerReceiptV1, caret_worker_receipt_encode_v1}
+use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{SubscriptionAuthModeV1, subscription_profile_new}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+fn _allocation(generation: i64) -> CaretSessionAllocationV1:
+    val digest = "1111111111111111111111111111111111111111111111111111111111111111"
+    val p = CaretLaunchPlanV1(group_id: "group", row_index: 0, request_uid: "launch-1",
+        controller_id: "controller", worker_id: "worker", environment_kind: "container", image_ref: "sha256:" + digest,
+        image_digest: digest, image_arch: "arm64", project_snapshot_digest: digest, revision_ref: "fixture",
+        patch_digest: "", role: "reviewer", provider: "codex", profile_ref: "ref-1", cpu_millis: 500,
+        memory_mib: 512, pty_cols: 80, pty_rows: 24, plan_digest: digest)
+    val r = CaretWorkerReceiptV1(request_uid: p.request_uid, plan_digest: digest, worker_id: p.worker_id,
+        allocation_id: "allocation", container_id: "container", image_digest: digest, workspace_digest: digest,
+        worktree_path: "", read_only_mount: true, provider_pid: 1, smux_session: "mux", smux_pane: "pane",
+        generation: generation, intent_retained: true, process_started: true, provider_answered: false,
+        provider_state: "unprobed", error_code: "")
+    CaretSessionAllocationV1(request_uid: p.request_uid, group_id: p.group_id, worker_id: p.worker_id,
+        plan: p, receipt: Some(r), state: "Running", generation: generation, dirty_worktree: false)
+
+fn _inspection(a: CaretSessionAllocationV1) -> text:
+    val fields: Dict<text, SdnValue> = {
+        "kind": SdnValue.String("orchestrator-caret-reply"), "version": SdnValue.Int(1),
+        "ok": SdnValue.Bool(true), "status": SdnValue.String(a.state),
+        "workerId": SdnValue.String(a.worker_id), "requestUid": SdnValue.String(a.request_uid),
+        "generation": SdnValue.Int(a.generation), "planDigest": SdnValue.String(a.plan.plan_digest),
+        "receiptSdn": SdnValue.String(caret_worker_receipt_encode_v1(a.receipt.unwrap()))}
+    sdn_encode_canonical(SdnValue.Dict(fields))
+
+describe "CS account selection recovery":
+    it "rejects a replacement allocation and preserves a newer account selection":
+        val provider = ProviderCliProviderV1.Codex
+        val account = subscription_profile_new("ref-1", provider, "First", "fixture/one", SubscriptionAuthModeV1.DeviceCode).unwrap()
+        val other = subscription_profile_new("ref-2", provider, "Second", "fixture/two", SubscriptionAuthModeV1.DeviceCode).unwrap()
+        val original = _allocation(1)
+        var first = RemoteHostSubscriptionTableV1.new()
+        val saved = cs_select_checkpoint_v1(first, "controller", "worker", account, original, 1).unwrap()
+        var fresh = RemoteHostSubscriptionTableV1.new()
+        expect(cs_recovery_uid_v1(saved, "controller", "worker", other).is_err()).to_equal(true)
+        val replaced = _inspection(_allocation(2))
+        expect(cs_restore_inspected_v1(fresh, saved, "controller", "worker", account, replaced, 2).is_err()).to_equal(true)
+        expect(fresh.bindings.len()).to_equal(0)
+        val live = _inspection(original)
+        expect(cs_restore_inspected_v1(fresh, saved, "controller", "worker", account, live, 3).unwrap()).to_equal("launch-1")
+        expect(fresh.active_remote_subscription("worker", provider).unwrap().launch_target.unwrap().smux_pane).to_equal("pane")
+        val selected = fresh.register_remote_subscription("worker", other, "other-mux", true, 4).unwrap()
+        expect(cs_restore_inspected_v1(fresh, saved, "controller", "worker", account, live, 5).is_err()).to_equal(true)
+        expect(fresh.active_remote_subscription("worker", provider).unwrap().sub_id).to_equal("ref-2")
