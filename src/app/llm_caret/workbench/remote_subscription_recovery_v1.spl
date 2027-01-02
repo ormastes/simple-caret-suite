@@ -1,0 +1,122 @@
+# Pure CS adapter for a selection already approved by the server. The owner
+# supplies the account, private checkpoint store and matching controller
+# transport. Persist only the checkpoint returned by a successful selection.
+use app.llm_caret.workbench.remote_subscription_switch_v1.{RemoteCliTargetV1, RemoteHostSubscriptionTableV1}
+use app.orchestrator.caret_worker_dispatch_v1.{CaretSessionAllocationV1, CaretWorkerReceiptV1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use std.common.contracts.provider_cli.subscription_profile_v1.{SubscriptionProfileV1, subscription_provider_name_v1}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+fn _target(controller: text, r: CaretWorkerReceiptV1) -> RemoteCliTargetV1:
+    RemoteCliTargetV1(controller_id: controller, host_id: r.worker_id, launch_ref: r.request_uid,
+        generation: r.generation, container_id: r.container_id, smux_session: r.smux_session,
+        smux_pane: r.smux_pane, allocation_id: r.allocation_id, plan_digest: r.plan_digest)
+
+fn _checkpoint(profile: SubscriptionProfileV1, t: RemoteCliTargetV1, image_digest: text) -> Result<text, text>:
+    for ref in [t.controller_id, t.host_id, profile.sub_id, t.launch_ref, t.allocation_id,
+            t.container_id, t.smux_session, t.smux_pane]:
+        if ref == "" or ref.byte_len() > 512: return Err("cs-recovery-reference-invalid")
+        for ch in ref.bytes():
+            if ch < 32 or ch == 127: return Err("cs-recovery-reference-invalid")
+    if t.generation <= 0 or not sha256_lower_hex_valid(t.plan_digest) or not sha256_lower_hex_valid(image_digest):
+        return Err("cs-recovery-allocation-invalid")
+    val fields: Dict<text, SdnValue> = {
+        "version": SdnValue.Int(1), "kind": SdnValue.String("cs-selection-checkpoint"),
+        "controllerId": SdnValue.String(t.controller_id), "workerId": SdnValue.String(t.host_id),
+        "accountRef": SdnValue.String(profile.sub_id), "provider": SdnValue.String(subscription_provider_name_v1(profile.provider)),
+        "requestUid": SdnValue.String(t.launch_ref), "allocationId": SdnValue.String(t.allocation_id),
+        "generation": SdnValue.Int(t.generation), "containerId": SdnValue.String(t.container_id),
+        "smuxSession": SdnValue.String(t.smux_session), "smuxPane": SdnValue.String(t.smux_pane),
+        "planDigest": SdnValue.String(t.plan_digest), "imageDigest": SdnValue.String(image_digest)}
+    Ok(sdn_encode_canonical(SdnValue.Dict(fields)))
+
+# Called after CS verifies the account and obtains the checked launch.
+pub fn cs_select_checkpoint_v1(table: RemoteHostSubscriptionTableV1, controller: text, host: text,
+        profile: SubscriptionProfileV1, alloc: CaretSessionAllocationV1, now_ms: i64) -> Result<text, text>:
+    val p = alloc.plan
+    val provider = subscription_provider_name_v1(profile.provider)
+    # codex-manual identifies a Codex container launch. The caller owns verification
+    # of the managed CLI identity. The launch plan conveys no sign-in proof.
+    val cli = if p.provider == "codex-manual": "codex" else: p.provider
+    if (alloc.state != "Running" or p.environment_kind != "container" or p.controller_id != controller or
+            p.worker_id != host or alloc.worker_id != host or alloc.request_uid != p.request_uid or cli != provider or
+            (p.profile_ref != "" and p.profile_ref != profile.sub_id)):
+        return Err("cs-recovery-launch-mismatch")
+    val r = match alloc.receipt:
+        case Some(receipt): receipt
+        case None: return Err("cs-recovery-receipt-required")
+    if (not r.process_started or r.error_code != "" or r.worker_id != host or r.request_uid != alloc.request_uid or
+            r.plan_digest != p.plan_digest or r.image_digest != p.image_digest or r.generation != alloc.generation):
+        return Err("cs-recovery-receipt-mismatch")
+    val target = _target(controller, r)
+    val checkpoint = _checkpoint(profile, target, r.image_digest)?
+    val selected = table.select_signed_in_session(target, profile, now_ms)?
+    Ok(checkpoint)
+
+fn _wire_target(controller: text, host: text, uid: text, fields: Dict<text, SdnValue>) -> RemoteCliTargetV1:
+    RemoteCliTargetV1(controller_id: controller, host_id: host, launch_ref: uid,
+        generation: orchestrator_caret_int_v1(fields, "generation", 0),
+        container_id: orchestrator_caret_str_v1(fields, "containerId"),
+        smux_session: orchestrator_caret_str_v1(fields, "smuxSession"),
+        smux_pane: orchestrator_caret_str_v1(fields, "smuxPane"),
+        allocation_id: orchestrator_caret_str_v1(fields, "allocationId"),
+        plan_digest: orchestrator_caret_str_v1(fields, "planDigest"))
+
+# Resolve a stored checkpoint within the independently selected account and
+# controller scope before using its UID for inspect-uid.
+pub fn cs_recovery_uid_v1(saved: text, controller: text, host: text, profile: SubscriptionProfileV1) -> Result<text, text>:
+    if saved.byte_len() > 16384: return Err("cs-recovery-checkpoint-invalid")
+    val d = orchestrator_caret_parse_dict_v1(saved)?
+    # Reconstruct the expected version and scope from the caller, and every
+    # allocation field from the row. This also rejects missing, extra, or
+    # incorrectly typed fields before the adapter returns a lookup UID.
+    val uid = orchestrator_caret_str_v1(d, "requestUid")
+    if uid == "" or uid.byte_len() > 128: return Err("cs-recovery-checkpoint-invalid")
+    val candidate = _wire_target(controller, host, uid, d)
+    val expected = _checkpoint(profile, candidate, orchestrator_caret_str_v1(d, "imageDigest"))?
+    if expected != saved: return Err("cs-recovery-checkpoint-mismatch")
+    Ok(uid)
+
+# inspect_reply comes from the owner's current controller channel for the UID.
+# Compare a fresh projection with the entire canonical checkpoint before
+# updating the active table. No receipt, profile or controller payload is cached.
+pub fn cs_restore_inspected_v1(table: RemoteHostSubscriptionTableV1, saved: text, controller: text, host: text,
+        profile: SubscriptionProfileV1, inspect_reply: text, now_ms: i64) -> Result<text, text>:
+    # The owner has already used cs_recovery_uid_v1 to perform its lookup.
+    # Equality with the canonical observation below binds every saved field
+    # even when this operation is called directly.
+    if saved.byte_len() > 16384: return Err("cs-recovery-checkpoint-invalid")
+    # An older restore arriving after another account was selected must not
+    # replace that selection.
+    match table.active_remote_subscription(host, profile.provider):
+        case Some(active):
+            if active.sub_id != profile.sub_id: return Err("cs-recovery-active-conflict")
+        case None: pass
+    val d = orchestrator_caret_parse_dict_v1(inspect_reply)?
+    val uid = orchestrator_caret_str_v1(d, "requestUid")
+    if (uid == "" or orchestrator_caret_int_v1(d, "version", 0) != 1 or
+            orchestrator_caret_str_v1(d, "kind") != "orchestrator-caret-reply" or
+            not orchestrator_caret_bool_v1(d, "ok") or orchestrator_caret_str_v1(d, "status") != "Running" or
+            orchestrator_caret_str_v1(d, "workerId") != host):
+        return Err("cs-recovery-inspection-mismatch")
+    val r = orchestrator_caret_parse_dict_v1(orchestrator_caret_str_v1(d, "receiptSdn"))?
+    if not r.contains_key("errorCode"): return Err("cs-recovery-receipt-invalid")
+    match r["errorCode"]:
+        case SdnValue.String(code):
+            if code != "": return Err("cs-recovery-worker-error")
+        case _: return Err("cs-recovery-receipt-invalid")
+    val generation = orchestrator_caret_int_v1(r, "generation", 0)
+    val digest = orchestrator_caret_str_v1(r, "planDigest")
+    if (orchestrator_caret_int_v1(r, "version", 0) != 1 or
+            orchestrator_caret_str_v1(r, "kind") != "caret-worker-receipt-v1" or
+            not orchestrator_caret_bool_v1(r, "processStarted") or orchestrator_caret_str_v1(r, "workerId") != host or
+            orchestrator_caret_str_v1(r, "requestUid") != uid or generation != orchestrator_caret_int_v1(d, "generation", -1) or
+            digest != orchestrator_caret_str_v1(d, "planDigest")):
+        return Err("cs-recovery-receipt-mismatch")
+    val target = _wire_target(controller, host, uid, r)
+    val current = _checkpoint(profile, target, orchestrator_caret_str_v1(r, "imageDigest"))?
+    if current != saved: return Err("cs-recovery-checkpoint-mismatch")
+    table.select_signed_in_session(target, profile, now_ms)
