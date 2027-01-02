@@ -73,10 +73,13 @@ pub struct CaretWorkerReceiptV1:
     worker_id: text
     allocation_id: text
     container_id: text
+    # Image ID the engine reported for the running container, "" when none was
+    # observed. The requested image is the plan's `image_digest`.
     image_digest: text
     workspace_digest: text
     worktree_path: text
     read_only_mount: bool
+    # -1 when the worker does not know the provider's own process.
     provider_pid: i64
     smux_session: text
     smux_pane: text
@@ -769,6 +772,9 @@ pub fn caret_registry_apply_receipt_checked_v1(reg: CaretControllerDispatchRegis
             receipt.plan_digest != alloc.plan.plan_digest):
         return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-receipt-mismatch"))
 
+    # The worker could not prove that the failed launch left nothing running.
+    if receipt.error_code != "" and receipt.process_started:
+        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-cleanup-unconfirmed"))
     if receipt.error_code != "":
         val (workers, reservations) = _caret_release_reservation_if_held_v1(reg, request_uid, alloc.plan)
         val failed_alloc = CaretSessionAllocationV1(
@@ -795,6 +801,8 @@ pub fn caret_registry_apply_receipt_checked_v1(reg: CaretControllerDispatchRegis
         return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-receipt-stale-generation"))
     if alloc.plan.environment_kind == "container" and receipt.container_id == "":
         return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-container-required"))
+    if alloc.plan.environment_kind == "container" and receipt.image_digest != alloc.plan.image_digest:
+        return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-container-image-unconfirmed"))
     if alloc.plan.role == "writer":
         if receipt.read_only_mount:
             return (_caret_mark_alloc_uncertain_v1(reg, request_uid), Err("worker-writer-readonly-forbidden"))

@@ -362,7 +362,7 @@ pub class DevServerApiRouterV1:
                 val wid = _json_str(f, "workload_id", "workloadId", "devhub-api")
                 val digest = _json_str(f, "desired_image_digest", "desiredImageDigest", "sha256:latest")
                 val plan = self.orchestrator.create_plan(project_id, wid, digest)
-                val j = "{" + "\"planId\":\"{_json_esc(plan.plan_id)}\",\"projectId\":\"{_json_esc(plan.project_id)}\",\"workloadId\":\"{_json_esc(plan.workload_id)}\",\"projectGeneration\":{plan.project_generation},\"planSha256\":\"{_json_esc(plan.plan_sha256)}\"" + "}"
+                val j = "{" + "\"planId\":\"{_json_esc(plan.plan_id)}\",\"projectId\":\"{_json_esc(plan.project_id)}\",\"workloadId\":\"{_json_esc(plan.workload_id)}\",\"projectGeneration\":{plan.project_generation},\"planSha256\":\"{_json_esc(plan.plan_sha256)}\",\"execution\":\"simulated\"" + "}"
                 return self._ok_json(j, adm.operation_id, adm.generation)
 
             if req.method == "GET" and segs.len() == 6 and segs[3] == "operations" and segs[5] == "events":

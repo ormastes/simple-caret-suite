@@ -1,0 +1,82 @@
+# @tag:in-development
+# Reason: needs a second host, a native client and the remote-open action; none is provisioned here.
+"""
+## Purpose and audience
+Acceptance of "one command on a client opens a container on ANOTHER host":
+the client sees a marker from the remote pane, closes the session, and the
+server's engine shows the container running and then gone.
+
+## Evidence rule
+This spec never passes without a remote host. Each missing prerequisite is
+reported as BLOCKED and named. A loopback name, or the name of the host that
+runs the spec, is not a remote host. The check reads only the environment and
+local files; it opens no connection.
+
+When every prerequisite is present the examples FAIL until their live steps are
+written, so that a provisioned host cannot turn an empty example green.
+
+## Prerequisites
+- `CARET_REMOTE_OPEN_HOST`: name of the server host
+- `CARET_REMOTE_OPEN_CLIENT`: native client binary, a file on this host
+- `CARET_REMOTE_OPEN_SERVERS`: `servers.sdn` with the pinned server, a file
+- `CARET_REMOTE_OPEN_IMAGE_ID`: image ID on the server, 64 lowercase hex digits
+- the `caret-session` action in the controller gateway
+"""
+# @cover src/app/orchestrator/controller_gateway_v1.spl
+use std.spec.*
+use std.common.build_manager.contracts.builder_digest_valid_v1
+use app.io.mod.{env_get, file_exists, file_read, process_run}
+
+fn _remote_host_problem(host: text, this_host: text) -> text:
+    val name = host.trim().lower()
+    if name == "": return "CARET_REMOTE_OPEN_HOST is unset"
+    val own = this_host.trim().lower()
+    val short_name = name.split(".")[0]
+    if (name == "localhost" or name.starts_with("localhost.") or name.starts_with("127.") or
+            name == "::1" or name == "[::1]" or name == "0.0.0.0" or
+            (own != "" and short_name == own.split(".")[0])):
+        return "CARET_REMOTE_OPEN_HOST names this host: " + name
+    ""
+
+# Every missing prerequisite, or "".
+fn _blocked_reason() -> text:
+    var missing: [text] = []
+    val host_problem = _remote_host_problem(env_get("CARET_REMOTE_OPEN_HOST") ?? "", process_run("uname", ["-n"]).0)
+    if host_problem != "": missing.push(host_problem)
+    for key in ["CARET_REMOTE_OPEN_CLIENT", "CARET_REMOTE_OPEN_SERVERS"]:
+        val path = env_get(key) ?? ""
+        if path == "" or not file_exists(path): missing.push(key + " names no file")
+    if not builder_digest_valid_v1(env_get("CARET_REMOTE_OPEN_IMAGE_ID") ?? ""):
+        missing.push("CARET_REMOTE_OPEN_IMAGE_ID is no image ID")
+    if not file_read("src/app/orchestrator/controller_gateway_v1.spl").contains("\"caret-session\""):
+        missing.push("the controller gateway has no caret-session action")
+    missing.join("; ")
+
+fn _require_live_steps(observations: text):
+    val why = _blocked_reason()
+    if why != "":
+        pending("BLOCKED: " + why)
+    else:
+        fail("every prerequisite is present; the live steps are not written: " + observations)
+
+describe "Caret remote container open":
+    it "opens a container on the remote host and shows its marker in the client pane":
+        _require_live_steps("request UID, worker, container and engine-read image ID match; a fresh nonce returns through the pane")
+
+    it "refuses a second writer, a wrong host key, a wrong architecture and a revoked worker":
+        _require_live_steps("each refusal is observed and starts no container")
+
+    it "closes the container and leaves an unrelated one running":
+        _require_live_steps("the server's engine lists the container before the close and not after it")
+
+describe "Caret remote container open prerequisites":
+    # Setup checks only; pending so that they are no evidence of a remote open.
+    it "takes neither loopback nor this host for a remote host":
+        for local_name in ["", "localhost", "127.0.0.1", "::1", "Client", "client.example"]:
+            if _remote_host_problem(local_name, "client") == "":
+                fail("accepted as a remote host: '" + local_name + "'")
+                return
+        if _remote_host_problem("server.example", "client") != "":
+            fail("refused a remote host name")
+            return
+        pending("BLOCKED: setup check only, no remote host was used")

@@ -42,7 +42,7 @@ Covers all 14 `REQ-SDS-*` requirements end-to-end across `src/app/dev_server/` a
 ```text
 exec captures:
 - policy_ok=true;entropy=true;swa_http=200;sdn=true;json=true
-- inv_rev=1;wiki_rev=2;fail_state=failed;orch=applied;scv=published:writes=1;closed=closed_verified;pass_state=verified
+- inv_rev=1;wiki_rev=2;fail_state=failed;orch=simulated;scv=published:writes=1;closed=closed_verified;pass_state=verified
 - chat=MEMBERSHIP_REVOKED;mtg=MEETING_RECORDING_ACCESS_DENIED;file=SHARE_TICKET_REVOKED_OR_EXPIRED;restore_owners=13;workers=true;spk=service;api=200;cli=true
 ```
 

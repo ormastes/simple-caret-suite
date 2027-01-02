@@ -1,0 +1,214 @@
+# @cover src/app/orchestrator/caret_session_service_v1.spl
+# @cover src/app/orchestrator/caret_container_observe_v1.spl
+# @cover src/app/orchestrator/caret_worker_dispatch_v1.spl
+# A worker receipt reports what the worker OBSERVED. The image the plan asked
+# for stays in the plan; `imageDigest` in the receipt is the image ID the engine
+# gives for the running container, `providerPid` the process it runs, and a plan
+# whose image cannot be confirmed is refused.
+#
+# The engine is a fake `podman` first on PATH, so no container runtime is
+# needed. Files beside it: `image_id` is the local image (absent: no image),
+# `running_image` the image of the started container; `calls` logs each `run`
+# and `rm`. The plan goes through the real worker action.
+use std.spec.{describe, it, expect}
+use std.common.contracts.orchestration.agent_session_v1.decode_agent_session
+use std.common.crypto.sha256.sha256_text
+use std.nogc_async_mut.sosix.{sosix_platform}
+use std.nogc_sync_mut.package_sffi.{set_permissions}
+use std.nogc_sync_mut.sosix.fs_v1.sosix_fs_host_arch
+use std.sosix.process.{sosix_process_exists}
+use std.io_runtime.{getpid}
+use app.io.mod.{env_get, env_set, file_exists, file_read, file_write, dir_create_all, dir_remove_all, process_run}
+use app.llm_caret.cs_container.{cs_container_forget}
+use app.llm_caret.cs_dashboard.{cs_dashboard_new, cs_refresh}
+use app.llm_caret.pane_backend.{pane_cleanup_session}
+use app.orchestrator.local_controller.orchestrator_local_input_command_v1
+use app.orchestrator.caret_session_protocol_v1.{OrchestratorCaretServerInfoV1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1}
+use app.orchestrator.caret_worker_dispatch_v1.{
+    CaretLaunchPlanV1, CaretWorkerReceiptV1, caret_dispatch_registry_new_v1, caret_launch_plan_finalize_v1,
+    caret_launch_plan_encode_v1, caret_worker_receipt_decode_v1, caret_worker_rpc_encode_request_v1,
+    CaretControllerDispatchRegistryV1, CaretSessionAllocationV1, caret_registry_apply_receipt_checked_v1}
+use app.orchestrator.caret_session_service_v1.{
+    caret_service_state_new_v1, _orch_caret_handle_request_state_v1, orchestrator_caret_pod_sdn_for_os_v1}
+
+val WANTED: text = "1234567890abcdef".repeat(4)
+val OTHER: text = "fedcba0987654321".repeat(4)
+val ENGINE_PID: i64 = 43210
+
+val FAKE_PODMAN = ("#!/bin/sh\n" +
+    "d=$(dirname \"$0\")\n" +
+    "case \"$1\" in\n" +
+    "  image)\n" +
+    "    [ -f \"$d/image_id\" ] || exit 125\n" +
+    "    cat \"$d/image_id\" ;;\n" +
+    "  run)\n" +
+    "    printf '%s\\n' \"$*\" >> \"$d/calls\"\n" +
+    "    printf '%s\\n' \"$*\" | sed 's/.*session.instance=\\([^ ]*\\).*/\\1/' > \"$d/instance\"\n" +
+    "    exec sleep 60 ;;\n" +
+    "  container)\n" +
+    "    [ -f \"$d/instance\" ] || exit 1\n" +
+    "    [ \"$2\" = inspect ] || exit 0\n" +
+    "    cid=" + "ab".repeat(32) + "\n" +
+    "    case \"$*\" in\n" +
+    "      *State.Pid*) printf '%s|%s|" + ENGINE_PID.to_text() + "|%s\\n' $cid \"$(cat \"$d/running_image\")\" \"$(cat \"$d/instance\")\" ;;\n" +
+    "      *) printf '%s|%s\\n' $cid \"$(cat \"$d/instance\")\" ;;\n" +
+    "    esac ;;\n" +
+    "  rm)\n" +
+    "    printf '%s\\n' \"$*\" >> \"$d/calls\"\n" +
+    "    rm -f \"$d/instance\" ;;\n" +
+    "esac\n" +
+    "exit 0\n")
+
+struct WorkerRun:
+    receipt: CaretWorkerReceiptV1
+    calls: text
+    manifest_has_image: bool
+    provider_live: bool
+
+fn _plan(uid: text, env_kind: text) -> CaretLaunchPlanV1:
+    val image = if env_kind == "container": "registry.test/agent:moving" else: ""
+    val digest = if env_kind == "container": WANTED else: ""
+    val arch = if env_kind == "container": sosix_fs_host_arch() else: ""
+    caret_launch_plan_finalize_v1(CaretLaunchPlanV1(
+        group_id: "grp", row_index: 0, request_uid: uid, controller_id: "ctrl-a", worker_id: "local",
+        environment_kind: env_kind, image_ref: image, image_digest: digest, image_arch: arch,
+        project_snapshot_digest: sha256_text("snapshot"), revision_ref: "release/1.0.0", patch_digest: "",
+        role: "reviewer", provider: "codex", profile_ref: "", cpu_millis: 500, memory_mib: 512,
+        pty_cols: 80, pty_rows: 24)).unwrap()
+
+# Runs one plan through `worker-exec-plan`. `local_image` "" = not present.
+fn _run(tag: text, env_kind: text, local_image: text, running_image: text) -> WorkerRun:
+    val session = "ctr-rcpt-" + tag + "-" + getpid().to_text()
+    val prev = [env_get("SIMPLE_CONTAINER_SESSION_ROOT") ?? "", env_get("SIMPLE_CS_REPO_ROOT") ?? "",
+        env_get("CS_PANE_BACKEND") ?? "", env_get("PATH") ?? ""]
+    val root = process_run("mktemp", ["-d", "/tmp/ctr-rcpt-XXXXXX"]).0.trim()
+    val bin_dir = root + "/bin"
+    dir_create_all(bin_dir)
+    dir_create_all(root + "/repo")
+    val _w1 = file_write(bin_dir + "/podman", FAKE_PODMAN)
+    val _w2 = file_write(bin_dir + "/codex", "#!/bin/sh\nexec sleep 60\n")
+    val _m1 = set_permissions(bin_dir + "/podman", 0o755)
+    val _m2 = set_permissions(bin_dir + "/codex", 0o755)
+    val _w3 = file_write(bin_dir + "/calls", "")
+    val _w4 = file_write(bin_dir + "/running_image", running_image + "\n")
+    if local_image != "":
+        val _w5 = file_write(bin_dir + "/image_id", local_image + "\n")
+    env_set("SIMPLE_CONTAINER_SESSION_ROOT", root + "/store")
+    env_set("SIMPLE_CS_REPO_ROOT", root + "/repo")
+    env_set("CS_PANE_BACKEND", "smux")
+    env_set("PATH", bin_dir + ":" + prev[3])
+    val init = orchestrator_local_input_command_v1(["local-init", root, "ctrl-a"], None)
+    val state_root = orchestrator_caret_str_v1(orchestrator_caret_parse_dict_v1(init.output).unwrap(), "stateRoot")
+    val info = OrchestratorCaretServerInfoV1(
+        controller_id: "ctrl-a", state_root: state_root, listen_addr: "127.0.0.1:49122", token: "tok",
+        pid: getpid(), session: session, server_name: "local-caret", context_name: "test-ctx")
+    val st = caret_service_state_new_v1("", cs_refresh(cs_dashboard_new(session)), 0,
+        caret_dispatch_registry_new_v1(false), "local", false)
+    val req = caret_worker_rpc_encode_request_v1("tok", "ctrl-a", "worker-exec-plan", "req-" + tag,
+        [caret_launch_plan_encode_v1(_plan("req-" + tag, env_kind)), "1"])
+    val (_next, _stop, reply) = _orch_caret_handle_request_state_v1(info, st, req)
+    val receipt = caret_worker_receipt_decode_v1(
+        orchestrator_caret_str_v1(orchestrator_caret_parse_dict_v1(reply).unwrap(), "receiptSdn")).unwrap()
+    val named = process_run("grep", ["-rqF", WANTED, state_root])
+    val out = WorkerRun(receipt: receipt, calls: file_read(bin_dir + "/calls"), manifest_has_image: named.2 == 0,
+        provider_live: receipt.provider_pid > 1 and sosix_process_exists(receipt.provider_pid))
+    cs_container_forget(session, "a1")
+    pane_cleanup_session(session)
+    env_set("SIMPLE_CONTAINER_SESSION_ROOT", prev[0])
+    env_set("SIMPLE_CS_REPO_ROOT", prev[1])
+    env_set("CS_PANE_BACKEND", prev[2])
+    env_set("PATH", prev[3])
+    val _rm = dir_remove_all(root)
+    out
+
+fn _registry(plan: CaretLaunchPlanV1) -> CaretControllerDispatchRegistryV1:
+    var reg = caret_dispatch_registry_new_v1(false)
+    var allocations = reg.allocations
+    allocations[plan.request_uid] = CaretSessionAllocationV1(
+        request_uid: plan.request_uid, group_id: plan.group_id, worker_id: "local", plan: plan,
+        receipt: None, state: "Dispatching", generation: 1, dirty_worktree: false)
+    reg.allocations = allocations
+    reg
+
+fn _receipt(plan: CaretLaunchPlanV1, image: text, error_code: text, started: bool) -> CaretWorkerReceiptV1:
+    CaretWorkerReceiptV1(
+        request_uid: plan.request_uid, plan_digest: plan.plan_digest, worker_id: "local", allocation_id: "a1",
+        container_id: "cs-x-a1", image_digest: image, workspace_digest: "", worktree_path: "",
+        read_only_mount: true, provider_pid: -1, smux_session: "s", smux_pane: "%1", generation: 1,
+        intent_retained: true, process_started: started, provider_answered: false,
+        provider_state: "unprobed", error_code: error_code)
+
+fn _apply(plan: CaretLaunchPlanV1, receipt: CaretWorkerReceiptV1) -> text:
+    val (reg, res) = caret_registry_apply_receipt_checked_v1(_registry(plan), plan.request_uid, receipt)
+    val code = match res:
+        case Ok(_): "ok"
+        case Err(e): e
+    reg.allocations[plan.request_uid].state + ":" + code
+
+describe "caret worker container receipt":
+    it "reports the image and process the engine gives for the started container":
+        if sosix_platform() == "windows": return
+        val run = _run("ok", "container", WANTED, WANTED)
+        expect(run.receipt.error_code).to_equal("")
+        expect(run.receipt.image_digest).to_equal(WANTED)
+        expect(run.receipt.provider_pid).to_equal(ENGINE_PID)
+        # The confirmed image is launched, not a tag that can move.
+        expect(run.calls).to_contain(" sha256:" + WANTED + " ")
+        expect(run.calls.contains("registry.test/agent:moving")).to_equal(false)
+        expect(run.manifest_has_image).to_equal(true)
+
+    it "refuses an image whose ID is not the planned digest, before any launch":
+        if sosix_platform() == "windows": return
+        val run = _run("other", "container", OTHER, OTHER)
+        expect(run.receipt.error_code).to_equal("container-image-digest-mismatch")
+        expect(run.receipt.image_digest).to_equal("")
+        expect(run.receipt.process_started).to_equal(false)
+        expect(run.calls).to_equal("")
+
+    it "refuses an image the engine does not have, before any launch":
+        if sosix_platform() == "windows": return
+        val run = _run("absent", "container", "", WANTED)
+        expect(run.receipt.error_code).to_equal("container-image-unavailable")
+        expect(run.receipt.image_digest).to_equal("")
+        expect(run.calls).to_equal("")
+
+    it "removes a started container whose image is not the planned one":
+        if sosix_platform() == "windows": return
+        val run = _run("swapped", "container", WANTED, OTHER)
+        expect(run.receipt.error_code).to_equal("container-image-unconfirmed")
+        expect(run.receipt.image_digest).to_equal("")
+        expect(run.receipt.process_started).to_equal(false)
+        expect(run.calls).to_contain("rm --force")
+
+    it "reports the real process of a native launch and no image":
+        if sosix_platform() == "windows": return
+        val run = _run("native", "native", "", "")
+        expect(run.receipt.error_code).to_equal("")
+        expect(run.receipt.image_digest).to_equal("")
+        expect(run.provider_live).to_equal(true)
+
+describe "caret worker container receipt admission":
+    it "runs only a container whose observed image is the planned one":
+        val plan = _plan("req-adm", "container")
+        expect(_apply(plan, _receipt(plan, WANTED, "", true))).to_equal("Running:ok")
+        expect(_apply(plan, _receipt(plan, OTHER, "", true))).to_equal("Uncertain:worker-container-image-unconfirmed")
+        expect(_apply(plan, _receipt(plan, "", "", true))).to_equal("Uncertain:worker-container-image-unconfirmed")
+
+    it "keeps a failed launch uncertain while its process may still run":
+        val plan = _plan("req-left", "container")
+        expect(_apply(plan, _receipt(plan, "", "container-image-unconfirmed", false))).to_equal("Failed:ok")
+        expect(_apply(plan, _receipt(plan, "", "container-image-unconfirmed", true))).to_equal("Uncertain:worker-cleanup-unconfirmed")
+
+fn _manifest_image(launch_args: [text]) -> text:
+    decode_agent_session(orchestrator_caret_pod_sdn_for_os_v1("caret", "a", "codex", "t", "linux",
+        launch_args)).unwrap().template.containers[0].image
+
+describe "caret AgentSession manifest image":
+    it "names the image the launch selects, and none without one":
+        expect(_manifest_image(["codex", "--container", "sha256:" + WANTED])).to_equal("sha256:" + WANTED)
+        expect(_manifest_image(["codex"])).to_equal("none")
+        expect(_manifest_image(["codex", "--container", "host-process"])).to_equal("none")
+
+    it "keeps an image argument one scalar whatever it contains":
+        expect(_manifest_image(["codex", "--container=x\"\n            - name: second"])).to_equal("x\"\n            - name: second")

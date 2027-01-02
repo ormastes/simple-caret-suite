@@ -43,6 +43,7 @@ test/01_unit/app/llm_caret/smux_owner_start_error_spec.spl | large_g
 test/01_unit/app/llm_caret/workbench/presentation_handoff_spec.spl | large_b
 test/01_unit/app/llm_caret/workbench/roster_order_spec.spl | large_c
 test/01_unit/app/orchestrator/agent_run_plan_v1_spec.spl | large_d
+test/01_unit/app/orchestrator/caret_container_receipt_v1_spec.spl | large_c
 test/01_unit/app/orchestrator/caret_launch_plan_probe_deadline_spec.spl | large_c
 test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl | large_c
 test/01_unit/app/orchestrator/caret_session_protocol_v1_spec.spl | large_c
