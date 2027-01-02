@@ -6,6 +6,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import shlex
 import signal
 import struct
 import subprocess
@@ -56,7 +57,7 @@ def receive(fd, required):
                 break
             output += data
             if required in output:
-                return
+                return output
     raise AssertionError((required, output[-500:]))
 
 
@@ -75,11 +76,74 @@ def sessions():
     return subprocess.check_output(base + ["workspaces", "fixture"], timeout=5)
 
 
+def mux(*args):
+    return subprocess.check_output(
+        ["/usr/bin/tmux", "-S", str(socket), "-f", "/dev/null", *args],
+        text=True, timeout=4).strip()
+
+
+def picker():
+    socket.parent.mkdir(mode=0o700, exist_ok=True)
+    mux("new-session", "-d", "-s", "ct01-main")
+    mux("select-pane", "-T", "hidden-test-title")
+    for i in range(9):
+        mux("new-window", "-d", "-t", "=ct01-main:", "sleep 60")
+    prompt = b"q quit"
+    with terminal("pick", "ct01-main") as (fd, pid):
+        page = receive(fd, prompt)
+        assert b"1-9 of 10" in page and b"[current]" in page
+        assert b"hidden-test-title" not in page
+        os.write(fd, b"n\r")
+        assert b"10-10 of 10" in receive(fd, prompt)
+        os.write(fd, b"p\r")
+        assert b"1-9 of 10" in receive(fd, prompt)
+        mux("new-window", "-d", "-t", "=ct01-main:", "sleep 60")
+        os.write(fd, b"r\r")
+        assert b"1-9 of 11" in receive(fd, prompt)
+        os.write(fd, b"q\r")
+        status(pid, 0)
+    with terminal("pick", "ct01-main") as (fd, pid):
+        receive(fd, prompt)
+        os.write(fd, b"n\r")
+        receive(fd, prompt)
+        mux("kill-window", "-t", "=ct01-main:10")
+        mux("new-window", "-d", "-t", "=ct01-main:10", "sleep 60")
+        os.write(fd, b"2\r")
+        receive(fd, b"Selection is stale")
+        status(pid, 3)
+    with terminal("pick", "ct01-main") as (fd, pid):
+        receive(fd, prompt)
+        os.write(fd, b"n\r")
+        receive(fd, prompt)
+        os.write(fd, b"1\r")
+        receive(fd, b"ct01-main")
+        assert mux("display-message", "-p", "-t", "=ct01-main:", "#{window_index}") == "9"
+        os.write(fd, b"\x02d")
+        status(pid, 0)
+    picker_handoff()
+    print("PASS picker paging, refresh, metadata privacy, quit, replacement rejection and PTY selection")
+
+
+def picker_handoff():
+    # The attached fixture accepts text into an isolated file. Any pasted
+    # line after the menu number must be discarded before interactive SSH.
+    sink = root / "pane-input"
+    mux("new-session", "-d", "-s", "pick-test", "cat > " + shlex.quote(str(sink)))
+    with terminal("pick", "pick-test") as (fd, pid):
+        receive(fd, b"q quit")
+        os.write(fd, b"1\rstale-menu-line\r")
+        receive(fd, b"pick-test")
+        os.write(fd, b"attached-line\r")
+        for _ in range(60):
+            if sink.exists() and b"attached-line" in sink.read_bytes():
+                break
+            time.sleep(.05)
+        assert sink.read_text() == "attached-line\n"
+        os.write(fd, b"\x02d")
+        status(pid, 0)
+
+
 def panes():
-    def mux(*args):
-        return subprocess.check_output(
-            ["/usr/bin/tmux", "-S", str(socket), "-f", "/dev/null", *args],
-            text=True, timeout=4).strip()
 
     def command(mode, name, *args, code=0):
         result = subprocess.run(base + [mode, "fixture", name, *args], text=True,
@@ -124,6 +188,9 @@ try:
     # Refuse to create a session if login startup changed the test socket root.
     location = subprocess.check_output(base + ["exec", "fixture", "/usr/bin/printenv", "TMUX_TMPDIR"], timeout=5)
     assert location.strip() == os.fsencode(root)
+    if sys.argv[3:] == ["--picker-only"]:
+        picker()
+        sys.exit(0)
     if sys.argv[3:] == ["--panes-only"]:
         panes()
         sys.exit(0)

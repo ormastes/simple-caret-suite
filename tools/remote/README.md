@@ -345,3 +345,36 @@ selection. It rejected a partial name, a reference from another session
 and the old reference after a pane was closed and replaced. This is the
 hosted terminal CLI. Native smux and graphical pane integration remain
 separate.
+
+### Pick a pane from a terminal
+
+Run `./remote pick lab demo` in a Linux terminal with the workspace
+prerequisites above. The host and exact workspace appear above a numbered
+page of up to nine panes. Each row shows the window and pane numbers,
+dimensions and selection state. The picker omits commands, titles and
+scrollback. It reads a snapshot on entry and when you request a refresh.
+
+Enter a displayed number and press Enter to attach interactively. The
+numbers are local to the current page. Wait for the selected terminal
+before typing into it. Use Ctrl+B then d to detach.
+
+| Key and Enter | Action |
+| --- | --- |
+| n or p | Next or previous page |
+| r | Reload pane identities and return to the first page |
+| q or EOF | Leave without attaching |
+
+The picker rejects malformed listings and lists over 512 panes. Use
+`./remote panes lab demo` for larger sessions. It discards queued terminal
+input before opening the interactive SSH connection and passes the stored
+pane reference to the same host-side membership check as `remote pane`.
+A replacement in the same displayed slot does not inherit the selection.
+Status 3 means the pane could not be selected safely. Refresh or reopen
+the picker. Attachment changes focus for clients sharing that session.
+
+Run `sh tools/remote/smoke.sh ./remote --picker-only` to exercise the
+isolated loopback fixture. Linux x86-64 with OpenSSH 10.2p1 and tmux 3.6
+covered paging over 11 panes, explicit refresh, title exclusion, cancel,
+replacement rejection, exact second-page attachment and detachment. An
+isolated input sink received a line typed after attachment and no extra
+line pasted with the menu selection.
