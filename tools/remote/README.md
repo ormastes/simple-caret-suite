@@ -58,5 +58,49 @@ can leave a private file behind. The smoke test uses a recording SHS
 provider to check staging permissions, exact bytes, argument boundaries,
 nonzero status propagation, cleanup and rejection of a wrong digest.
 
-Set SHS_BIN to an absolute hosted SHS executable to also test a live
-script with the installed runtime in the loopback fixture.
+### Qualify the hosted SHS runtime
+
+Supply SHS_BIN to include a live provider in the loopback smoke. Use
+`--shs-only` to require that provider and skip the recording adapter and
+unrelated command checks. With SIMPLE_PROJECT_ROOT and the compiler set
+up as above, build the runtime in the SDK checkout. The example keeps the
+result in a private directory and does not alter the account's SSH settings.
+
+```sh
+out=$(mktemp -d "$HOME/.caret-shs.XXXXXX")
+(
+    cd "$SIMPLE_PROJECT_ROOT" || exit 1
+    simple native-build --source src/app/shs --entry-closure \
+        --entry src/app/shs/main.spl --output "$out/shs"
+) && SHS_BIN="$out/shs" sh tools/remote/smoke.sh ./remote --shs-only
+```
+
+The live test requests the provider version over the authenticated session
+before uploading either script. It compares complete output from a marker
+and arithmetic expression, then checks a separate nonzero exit status.
+
+#### Linux x86-64 receipt, 2027-01-02 KST
+
+This local run used the SPM source install at
+[15e9fff](https://github.com/ormastes/simple-caret-suite/commit/15e9fff3a07bad2b8157535d3a40592c6e629cbe)
+and a separate native SHS build. Both used the rc.85 compiler with
+[Simple release/1.0.0](https://github.com/ormastes/simple/commit/69a8847290c0c4dccd97c0367067a2ec9939378a).
+The test ran as an unprivileged user with OpenSSH 10.2p1, disposable
+Ed25519 keys, a pinned host key and a localhost-only SSH daemon.
+
+| Check | Observed result |
+| --- | --- |
+| Provider over SSH | `shs 0.2 (SimpleOS Hosted Shell)` |
+| Uploaded script | Exact lines `caret-runtime-check` and `42` from echo and `expr 19 + 23` |
+| Uploaded `exit 31` | Local CLI returned 31 |
+| Substitute provider `/bin/sh` | Version check rejected it before script execution |
+
+Local executable digests use SHA-256.
+
+| Executable | Digest |
+| --- | --- |
+| remote | `25eb2458d6f36c944b151ac9e7528860d735f5de01cf34d1e794237437bc425e` |
+| shs | `25025603687f2d2ca996d43b577ac1d1542a700baaeb80aaa83262169fb24cf7` |
+
+This receipt covers a hosted Linux loopback. Separate-machine SSH, a
+SimpleOS guest and persistent smux attachment remain unqualified.
