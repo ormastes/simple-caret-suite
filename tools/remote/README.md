@@ -378,3 +378,35 @@ covered paging over 11 panes, explicit refresh, title exclusion, cancel,
 replacement rejection, exact second-page attachment and detachment. An
 isolated input sink received a line typed after attachment and no extra
 line pasted with the menu selection.
+
+## Share one X11 window without Caret input
+
+Run `xwininfo -int` locally and select the intended visible window.
+Review its contents and any child controls. In a host terminal run
+`./remote share-window :0 WINDOW_ID` with the displayed decimal ID
+and the current display number. Give the resulting one-use grant privately
+to a trusted viewer. The viewer uses `./remote view lab GRANT`.
+Stop sharing with Ctrl+C. The display share's time and frame limits apply.
+
+This mode requires xwininfo and xprop on the host. It rejects an empty
+ID, the desktop root and windows on a different X screen. A temporary
+property on the selected window distinguishes a replaced target while
+the grant is pending. When a reader connects, the host checks that marker
+and visibility before starting GStreamer with the explicit XID. The
+window grant cannot authorize Caret pointer, motion or key actions.
+
+Use trusted Linux X11 endpoints. The marker is checked at connection
+time. XIDs can be reused and X11 does not isolate other clients on the
+same display. Keep unrelated windows and sensitive content clear of the
+shared area. Occlusion behavior depends on the X server and compositor.
+Close the viewer and issue a fresh grant after an application restart.
+Destroying the shared window can end the provider with a BadWindow error.
+
+Run `sh tools/remote/smoke.sh ./remote --window-only` with the SSH and
+Xvfb prerequisites. Linux x86-64 loopback tests with GStreamer 1.28.2
+showed the selected 200×120 red window on the viewer. The private host
+desktop was 320×200 and green. A blue overlapping window produced black
+occluded pixels in this fixture. Input requests were refused, loss of
+the pending identity marker produced zero bytes and destroying the
+selected window closed the stream. This does not qualify a physical
+desktop or promise obscured-pixel privacy on another X server.

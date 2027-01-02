@@ -65,21 +65,44 @@ fn valid_display(display: text) -> bool:
         i = i + 1
     return true
 
-# One local X11 display, one viewer. The shell opens the FIFO before
-# starting GStreamer, so no frame is captured until SSH connects a reader.
-fn share_display(display: text) -> i64:
+# Bind a view-only offer to a visible non-root X11 window before disclosing
+# the grant. The private marker detects XID reuse while awaiting the viewer.
+fn window_admission() -> text:
+    return "export LC_ALL=C; " +
+        "root=$(xwininfo -root -int | awk '/^xwininfo: Window id:/ {{print $4; exit}}'); " +
+        "test -n \"$root\"; test \"$root\" != \"$3\" || exit 2; " +
+        "screen=$(xwininfo -int -id \"$3\" -children | awk '/^  Root window id:/ {{print $4; exit}}'); " +
+        "test \"$screen\" = \"$root\" || exit 2; " +
+        "xwininfo -int -id \"$3\" -stats | grep -Eq '^ *Map State: IsViewable$'; " +
+        "marker=$(od -An -N16 -tx1 /dev/urandom | tr -d ' '); test -n \"$marker\"; " +
+        "xprop -id \"$3\" -f _CARET_SHARE_TARGET 8s -set _CARET_SHARE_TARGET \"$marker\"; " +
+        "scope=window"
+
+# Open the FIFO before starting capture or rechecking a pending window.
+# Window offers never store a display identifier in the grant control field.
+fn share_display(display: text, window: text) -> i64:
     if not valid_display(display):
         return usage()
-    val capture = "exec /usr/bin/gst-launch-1.0 -q ximagesrc use-damage=false show-pointer=false num-buffers=300 " +
+    var admission = "scope=$DISPLAY"
+    var recheck = ""
+    var source = "ximagesrc"
+    if window != "":
+        admission = window_admission()
+        recheck = "xprop -id \"$2\" _CARET_SHARE_TARGET | grep -Fxq \"_CARET_SHARE_TARGET(STRING) = \\\"$3\\\"\"; " +
+            "xwininfo -int -id \"$2\" -stats | grep -Eq '^ *Map State: IsViewable$'; "
+        source = "ximagesrc xid=" + window
+    val capture = "set -eu; exec >\"$1\"; " + recheck +
+        "exec /usr/bin/gst-launch-1.0 -q " + source + " use-damage=false show-pointer=false num-buffers=300 " +
         "! video/x-raw,framerate=5/1 ! queue leaky=downstream max-size-buffers=2 " +
-        "! videoconvert ! jpegenc quality=78 ! multipartmux ! fdsink fd=1 > \"$1\""
-    val offer = "set -eu; umask 077; test \"$DISPLAY\" = \"$1\" || exit 2; " +
+        "! videoconvert ! jpegenc quality=78 ! multipartmux ! fdsink fd=1"
+    val offer = "set -eu; umask 077; test \"$DISPLAY\" = \"$1\" || exit 2; marker=none; " +
         "d=$(mktemp -d \"$HOME/.caret-view.XXXXXXXXXXXX\"); " +
-        "trap 'unlink \"$d/display\" 2>/dev/null || :; unlink \"$d/frames\" 2>/dev/null || :; rmdir \"$d/used\" 2>/dev/null || :; rmdir \"$d\"' EXIT; " +
-        "trap 'exit 125' HUP INT TERM; mkfifo \"$d/frames\"; echo \"$DISPLAY\" > \"$d/display\"; " +
+        "trap 'if test -n \"$3\" && xprop -id \"$3\" _CARET_SHARE_TARGET 2>/dev/null | grep -Fq \"$marker\"; then xprop -id \"$3\" -remove _CARET_SHARE_TARGET || :; fi; " +
+        "unlink \"$d/display\" 2>/dev/null || :; unlink \"$d/frames\" 2>/dev/null || :; rmdir \"$d/used\" 2>/dev/null || :; rmdir \"$d\"' EXIT; " +
+        "trap 'exit 125' HUP INT TERM; " + admission + "; mkfifo \"$d/frames\"; echo \"$scope\" > \"$d/display\"; " +
         "basename \"$d\" | cut -d. -f3; " +
-        "/usr/bin/timeout --foreground -k 2 90 /bin/sh -c \"$2\" capture \"$d/frames\""
-    return rt_process_run_inherit("/bin/sh", ["-c", offer, "share", display, capture])
+        "/usr/bin/timeout --foreground -k 2 90 /bin/sh -c \"$2\" capture \"$d/frames\" \"$3\" \"$marker\""
+    return rt_process_run_inherit("/bin/sh", ["-c", offer, "share", display, capture, window])
 
 fn valid_grant(grant: text) -> bool:
     return grant.len() == 12 and valid_alias(grant) and not grant.contains(".") and not grant.contains("-") and not grant.contains("_")
@@ -467,6 +490,7 @@ fn usage() -> i64:
     print "remote grant-key :DISPLAY_NUMBER VIEW_GRANT WINDOW_ID Left|Right|Up|Down"
     print "remote [--config /trusted/ssh_config] key HOST KEY_GRANT"
     print "remote share :DISPLAY_NUMBER"
+    print "remote share-window :DISPLAY_NUMBER WINDOW_ID"
     print "remote [--config /trusted/ssh_config] view HOST GRANT"
     return 2
 
@@ -481,7 +505,11 @@ fn main() -> i64:
     if args.len() == 7 and args[1] == "grant-pointer" and args[4] == "drag":
         return grant_input(args[2], args[3], args[4], args[5], args[6])
     if args.len() == 3 and args[1] == "share":
-        return share_display(args[2])
+        return share_display(args[2], "")
+    if args.len() == 4 and args[1] == "share-window":
+        if not valid_window(args[3]):
+            return usage()
+        return share_display(args[2], args[3])
     # Match Caret workbench host_setup_build_ssh_argv_v1 trust policy.
     var argv: [text] = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=none"]
     var pos = 1
