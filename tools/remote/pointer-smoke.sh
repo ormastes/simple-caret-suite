@@ -3,7 +3,7 @@
 # attempted outside the private host display selected by xvfb-run.
 set -eu
 export screen='-screen 0 320x200x24 -nolisten tcp -noreset'
-xvfb-run -a -s "$screen" sh -s -- "$1" "$2" <<'HOST'
+xvfb-run -a -s "$screen" sh -s -- "$1" "$2" "$3" <<'HOST'
 set -eu
 remote=$1 d=$2
 share= viewer= action= events=
@@ -22,7 +22,7 @@ token() {
 }
 issue() {
     : > "$d/input"
-    timeout -k 2 15 "$remote" grant-pointer "$DISPLAY" "$view" "$1" > "$d/input" &
+    timeout -k 2 15 "$remote" grant-pointer "$DISPLAY" "$view" "$@" > "$d/input" &
     action=$!
     grant=$(token "$d/input")
     test "$grant" != "$view"
@@ -53,6 +53,68 @@ for i in $(seq 1 60); do
     if [ -d "$HOME/.caret-view.$view/used" ]; then break; fi
     sleep .05
 done
+if [ "$3" = --drag-only ]; then
+    # The start is chosen at the display. Invalid grants must not press.
+    if "$remote" grant-pointer "$DISPLAY" "$view" drag 320 20; then exit 1; fi
+    issue drag 33 44
+    rc=0
+    timeout 2 "$remote" grant-pointer "$DISPLAY" "$view" click > "$d/extra" || rc=$?
+    test "$rc" -eq 3
+    test ! -s "$d/extra"
+    point "$grant" 88 71
+    wait "$action"
+    action=
+    at 88 71
+    grep -A3 ButtonPress "$d/events" | grep -Fq 'root:(33,44)'
+    grep -A3 ButtonRelease "$d/events" | grep -Fq 'root:(88,71)'
+    refuse "$grant" 50 60
+
+    issue drag 50 60
+    kill -TERM "-$action"
+    wait "$action" || :
+    action=
+    refuse "$grant" 75 80
+    test "$(grep -c ButtonPress "$d/events")" -eq 1
+
+    # Widen the race deterministically *after* a real XTest press. End the
+    # authenticated viewer before the host can move to the destination.
+    export REAL_XDO=$(command -v xdotool) DRAG_FIXTURE=$d
+    mkdir "$d/probe"
+    cat > "$d/probe/xdotool" <<'WRAPPER'
+#!/bin/sh
+set -eu
+if [ "$1" = mousedown ]; then
+    "$REAL_XDO" "$@"
+    echo pressed > "$DRAG_FIXTURE/pressed"
+    for i in $(seq 1 60); do
+        if [ -e "$DRAG_FIXTURE/disconnected" ]; then exit 0; fi
+        sleep .05
+    done
+    exit 1
+fi
+exec "$REAL_XDO" "$@"
+WRAPPER
+    chmod 700 "$d/probe/xdotool"
+    export PATH="$d/probe:$PATH"
+    issue drag 45 55
+    point "$grant" 91 75 &
+    sender=$!
+    test "$(token "$d/pressed")" = pressed
+    kill "$viewer"
+    wait "$viewer" || :
+    viewer=
+    wait "$share" || :
+    share=
+    touch "$d/disconnected"
+    if wait "$sender"; then exit 1; fi
+    if wait "$action"; then exit 1; fi
+    action=
+    at 45 55
+    test "$(grep -c ButtonPress "$d/events")" -eq 2
+    test "$(grep -c ButtonRelease "$d/events")" -eq 2
+    echo 'PASS host-bound drag, revocation and local release after viewer loss'
+    exit 0
+fi
 refuse "$view" 30 40
 issue move
 point "$grant" 30 40

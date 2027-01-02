@@ -105,13 +105,22 @@ fn view_display(argv: [text], grant: text) -> i64:
 
 # The person at the display selects the only action the grant can perform.
 # This separate channel never changes what the one-way viewer accepts.
-fn grant_pointer(display: text, view: text, action: text) -> i64:
+fn grant_pointer(display: text, view: text, action: text, sx: text, sy: text) -> i64:
     if not valid_display(display) or not valid_grant(view):
         return usage()
-    if action != "move" and action != "click":
+    if action == "drag":
+        if not pixel(sx) or not pixel(sy):
+            return usage()
+    elif action != "move" and action != "click":
         return usage()
     val active = "test -d \"$v/used\" && test -p \"$v/frames\" && test \"$(cat \"$v/display\")\" = \"$DISPLAY\" || exit 3; " +
         "busy=0; flock -n -E 75 9 9<\"$v/display\" || busy=$?; test \"$busy\" = 75 || exit 3; "
+    # No user-controlled duration or open-ended mouse-down. The release
+    # guard is installed locally before pressing. A lost viewer skips the
+    # destination move, and the subshell still releases on its exit.
+    val drag = "(trap '' HUP INT TERM PIPE; xdotool mousemove \"$5\" \"$6\"; " +
+        "trap 'xdotool mouseup 1' EXIT; xdotool mousedown 1; " + active +
+        "xdotool mousemove \"$x\" \"$y\"; xdotool mouseup 1; trap - EXIT)"
     val dispatch = "set -eu; d=$1; v=$2; size=$3; action=$4; " +
         "IFS= read -r -n 16 request < \"$d/request\"; exec 6>\"$d/reply\"; " +
         "echo pending >&6; " +
@@ -119,16 +128,21 @@ fn grant_pointer(display: text, view: text, action: text) -> i64:
         "read -r w h <<< \"$size\"; read -r x y extra <<< \"$request\"; " +
         "[[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ && -z $extra ]]; " +
         "(( 10#$x < w && 10#$y < h )); " + active +
+        "if test \"$action\" = drag; then " + drag + "; " +
         # Let an already accepted click finish its release on terminal hangup.
-        "if test \"$action\" = click; then (trap '' HUP INT TERM; xdotool mousemove \"$x\" \"$y\" click 1); " +
+        "elif test \"$action\" = click; then (trap '' HUP INT TERM; xdotool mousemove \"$x\" \"$y\" click 1); " +
         "else xdotool mousemove \"$x\" \"$y\"; fi; echo applied >&6"
     val host = "set -eu; umask 077; test \"$DISPLAY\" = \"$1\"; v=\"$HOME/.caret-view.$2\"; " + active +
-        "size=$(xdotool getdisplaygeometry); d=$(mktemp -d \"$HOME/.caret-point.XXXXXXXXXXXX\"); " +
+        # Serialize pending and executing grants for this view. Directory
+        # locking does not consume frames or interfere with the viewer lock.
+        "exec 7<\"$v\"; flock -n 7 || exit 3; size=$(xdotool getdisplaygeometry); " +
+        "if test \"$3\" = drag; then read -r w h <<< \"$size\"; (( 10#$5 < w && 10#$6 < h )); fi; " +
+        "d=$(mktemp -d \"$HOME/.caret-point.XXXXXXXXXXXX\"); " +
         "trap 'unlink \"$d/request\" 2>/dev/null || :; unlink \"$d/reply\" 2>/dev/null || :; rmdir \"$d/used\" 2>/dev/null || :; rmdir \"$d\"' EXIT; " +
         "trap 'exit 125' HUP INT TERM; mkfifo \"$d/request\" \"$d/reply\"; " +
         "basename \"$d\" | cut -d. -f3; " +
-        "/usr/bin/timeout --foreground -k 2 30 /bin/bash -c \"$4\" pointer \"$d\" \"$v\" \"$size\" \"$3\""
-    return rt_process_run_inherit("/bin/bash", ["-c", host, "grant", display, view, action, dispatch])
+        "/usr/bin/timeout --foreground -k 2 30 /bin/bash -c \"$4\" pointer \"$d\" \"$v\" \"$size\" \"$3\" \"$5\" \"$6\""
+    return rt_process_run_inherit("/bin/bash", ["-c", host, "grant", display, view, action, dispatch, sx, sy])
 
 fn pixel(value: text) -> bool:
     if value.len() == 0 or value.len() > 5 or (value.len() > 1 and value.starts_with("0")):
@@ -206,6 +220,7 @@ fn usage() -> i64:
     print "remote [--config /trusted/ssh_config] workspaces HOST"
     print "remote [--config /trusted/ssh_config] reconnect HOST NAME"
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT move|click"
+    print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT drag START_X START_Y"
     print "remote [--config /trusted/ssh_config] point HOST POINTER_GRANT X Y"
     print "remote share :DISPLAY_NUMBER"
     print "remote [--config /trusted/ssh_config] view HOST GRANT"
@@ -214,7 +229,9 @@ fn usage() -> i64:
 fn main() -> i64:
     val args = rt_get_args() ?? []
     if args.len() == 5 and args[1] == "grant-pointer":
-        return grant_pointer(args[2], args[3], args[4])
+        return grant_pointer(args[2], args[3], args[4], "", "")
+    if args.len() == 7 and args[1] == "grant-pointer" and args[4] == "drag":
+        return grant_pointer(args[2], args[3], args[4], args[5], args[6])
     if args.len() == 3 and args[1] == "share":
         return share_display(args[2])
     # Match Caret workbench host_setup_build_ssh_argv_v1 trust policy.
