@@ -132,12 +132,56 @@ fn key_dispatch(active: text) -> text:
         "(trap '' HUP INT TERM PIPE; xdotool key --window \"$5\" \"$6\"); " +
         "echo applied >&6; exit 0"
 
+# A separate FIFO pair carries positions and acknowledgements. No action
+# selectors traverse this channel. Revalidate the live reader on every move.
+fn motion_dispatch(active: text) -> text:
+    return "exec 5<\"$d/request\" 6>\"$d/reply\"; echo \"$5\" >&6; " +
+        "read -r w h <<< \"$size\"; " +
+        "for ((i=1; i<=$5; i++)); do " +
+        "IFS= read -r -t 6 -n 16 line <&5 || exit 0; " +
+        "read -r x y extra <<< \"$line\"; " +
+        "[[ $line = \"$x $y\" && $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ && -z $extra ]]; " +
+        "[[ $x != ??????* && $y != ??????* && $x != 0?* && $y != 0?* ]]; " +
+        "(( 10#$x < w && 10#$y < h )); " +
+        "if ((i > 1)); then sleep 0.1; fi; " +
+        "test \"$size\" = \"$(xdotool getdisplaygeometry)\"; " + active +
+        "xdotool mousemove \"$((10#$x))\" \"$((10#$y))\"; echo \"$i\" >&6; " +
+        "done; exit 0"
+
+fn motion_client(base: [text], host: text, grant: text) -> i64:
+    if not valid_grant(grant):
+        return usage()
+    # One in-flight request. Stop on timeout, EOF or an out-of-order reply.
+    val relay = "set -eu; d=\"$HOME/.caret-motion.$1\"; " +
+        "test -p \"$d/request\" && test -p \"$d/reply\" || exit 3; mkdir \"$d/used\"; " +
+        "exec 5>\"$d/request\" 6<\"$d/reply\"; read -r -t 2 limit <&6; " +
+        "[[ $limit =~ ^[0-9]+$ ]] && (( limit > 0 && limit <= 60 )) || exit 3; " +
+        "echo \"ready $limit\"; for ((i=1; i<=limit; i++)); do " +
+        "rc=0; IFS= read -r -t 5 -n 16 line || rc=$?; " +
+        "if test \"$rc\" = 1 && test -z \"$line\"; then exit 0; fi; test \"$rc\" = 0; " +
+        "[[ $line =~ ^[0-9]+[[:space:]][0-9]+$ ]]; " +
+        "printf '%s\\n' \"$line\" >&5; read -r -t 2 ack <&6; test \"$ack\" = \"$i\"; " +
+        "echo \"moved $i\"; done"
+    var cmd: [text] = ["-T", "-x", "-e", "none", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2"]
+    for item in base:
+        cmd.push(item)
+    cmd.push("--")
+    cmd.push(host)
+    cmd.push("timeout 32 bash -c")
+    cmd.push(shell_word(relay))
+    cmd.push("motion")
+    cmd.push(shell_word(grant))
+    return rt_process_run_inherit("/usr/bin/ssh", cmd)
+
 # The person at the display selects the only action the grant can perform.
 # This separate channel never changes what the one-way viewer accepts.
 fn grant_input(display: text, view: text, action: text, sx: text, sy: text) -> i64:
     if not valid_display(display) or not valid_grant(view):
         return usage()
-    if action == "key":
+    if action == "motion":
+        if not pixel(sx) or sx == "0" or (int(sx) ?? 0) > 60:
+            return usage()
+    elif action == "key":
         if not valid_window(sx) or not navigation_key(sy) or isatty(0) != 1 or isatty(1) != 1:
             return usage()
     elif action == "drag":
@@ -153,7 +197,8 @@ fn grant_input(display: text, view: text, action: text, sx: text, sy: text) -> i
     val drag = "(trap '' HUP INT TERM PIPE; xdotool mousemove \"$5\" \"$6\"; " +
         "trap 'xdotool mouseup 1' EXIT; xdotool mousedown 1; " + active +
         "xdotool mousemove \"$x\" \"$y\"; xdotool mouseup 1; trap - EXIT)"
-    val dispatch = "set -eu; d=$1; v=$2; size=$3; action=$4; " +
+    val setup = "set -eu; d=$1; v=$2; size=$3; action=$4; "
+    val single = setup +
         "IFS= read -r -n 16 request < \"$d/request\"; exec 6>\"$d/reply\"; " +
         "echo pending >&6; " +
         "test \"$size\" = \"$(xdotool getdisplaygeometry)\"; " +
@@ -165,12 +210,13 @@ fn grant_input(display: text, view: text, action: text, sx: text, sy: text) -> i
         # Let an already accepted click finish its release on terminal hangup.
         "elif test \"$action\" = click; then (trap '' HUP INT TERM; xdotool mousemove \"$x\" \"$y\" click 1); " +
         "else xdotool mousemove \"$x\" \"$y\"; fi; echo applied >&6"
+    val dispatch = if action == "motion": setup + motion_dispatch(active) else: single
     val host = "set -eu; umask 077; test \"$DISPLAY\" = \"$1\"; v=\"$HOME/.caret-view.$2\"; " + active +
         # Serialize pending and executing grants for this view. Directory
         # locking does not consume frames or interfere with the viewer lock.
         "exec 7<\"$v\"; flock -n 7 || exit 3; size=$(xdotool getdisplaygeometry); " +
         "if test \"$3\" = drag; then read -r w h <<< \"$size\"; (( 10#$5 < w && 10#$6 < h )); fi; " +
-        "channel=point; marker=none; " +
+        "channel=point; marker=none; if test \"$3\" = motion; then channel=motion; fi; " +
         "if test \"$3\" = key; then channel=key; export LC_ALL=C; " +
         "root=$(xwininfo -root -int | grep -m1 'Window id:' | tr -s ' ' | cut -d' ' -f4); " +
         "test -n \"$root\"; test \"$5\" != \"$root\"; " +
@@ -267,6 +313,8 @@ fn usage() -> i64:
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT move|click"
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT drag START_X START_Y"
     print "remote [--config /trusted/ssh_config] point HOST POINTER_GRANT X Y"
+    print "remote grant-motion :DISPLAY_NUMBER VIEW_GRANT MAX_MOVES"
+    print "remote [--config /trusted/ssh_config] motion HOST MOTION_GRANT"
     print "remote grant-key :DISPLAY_NUMBER VIEW_GRANT WINDOW_ID Left|Right|Up|Down"
     print "remote [--config /trusted/ssh_config] key HOST KEY_GRANT"
     print "remote share :DISPLAY_NUMBER"
@@ -275,6 +323,8 @@ fn usage() -> i64:
 
 fn main() -> i64:
     val args = rt_get_args() ?? []
+    if args.len() == 5 and args[1] == "grant-motion":
+        return grant_input(args[2], args[3], "motion", args[4], "")
     if args.len() == 6 and args[1] == "grant-key":
         return grant_input(args[2], args[3], "key", args[4], args[5])
     if args.len() == 5 and args[1] == "grant-pointer":
@@ -298,6 +348,8 @@ fn main() -> i64:
     val host = args[pos + 1]
     if not valid_alias(host):
         return usage()
+    if mode == "motion" and args.len() == pos + 3:
+        return motion_client(argv, host, args[pos + 2])
     if mode == "point" and args.len() == pos + 5:
         return request_input(argv, host, args[pos + 2], args[pos + 3], args[pos + 4], "point")
     if mode == "key" and args.len() == pos + 3:

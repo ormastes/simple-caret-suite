@@ -275,3 +275,34 @@ displays and an xev test window. Linux x86-64 loopback tests observed
 one directed synthetic Right press and release and rejected a wrong
 confirmation, changed target marker, repeated request and loss of the
 viewer during confirmation. No physical desktop was used.
+
+### A bounded pointer movement stream
+
+With a viewer already connected, run `./remote grant-motion :0 VIEW_GRANT 12`
+from a terminal on the host display. The count is a limit from 1 to 60.
+Share the resulting motion grant privately. This permits one SSH connection
+to move the pointer on that entire display. Hover can activate controls.
+Do not use the pointer or hold buttons locally while someone is moving it.
+
+On the controller run `./remote motion lab MOTION_GRANT`. After `ready 12`,
+enter absolute host pixels as one `X Y` pair per line, for example `40 35`.
+Use one space and unsigned decimal coordinates without leading zeroes.
+Read `moved 1` before submitting the next position. Submit only positions
+on this channel. The command forwards its standard input to the trusted
+host. It does not sample the controller's pointer, send button events,
+interpret keystrokes or scale coordinates.
+
+Press Ctrl+C at the host grant terminal to revoke. The controller can
+close stdin to finish early. No second client or retry may reuse the grant.
+The host validates the display geometry, bounds and viewer lock before
+each move. Dispatches are spaced at least 100 ms apart. The stream ends
+at the count limit, after five seconds without a new line, or when the
+30-second grant expires. An in-flight move may finish before a disconnect
+is detected. An error before acknowledgement leaves the position uncertain.
+
+Run `sh tools/remote/smoke.sh ./remote --motion-only` with the pointer
+fixture dependencies. Private Xvfb displays over Linux loopback SSH
+verified movement and acknowledgements, rate limiting, exclusivity,
+coordinate rejection, inactivity, host cancellation, controller EOF and
+loss of the viewer. The fixture observed no button presses. Physical
+desktop, WAN responsiveness and smux integration remain unqualified.
