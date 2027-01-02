@@ -14,6 +14,19 @@ use std.common.contracts.provider_cli.subscription_profile_v1.{
     subscription_env_plan_v1
 }
 
+# Stable references from an accepted worker allocation. Multiple CLI panes can
+# share one smux session. Generation distinguishes a recreated allocation.
+pub struct RemoteCliTargetV1:
+    host_id: text
+    launch_ref: text
+    generation: i64
+    container_id: text
+    smux_session: text
+    smux_pane: text
+    controller_id: text = ""
+    allocation_id: text = ""
+    plan_digest: text = ""
+
 pub struct RemoteSubscriptionBindingV1:
     host_id: text
     provider: ProviderCliProviderV1
@@ -22,6 +35,7 @@ pub struct RemoteSubscriptionBindingV1:
     remote_smux_session: text
     is_active: bool
     registered_at_ms: i64
+    launch_target: RemoteCliTargetV1? = None
 
 fn _is_valid_host_id(host_id: text) -> bool:
     if host_id.byte_len() < 1 or host_id.byte_len() > 128 or host_id.starts_with("-"):
@@ -188,6 +202,41 @@ pub class RemoteHostSubscriptionTableV1:
                 return Some(b)
         None
 
+    # Called by the server after it has matched the approved account to its
+    # launch. Return only the session reference needed for routing the CLI.
+    me select_signed_in_session(
+        target: RemoteCliTargetV1, profile: SubscriptionProfileV1, now_ms: i64
+    ) -> Result<text, text>:
+        if (not _is_valid_host_id(target.host_id) or not _is_valid_host_id(target.launch_ref) or
+                target.container_id == "" or target.generation <= 0 or now_ms < 0):
+            return Err("remote-sub-invalid-route")
+        if not _is_valid_smux_session(target.smux_session) or not _is_valid_smux_session(target.smux_pane):
+            return Err("remote-smux-invalid-session")
+        val idx = self._find_binding_index(target.host_id, profile.provider, profile.sub_id)
+        if idx >= 0:
+            match self.bindings[idx].launch_target:
+                case Some(previous):
+                    if (previous.launch_ref != target.launch_ref or previous.generation != target.generation or
+                            previous.container_id != target.container_id or previous.smux_session != target.smux_session or
+                            previous.smux_pane != target.smux_pane or previous.controller_id != target.controller_id or
+                            previous.allocation_id != target.allocation_id or previous.plan_digest != target.plan_digest):
+                        return Err("remote-sub-launch-mismatch")
+                case None: return Err("remote-sub-launch-unbound")
+            val selected = self.switch_remote_subscription(target.host_id, profile.provider, profile.sub_id)?
+            return Ok(target.launch_ref)
+        for binding in self.bindings:
+            if binding.host_id == target.host_id:
+                match binding.launch_target:
+                    case Some(other):
+                        if (other.launch_ref == target.launch_ref or
+                                (other.smux_session == target.smux_session and other.smux_pane == target.smux_pane)):
+                            return Err("remote-sub-session-in-use")
+                    case None: pass
+        var added = self.register_remote_subscription(target.host_id, profile, target.smux_session, true, now_ms)?
+        added.launch_target = Some(target)
+        self.bindings[self.bindings.len() - 1] = added
+        Ok(target.launch_ref)
+
     fn list_remote_subscriptions(
         self,
         host_id: text,
@@ -204,4 +253,4 @@ pub class RemoteHostSubscriptionTableV1:
                             out.push(b)
         out
 
-export RemoteSubscriptionBindingV1, RemoteHostSubscriptionTableV1, remote_smux_env_command_v1
+export RemoteCliTargetV1, RemoteSubscriptionBindingV1, RemoteHostSubscriptionTableV1, remote_smux_env_command_v1
