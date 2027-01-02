@@ -269,11 +269,51 @@ fn request_input(base: [text], host: text, grant: text, x: text, y: text, channe
 # reconnect are separate operations. No keystrokes are cached or replayed.
 extern fn isatty(fd: i32) -> i32
 
-fn workspace(base: [text], host: text, mode: text, name: text) -> i64:
-    val interactive = mode != "workspaces"
-    if interactive:
+# A reference contains only server PID, creation time, session, window
+# and pane IDs. No pane titles, shell commands or history are captured.
+fn pane_ref_valid(value: text) -> bool:
+    val parts = value.split(".")
+    if parts.len() != 5:
+        return false
+    for part in parts:
+        if part.len() > 18 or part.len() == 0:
+            return false
+        var i = 0
+        while i < part.byte_len():
+            val b = part.byte_at(i) as i64
+            if b < 48 or b > 57:
+                return false
+            i = i + 1
+    return true
+
+fn pane_command(mode: text, name: text, item: text) -> text:
+    val identity = "#{{pid}}.#{{session_created}}.#{{session_id}}.#{{window_id}}.#{{pane_id}}"
+    val layout = identity + " window=#{{window_index}} pane=#{{pane_index}} active_window=#{{window_active}} active_pane=#{{pane_active}} size=#{{pane_width}}x#{{pane_height}}"
+    val mux = "/usr/bin/tmux -L caret-remote -f /dev/null"
+    val target = shell_word("=" + name + ":")
+    if mode == "panes":
+        return "exec " + mux + " list-panes -s -t " + target + " -F " + shell_word(layout)
+    if mode == "split":
+        val direction = if item == "right": "-h" else: "-v"
+        return "exec " + mux + " split-window -d -P " + direction + " -t " + target + " -F " + shell_word(layout)
+    # tmux can resolve a global %pane even under another named session.
+    # Check exact membership on the host immediately before attaching.
+    val fields = item.split(".")
+    val selected = "=" + name + ":@" + fields[3] + ".%" + fields[4]
+    val probe = mux + " list-panes -s -t " + target + " -F " + shell_word(identity)
+    return "set -e; rows=$(" + probe + "); printf '%s\\n' \"$rows\" | tr -d '$@%' | grep -Fxq -- " +
+        shell_word(item) + " || exit 3; exec " + mux + " attach-session -t " + shell_word(selected)
+
+fn workspace(base: [text], host: text, mode: text, name: text, item: text) -> i64:
+    val interactive = mode == "workspace" or mode == "reconnect" or mode == "pane"
+    if mode != "workspaces":
         if name.len() > 48 or not valid_alias(name) or name.contains("."):
             return usage()
+    if mode == "pane" and not pane_ref_valid(item):
+        return usage()
+    if mode == "split" and item != "right" and item != "below":
+        return usage()
+    if interactive:
         if isatty(0) != 1 or isatty(1) != 1:
             print "An interactive terminal is required"
             return 2
@@ -287,7 +327,17 @@ fn workspace(base: [text], host: text, mode: text, name: text) -> i64:
         cmd.push("-n")
     cmd.push("--")
     cmd.push(host)
-    cmd.push("exec /usr/bin/tmux -L caret-remote -f /dev/null")
+    if mode == "panes" or mode == "pane" or mode == "split":
+        val operation = pane_command(mode, name, item)
+        if mode == "pane":
+            cmd.push(operation)
+        else:
+            # Remove tmux's shell metacharacter prefixes in displayed IDs.
+            val render = "set -e; rows=$(" + operation + "); printf '%s\\n' \"$rows\" | tr -d '$@%'"
+            cmd.push("sh -c")
+            cmd.push(shell_word(render))
+    else:
+        cmd.push("exec /usr/bin/tmux -L caret-remote -f /dev/null")
     if mode == "workspace":
         cmd.push("new-session -s")
         cmd.push(shell_word(name))
@@ -295,7 +345,7 @@ fn workspace(base: [text], host: text, mode: text, name: text) -> i64:
         # '=' forces exact targeting. Never fall back to prefix matching.
         cmd.push("attach-session -t")
         cmd.push(shell_word("=" + name))
-    else:
+    elif mode == "workspaces":
         cmd.push("list-sessions")
     val status = rt_process_run_inherit("/usr/bin/ssh", cmd)
     if status == 255 or status < 0:
@@ -310,6 +360,9 @@ fn usage() -> i64:
     print "remote [--config /trusted/ssh_config] workspace HOST NAME"
     print "remote [--config /trusted/ssh_config] workspaces HOST"
     print "remote [--config /trusted/ssh_config] reconnect HOST NAME"
+    print "remote [--config /trusted/ssh_config] panes HOST NAME"
+    print "remote [--config /trusted/ssh_config] split HOST NAME right|below"
+    print "remote [--config /trusted/ssh_config] pane HOST NAME PANE_REF"
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT move|click"
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT drag START_X START_Y"
     print "remote [--config /trusted/ssh_config] point HOST POINTER_GRANT X Y"
@@ -354,10 +407,12 @@ fn main() -> i64:
         return request_input(argv, host, args[pos + 2], args[pos + 3], args[pos + 4], "point")
     if mode == "key" and args.len() == pos + 3:
         return request_input(argv, host, args[pos + 2], "request", "key", "key")
-    if (mode == "workspace" or mode == "reconnect") and args.len() == pos + 3:
-        return workspace(argv, host, mode, args[pos + 2])
+    if (mode == "pane" or mode == "split") and args.len() == pos + 4:
+        return workspace(argv, host, mode, args[pos + 2], args[pos + 3])
+    if (mode == "workspace" or mode == "reconnect" or mode == "panes") and args.len() == pos + 3:
+        return workspace(argv, host, mode, args[pos + 2], "")
     if mode == "workspaces" and args.len() == pos + 2:
-        return workspace(argv, host, mode, "")
+        return workspace(argv, host, mode, "", "")
     if mode == "shell" and args.len() == pos + 2:
         argv.push("-t")
     elif ((mode == "exec" or mode == "run") and args.len() > pos + 2) or (mode == "view" and args.len() == pos + 3):

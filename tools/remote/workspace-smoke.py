@@ -4,6 +4,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import struct
@@ -13,7 +14,7 @@ import termios
 import time
 
 
-remote, temp = sys.argv[1:]
+remote, temp = sys.argv[1:3]
 root = Path(temp)
 socket = root / f"tmux-{os.getuid()}" / "caret-remote"
 base = [remote, "--config", str(root / "client.conf")]
@@ -25,11 +26,11 @@ def resize(fd, rows, cols):
 
 
 @contextmanager
-def terminal(mode, name):
+def terminal(mode, name, *args):
     pid, fd = pty.fork()
     if pid == 0:
         resize(0, 24, 80)
-        os.execv(remote, base + [mode, "fixture", name])
+        os.execv(remote, base + [mode, "fixture", name, *args])
     try:
         yield fd, pid
     finally:
@@ -74,10 +75,58 @@ def sessions():
     return subprocess.check_output(base + ["workspaces", "fixture"], timeout=5)
 
 
+def panes():
+    def mux(*args):
+        return subprocess.check_output(
+            ["/usr/bin/tmux", "-S", str(socket), "-f", "/dev/null", *args],
+            text=True, timeout=4).strip()
+
+    def command(mode, name, *args, code=0):
+        result = subprocess.run(base + [mode, "fixture", name, *args], text=True,
+                                capture_output=True, timeout=6)
+        assert result.returncode == code, result
+        return result.stdout.strip()
+
+    def reference(row):
+        assert re.fullmatch(r"\d+(?:\.\d+){4} window=\d+ pane=\d+ active_window=[01] "
+                            r"active_pane=[01] size=\d+x\d+", row), row
+        return row.split()[0]
+
+    socket.parent.mkdir(mode=0o700, exist_ok=True)
+    mux("new-session", "-d", "-s", "ct01-main")
+    mux("select-pane", "-T", "private-title")
+    mux("new-session", "-d", "-s", "other")
+    other = reference(command("panes", "other"))
+    first = reference(command("panes", "ct01-main"))
+    assert other != first
+    command("split", "ct01-main", "bad", code=2)
+    command("panes", "ct01", code=1)
+    second = reference(command("split", "ct01-main", "right"))
+    rows = command("panes", "ct01-main").splitlines()
+    assert [reference(row) for row in rows] == [first, second]
+    assert "active_pane=1" in rows[0] and "active_pane=0" in rows[1]
+    with terminal("pane", "ct01-main", other) as (_, pid):
+        status(pid, 3)
+    with terminal("pane", "ct01-main", second) as (fd, pid):
+        receive(fd, b"ct01-main")
+        assert mux("display-message", "-p", "-t", "=ct01-main:", "#{pane_id}") == "%" + second.split(".")[-1]
+        os.write(fd, b"\x02d")
+        status(pid, 0)
+    mux("kill-pane", "-t", "%" + second.split(".")[-1])
+    replacement = reference(command("split", "ct01-main", "below"))
+    assert replacement != second
+    with terminal("pane", "ct01-main", second) as (_, pid):
+        status(pid, 3)
+    print("PASS private pane listing, two split directions, exact attach, stale and foreign rejection")
+
+
 try:
     # Refuse to create a session if login startup changed the test socket root.
     location = subprocess.check_output(base + ["exec", "fixture", "/usr/bin/printenv", "TMUX_TMPDIR"], timeout=5)
     assert location.strip() == os.fsencode(root)
+    if sys.argv[3:] == ["--panes-only"]:
+        panes()
+        sys.exit(0)
     with terminal("workspace", "ct01-main") as (fd, pid):
         receive(fd, b"ct01-main")
         assert socket.is_socket()

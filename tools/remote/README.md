@@ -306,3 +306,42 @@ verified movement and acknowledgements, rate limiting, exclusivity,
 coordinate rejection, inactivity, host cancellation, controller EOF and
 loss of the viewer. The fixture observed no button presses. Physical
 desktop, WAN responsiveness and smux integration remain unqualified.
+
+### Find, split and select terminal panes
+
+Use the dedicated tmux workspace above. Run the following commands from
+a second terminal or after detaching. Replace PANE_REF with the first
+field of a row returned by `panes` or `split`.
+
+```sh
+./remote panes lab demo
+./remote split lab demo right
+./remote split lab demo below
+./remote pane lab demo PANE_REF
+```
+
+`panes` lists every window in the exact named session. Each row gives
+a numeric reference, window and pane indices, two activity flags and the
+pane size in terminal cells. A pane can be active within a background
+window. Listing omits titles, command lines and scrollback.
+
+`split` starts a new shell beside or below the active pane and leaves it
+detached. It returns the new row. If the connection drops, list panes
+before retrying to avoid a duplicate. `pane` opens an **interactive**
+terminal and selects the requested pane. Other clients sharing that
+session may see the selection change. Use Ctrl+B then d to detach.
+
+The reference combines the server PID, session creation time and the
+tmux session, window and pane IDs. The host checks exact membership again
+before attaching and returns status 3 for a missing reference within an
+existing session. A reference is a selector, never a credential. List
+again after a restart or layout change. Concurrent changes between the
+membership check and tmux attachment can still interrupt selection.
+
+Run `sh tools/remote/smoke.sh ./remote --panes-only` with the workspace
+prerequisites. On Linux x86-64, OpenSSH 10.2p1 and tmux 3.6, an isolated
+loopback fixture checked metadata-only listing, both splits and PTY
+selection. It rejected a partial name, a reference from another session
+and the old reference after a pane was closed and replaced. This is the
+hosted terminal CLI. Native smux and graphical pane integration remain
+separate.
