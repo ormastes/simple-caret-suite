@@ -3,7 +3,7 @@
 # attempted outside the private host display selected by xvfb-run.
 set -eu
 export screen='-screen 0 320x200x24 -nolisten tcp -noreset'
-xvfb-run -a -s "$screen" sh -s -- "$1" "$2" "$3" <<'HOST'
+xvfb-run -a -s "$screen" sh -s -- "$1" "$2" "$3" "$(dirname "$0")" <<'HOST'
 set -eu
 remote=$1 d=$2
 share= viewer= action= events=
@@ -53,6 +53,24 @@ for i in $(seq 1 60); do
     if [ -d "$HOME/.caret-view.$view/used" ]; then break; fi
     sleep .05
 done
+if [ "$3" = --key-only ]; then
+    python3 "$4/key-smoke.py" "$remote" "$d" "$view" &
+    checker=$!
+    for i in $(seq 1 150); do
+        if [ -e "$d/drop-view" ]; then break; fi
+        kill -0 "$checker"
+        sleep .05
+    done
+    test -e "$d/drop-view"
+    kill "$viewer"
+    wait "$viewer" || :
+    viewer=
+    wait "$share" || :
+    share=
+    touch "$d/view-ended"
+    wait "$checker"
+    exit 0
+fi
 if [ "$3" = --drag-only ]; then
     # The start is chosen at the display. Invalid grants must not press.
     if "$remote" grant-pointer "$DISPLAY" "$view" drag 320 20; then exit 1; fi

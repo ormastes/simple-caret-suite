@@ -103,12 +103,44 @@ fn view_display(argv: [text], grant: text) -> i64:
     command.push(shell_word(grant))
     return rt_process_run_inherit("/bin/bash", command)
 
+# No text input, shortcuts, key sequences, or current-window selectors.
+fn valid_window(id: text) -> bool:
+    if id.len() == 0 or id.len() > 10 or id.starts_with("0"):
+        return false
+    var i = 0
+    while i < id.byte_len():
+        val b = id.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return false
+        i = i + 1
+    val number = int(id) ?? 0
+    return number > 1 and number <= 4294967295
+
+fn navigation_key(key: text) -> bool:
+    return key == "Left" or key == "Right" or key == "Up" or key == "Down"
+
+# An attended grant is bound to a window and a single host-selected key.
+# A temporary X property distinguishes a replacement window with a reused ID.
+fn key_dispatch(active: text) -> text:
+    return "test \"$request\" = 'request key'; " +
+        "nonce=$(od -An -N4 -tx4 /dev/urandom | tr -d ' '); test -n \"$nonce\"; " +
+        "echo \"Confirm $6 for X11 window $5 by typing $6 $nonce\"; " +
+        "IFS= read -r -t 15 answer; test \"$answer\" = \"$6 $nonce\"; " + active +
+        "xprop -id \"$5\" _CARET_NAV_TARGET | grep -Fxq \"_CARET_NAV_TARGET(STRING) = \\\"$7\\\"\"; " +
+        "focus=$(xdotool getwindowfocus -f); test \"$focus\" != \"$5\"; " +
+        "echo dispatching >&6; " +
+        "(trap '' HUP INT TERM PIPE; xdotool key --window \"$5\" \"$6\"); " +
+        "echo applied >&6; exit 0"
+
 # The person at the display selects the only action the grant can perform.
 # This separate channel never changes what the one-way viewer accepts.
-fn grant_pointer(display: text, view: text, action: text, sx: text, sy: text) -> i64:
+fn grant_input(display: text, view: text, action: text, sx: text, sy: text) -> i64:
     if not valid_display(display) or not valid_grant(view):
         return usage()
-    if action == "drag":
+    if action == "key":
+        if not valid_window(sx) or not navigation_key(sy) or isatty(0) != 1 or isatty(1) != 1:
+            return usage()
+    elif action == "drag":
         if not pixel(sx) or not pixel(sy):
             return usage()
     elif action != "move" and action != "click":
@@ -125,6 +157,7 @@ fn grant_pointer(display: text, view: text, action: text, sx: text, sy: text) ->
         "IFS= read -r -n 16 request < \"$d/request\"; exec 6>\"$d/reply\"; " +
         "echo pending >&6; " +
         "test \"$size\" = \"$(xdotool getdisplaygeometry)\"; " +
+        "if test \"$action\" = key; then " + key_dispatch(active) + "; fi; " +
         "read -r w h <<< \"$size\"; read -r x y extra <<< \"$request\"; " +
         "[[ $x =~ ^[0-9]+$ && $y =~ ^[0-9]+$ && -z $extra ]]; " +
         "(( 10#$x < w && 10#$y < h )); " + active +
@@ -137,11 +170,18 @@ fn grant_pointer(display: text, view: text, action: text, sx: text, sy: text) ->
         # locking does not consume frames or interfere with the viewer lock.
         "exec 7<\"$v\"; flock -n 7 || exit 3; size=$(xdotool getdisplaygeometry); " +
         "if test \"$3\" = drag; then read -r w h <<< \"$size\"; (( 10#$5 < w && 10#$6 < h )); fi; " +
-        "d=$(mktemp -d \"$HOME/.caret-point.XXXXXXXXXXXX\"); " +
-        "trap 'unlink \"$d/request\" 2>/dev/null || :; unlink \"$d/reply\" 2>/dev/null || :; rmdir \"$d/used\" 2>/dev/null || :; rmdir \"$d\"' EXIT; " +
+        "channel=point; marker=none; " +
+        "if test \"$3\" = key; then channel=key; export LC_ALL=C; " +
+        "root=$(xwininfo -root -int | grep -m1 'Window id:' | tr -s ' ' | cut -d' ' -f4); " +
+        "test -n \"$root\"; test \"$5\" != \"$root\"; " +
+        "marker=$(od -An -N8 -tx8 /dev/urandom | tr -d ' '); test -n \"$marker\"; fi; " +
+        "d=$(mktemp -d \"$HOME/.caret-$channel.XXXXXXXXXXXX\"); " +
+        "trap 'if test \"$3\" = key && xprop -id \"$5\" _CARET_NAV_TARGET 2>/dev/null | grep -Fq \"$marker\"; then xprop -id \"$5\" -remove _CARET_NAV_TARGET || :; fi; " +
+        "unlink \"$d/request\" 2>/dev/null || :; unlink \"$d/reply\" 2>/dev/null || :; rmdir \"$d/used\" 2>/dev/null || :; rmdir \"$d\"' EXIT; " +
         "trap 'exit 125' HUP INT TERM; mkfifo \"$d/request\" \"$d/reply\"; " +
+        "if test \"$3\" = key; then xprop -id \"$5\" -f _CARET_NAV_TARGET 8s -set _CARET_NAV_TARGET \"$marker\"; fi; " +
         "basename \"$d\" | cut -d. -f3; " +
-        "/usr/bin/timeout --foreground -k 2 30 /bin/bash -c \"$4\" pointer \"$d\" \"$v\" \"$size\" \"$3\" \"$5\" \"$6\""
+        "/usr/bin/timeout --foreground -k 2 30 /bin/bash -c \"$4\" pointer \"$d\" \"$v\" \"$size\" \"$3\" \"$5\" \"$6\" \"$marker\""
     return rt_process_run_inherit("/bin/bash", ["-c", host, "grant", display, view, action, dispatch, sx, sy])
 
 fn pixel(value: text) -> bool:
@@ -155,10 +195,12 @@ fn pixel(value: text) -> bool:
         i = i + 1
     return true
 
-fn point(base: [text], host: text, grant: text, x: text, y: text) -> i64:
-    if not valid_grant(grant) or not pixel(x) or not pixel(y):
+fn request_input(base: [text], host: text, grant: text, x: text, y: text, channel: text) -> i64:
+    if not valid_grant(grant):
         return usage()
-    val send = "set -eu; d=\"$HOME/.caret-point.$1\"; test -p \"$d/request\" && test -p \"$d/reply\" || exit 3; " +
+    if channel == "point" and (not pixel(x) or not pixel(y)):
+        return usage()
+    val send = "set -eu; d=\"$HOME/.caret-{channel}.$1\"; test -p \"$d/request\" && test -p \"$d/reply\" || exit 3; " +
         "mkdir \"$d/used\"; echo \"$2 $3\" > \"$d/request\"; " +
         "test \"$(tail -n 1 < \"$d/reply\")\" = applied"
     var cmd: [text] = ["-n", "-x", "-T", "-o", "BatchMode=yes"]
@@ -166,7 +208,10 @@ fn point(base: [text], host: text, grant: text, x: text, y: text) -> i64:
         cmd.push(item)
     cmd.push("--")
     cmd.push(host)
-    cmd.push("timeout 5 sh -c")
+    if channel == "key":
+        cmd.push("timeout 20 sh -c")
+    else:
+        cmd.push("timeout 5 sh -c")
     cmd.push(shell_word(send))
     cmd.push("point")
     cmd.push(shell_word(grant))
@@ -222,16 +267,20 @@ fn usage() -> i64:
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT move|click"
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT drag START_X START_Y"
     print "remote [--config /trusted/ssh_config] point HOST POINTER_GRANT X Y"
+    print "remote grant-key :DISPLAY_NUMBER VIEW_GRANT WINDOW_ID Left|Right|Up|Down"
+    print "remote [--config /trusted/ssh_config] key HOST KEY_GRANT"
     print "remote share :DISPLAY_NUMBER"
     print "remote [--config /trusted/ssh_config] view HOST GRANT"
     return 2
 
 fn main() -> i64:
     val args = rt_get_args() ?? []
+    if args.len() == 6 and args[1] == "grant-key":
+        return grant_input(args[2], args[3], "key", args[4], args[5])
     if args.len() == 5 and args[1] == "grant-pointer":
-        return grant_pointer(args[2], args[3], args[4], "", "")
+        return grant_input(args[2], args[3], args[4], "", "")
     if args.len() == 7 and args[1] == "grant-pointer" and args[4] == "drag":
-        return grant_pointer(args[2], args[3], args[4], args[5], args[6])
+        return grant_input(args[2], args[3], args[4], args[5], args[6])
     if args.len() == 3 and args[1] == "share":
         return share_display(args[2])
     # Match Caret workbench host_setup_build_ssh_argv_v1 trust policy.
@@ -250,7 +299,9 @@ fn main() -> i64:
     if not valid_alias(host):
         return usage()
     if mode == "point" and args.len() == pos + 5:
-        return point(argv, host, args[pos + 2], args[pos + 3], args[pos + 4])
+        return request_input(argv, host, args[pos + 2], args[pos + 3], args[pos + 4], "point")
+    if mode == "key" and args.len() == pos + 3:
+        return request_input(argv, host, args[pos + 2], "request", "key", "key")
     if (mode == "workspace" or mode == "reconnect") and args.len() == pos + 3:
         return workspace(argv, host, mode, args[pos + 2])
     if mode == "workspaces" and args.len() == pos + 2:
