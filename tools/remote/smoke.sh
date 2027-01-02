@@ -5,8 +5,9 @@ remote=$(realpath "$1")
 scope=${2:-all}
 case "$scope" in
     all) ;;
+    --view-only) ;;
     --shs-only) : "${SHS_BIN:?Pass an absolute path to the hosted SHS executable}" ;;
-    *) echo "Usage: $0 REMOTE [--shs-only]" >&2; exit 2 ;;
+    *) echo "Usage: $0 REMOTE [--shs-only|--view-only]" >&2; exit 2 ;;
 esac
 d=$(mktemp -d "$HOME/.caret-ssh.XXXXXX")
 server=
@@ -72,6 +73,10 @@ for i in range(50):
 else:
     sys.exit("sshd did not start")
 PY
+if [ "$scope" = --view-only ]; then
+    sh "$(dirname "$0")/view-smoke.sh" "$remote" "$d"
+    exit 0
+fi
 if [ -n "${SHS_BIN:-}" ]; then
     ln -s "$(realpath "$SHS_BIN")" "$d/shs"
     # Verify the provider inside the actual SSH session. A host shell

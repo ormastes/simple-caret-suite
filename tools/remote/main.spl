@@ -54,14 +54,59 @@ fn valid_alias(host: text) -> bool:
         i = i + 1
     return true
 
+# One local X11 display, one viewer. The shell opens the FIFO before
+# starting GStreamer, so no frame is captured until SSH connects a reader.
+fn share_display(display: text) -> i64:
+    if not display.starts_with(":") or display.len() < 2:
+        return usage()
+    var i = 1
+    while i < display.byte_len():
+        val b = display.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return usage()
+        i = i + 1
+    val capture = "exec /usr/bin/gst-launch-1.0 -q ximagesrc use-damage=false show-pointer=false num-buffers=300 " +
+        "! video/x-raw,framerate=5/1 ! queue leaky=downstream max-size-buffers=2 " +
+        "! videoconvert ! jpegenc quality=78 ! multipartmux ! fdsink fd=1 > \"$1\""
+    val offer = "set -eu; umask 077; test \"$DISPLAY\" = \"$1\" || exit 2; " +
+        "d=$(mktemp -d \"$HOME/.caret-view.XXXXXXXXXXXX\"); " +
+        "trap 'unlink \"$d/frames\" 2>/dev/null || :; rmdir \"$d/used\" 2>/dev/null || :; rmdir \"$d\"' EXIT; " +
+        "trap 'exit 125' HUP INT TERM; mkfifo \"$d/frames\"; " +
+        "basename \"$d\" | cut -d. -f3; " +
+        "/usr/bin/timeout --foreground -k 2 90 /bin/sh -c \"$2\" capture \"$d/frames\""
+    return rt_process_run_inherit("/bin/sh", ["-c", offer, "share", display, capture])
+
+fn view_display(argv: [text], grant: text) -> i64:
+    if grant.len() != 12 or not valid_alias(grant) or grant.contains(".") or grant.contains("-") or grant.contains("_"):
+        return usage()
+    # The media stream is one way. SSH stdin is /dev/null and neither
+    # GStreamer instance injects keyboard or pointer input.
+    val viewer = "/usr/bin/ssh \"$@\" | /usr/bin/gst-launch-1.0 -q fdsrc fd=0 " +
+        "! multipartdemux ! jpegdec ! videoconvert ! ximagesink sync=false handle-events=false"
+    var command: [text] = ["-o", "pipefail", "-c", viewer, "view", "-n", "-x"]
+    for item in argv:
+        command.push(item)
+    val read_frames = "set -eu; d=\"$HOME/.caret-view.$1\"; " +
+        "test -p \"$d/frames\"; mkdir \"$d/used\"; exec cat \"$d/frames\""
+    command.push("sh")
+    command.push("-c")
+    command.push(shell_word(read_frames))
+    command.push("view")
+    command.push(shell_word(grant))
+    return rt_process_run_inherit("/bin/bash", command)
+
 fn usage() -> i64:
     print "remote [--config /trusted/ssh_config] shell HOST"
     print "remote [--config /trusted/ssh_config] exec HOST PROGRAM [ARG ...]"
     print "remote [--config /trusted/ssh_config] run HOST SCRIPT [ARG ...]"
+    print "remote share :DISPLAY_NUMBER"
+    print "remote [--config /trusted/ssh_config] view HOST GRANT"
     return 2
 
 fn main() -> i64:
     val args = rt_get_args() ?? []
+    if args.len() == 3 and args[1] == "share":
+        return share_display(args[2])
     # Match Caret workbench host_setup_build_ssh_argv_v1 trust policy.
     var argv: [text] = ["-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=none"]
     var pos = 1
@@ -79,7 +124,7 @@ fn main() -> i64:
         return usage()
     if mode == "shell" and args.len() == pos + 2:
         argv.push("-t")
-    elif (mode == "exec" or mode == "run") and args.len() > pos + 2:
+    elif ((mode == "exec" or mode == "run") and args.len() > pos + 2) or (mode == "view" and args.len() == pos + 3):
         argv.push("-T")
         argv.push("-o")
         argv.push("BatchMode=yes")
@@ -87,6 +132,8 @@ fn main() -> i64:
         return usage()
     argv.push("--")
     argv.push(host)
+    if mode == "view":
+        return view_display(argv, args[pos + 2])
     if mode == "run":
         return run_script(argv, args, pos + 2)
     if mode == "exec":

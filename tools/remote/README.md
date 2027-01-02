@@ -104,3 +104,44 @@ Local executable digests use SHA-256.
 
 This receipt covers a hosted Linux loopback. Separate-machine SSH, a
 SimpleOS guest and persistent smux attachment remain unqualified.
+
+## Share one X11 display for viewing
+
+On the Linux host, run `./remote share :0`, replacing :0 with your current
+local X11 display number. Check that the entire display is safe to share,
+including notifications and other windows. The command requires a matching
+DISPLAY, prints one grant, then waits for a viewer. Keep this terminal open
+and send the grant privately to the trusted viewer. Use Ctrl+C to stop.
+
+On a Linux X11 viewer, run `./remote view lab GRANT`. Use a trusted OpenSSH
+alias with a verified host key and noninteractive login to the same account
+that started sharing. The grant selects one stream. Anyone with shell access
+to that account already has wider privileges. Use this only between trusted
+endpoints. Grant text can appear in command history and process listings.
+
+The host uses a private FIFO under HOME. Capture starts when the SSH reader
+connects. A second reader cannot claim the same grant. A session ends after
+300 frames at a requested 5 frames per second, after a 90-second overall
+deadline, or on disconnect. Start a new share to reconnect. A forced kill
+can leave an inactive directory behind.
+
+The Simple client invokes GStreamer through fixed Linux adapters. Motion JPEG
+travels over the existing SSH channel. SSH stdin and X forwarding are disabled
+on this route. The viewer has no input, clipboard, file or audio channel.
+This is a low-rate X11 preview. Wayland, hardware codecs, remote control and
+latency targets require separate qualification.
+
+Install OpenSSH, GNU coreutils, Bash, GStreamer 1.0 tools and the base,
+good and X11 plugins. The loopback test also needs xvfb-run, xauth, xsetroot
+and the normal SSH smoke prerequisites.
+
+```sh
+sh tools/remote/smoke.sh ./remote --view-only
+```
+
+The January 2, 2027 Linux x86-64 checks used GStreamer 1.28.2 and OpenSSH
+10.2p1. Two private 320×200 Xvfb displays with X TCP disabled showed a
+red-to-blue change at the viewer's center pixel over authenticated loopback
+SSH. The second viewer failed. A host process-group stop ended the viewer
+within the three-second test budget and removed the grant. These tests did
+not capture a physical desktop or measure frame rate.
