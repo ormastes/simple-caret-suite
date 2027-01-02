@@ -184,8 +184,8 @@ owner token or establish smux, Caret GUI pane or cross-host coverage.
 
 ## Grant one pointer action
 
-The viewer remains read-only. The host can separately approve one move or
-one left click on a trusted local X11 display. Use the same current CLI on
+The viewer remains read-only. The host can separately approve one move,
+left click or drag on a trusted local X11 display. Use the same current CLI on
 both ends, with Bash, util-linux flock and xdotool installed on the host.
 Use a trusted account. Someone with SSH shell access to that account may
 already have wider privileges. These grants limit the Caret action channel.
@@ -208,7 +208,7 @@ the live SSH stream. Losing the reader lock blocks dispatch. SSH loss
 detection can take time. A click already accepted can finish after
 revocation so the button can be released. If the connection fails before
 acknowledgement, inspect the result locally before issuing another grant.
-No keyboard, dragging, persistent input permission or automatic retry is
+No keyboard, open-ended button hold, persistent permission or retry is
 provided.
 
 Run `sh tools/remote/smoke.sh ./remote --pointer-only` with xev and the
@@ -217,3 +217,27 @@ Xvfb fixture dependencies. Linux x86-64 loopback testing on two private
 The test rejected a view token, a reused grant, an off-screen coordinate,
 a revoked grant and a request after the viewer disconnected. This evidence
 does not cover a physical desktop, other operating systems or WAN timing.
+
+### One drag with a host-selected start
+
+On the host, select the start in absolute display pixels, for example
+`./remote grant-pointer :0 VIEW_GRANT drag 33 44`. Grant this only when
+pressing **and releasing** at that point is safe and a drop anywhere on
+the display is acceptable. The viewer submits only the destination with
+`./remote point lab POINTER_GRANT 88 71`. The same one-use, 30-second
+limit applies. Only one grant may be pending or executing per view.
+Ctrl+C cancels a pending grant.
+
+The host validates bounds, then presses button 1 at the selected start,
+moves directly to the destination and releases locally. It never waits for
+a network button-up command. If it detects viewer loss after the press,
+it skips the move and releases at the start. The application may interpret
+that as a click. An action already in progress may complete before a loss
+is detected. A killed provider or failed display can prevent cleanup.
+
+Run `sh tools/remote/smoke.sh ./remote --drag-only` with the pointer
+fixture dependencies. The Linux x86-64 loopback fixture checks the start
+and end in X11 events, grant contention, replay and cancellation. It also
+pauses the test provider after a real XTest press, ends the SSH viewer,
+and verifies button release and unchanged pointer position at the start.
+The test uses private Xvfb displays exclusively.
