@@ -410,6 +410,22 @@ fn scv_gateway_snapshot_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
     _gateway_command_result_v1(0, "snapshot_local_durable",
         "repository={response.repository} principal={response.principal_id} snapshot_id={response.snapshot_id} manifest_sha256={response.manifest_sha256} state=snapshot_local_durable")
 
+# Fixed words for the codes of scv_gateway_client_call_v1. A code that is not listed is
+# an endpoint or request refused before sending; its text is never printed.
+fn _gateway_read_failure_v1(code: text) -> ScvGatewayCommandResultV1:
+    if code == "gateway_credentials_unavailable" or code == "gateway_credentials_invalid":
+        _gateway_command_result_v1(1, "credential_unavailable", "Gateway bearer environment reference is unset or invalid; nothing was sent")
+    elif code == "gateway_unreachable":
+        _gateway_command_result_v1(1, "gateway_unreachable", "No TCP or TLS connection to the gateway; check the address, the tunnel and the certificate")
+    elif code == "gateway_exchange_failed":
+        _gateway_command_result_v1(1, "exchange_failed", "Connected, but the gateway refused the request or the exchange broke; check the token and the repository")
+    elif code == "gateway_response_invalid":
+        _gateway_command_result_v1(1, "response_invalid", "Native gateway response failed validation; no object was admitted")
+    elif code == "gateway_blob_oid_mismatch":
+        _gateway_command_result_v1(1, "blob_oid_mismatch", "Returned bytes do not have the requested Git object ID; no object was admitted")
+    else:
+        _gateway_command_result_v1(1, "request_refused", "Endpoint, TLS address or request failed validation; no object was admitted")
+
 fn scv_gateway_read_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
     var values: Dict<text, text> = {}
     var development = false
@@ -449,10 +465,10 @@ fn scv_gateway_read_command_v1(args: [text]) -> ScvGatewayCommandResultV1:
         if not scv_gateway_bearer_valid_v1(token): return Err("gateway_credential_unavailable")
         Ok(token)
     match scv_gateway_client_call_v1(config, request, credentials):
-        case Err(_): _gateway_command_result_v1(1, "read_failed", "Native gateway request failed; no object was admitted")
+        case Err(code): _gateway_read_failure_v1(code)
         case Ok(response):
             match scv_gateway_response_encode_v1(response, request, config.repository):
-                case Err(_): _gateway_command_result_v1(1, "read_failed", "Native gateway response failed validation")
+                case Err(_): _gateway_read_failure_v1("gateway_response_invalid")
                 case Ok(output): ScvGatewayCommandResultV1(exit_code: if response.status == "ok": 0 else: 1, output: output)
 
 export ScvGatewayCommandResultV1, scv_gateway_command_v1, scv_gateway_command_help_v1, scv_gateway_read_command_v1

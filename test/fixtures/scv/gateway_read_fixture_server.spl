@@ -1,0 +1,64 @@
+# FIXTURE, not the product server: a loopback read gateway with a local fake
+# backend in place of `gh` and GitHub. HTTP parsing, authentication, decoding and
+# dispatch are the real gateway code. Started by scv_gateway_read_acceptance_spec.
+#
+# usage: gateway_read_fixture_server.spl <port> <token environment name>
+use std.cli.cli_util.{get_cli_args}
+use std.io_runtime.{env_get}
+use app.scv.gateway_config_v1.{ScvGatewayConfigV1}
+use app.scv.gateway_github_v1.{ScvGithubRepositoryV1, ScvGithubReadPolicyV1,
+    ScvGithubReadRequestV1, ScvGithubReadResultV1, ScvGithubVerificationV1}
+use app.scv.gateway_service_v1.{scv_gateway_authorized_v1, scv_gateway_handle_v1, scv_gateway_server_policy_v1}
+use compiler.driver.scv.gateway_protocol_v1.{scv_gateway_request_decode_v1, scv_gateway_response_ok_encode_v1}
+use std.nogc_sync_mut.http_server.types.{HttpRequest, HttpResponse, HttpStatus}
+use std.nogc_sync_mut.http_server.server.{SimpleHttpServer, plaintext_development_capability}
+use std.nogc_sync_mut.http_server.router.{Router}
+
+# The Git object ID of the five bytes 00 ff 0d 0a 80 (git hash-object --stdin).
+val GOOD_OID: text = "ae5d7476257130a0c0360ea80423718e2e45a077"
+# The backend returns other bytes for this ID; the real gateway must notice.
+val CORRUPT_BACKEND_OID: text = "1111111111111111111111111111111111111111"
+# The fixture bypasses the gateway for these two, like a dishonest server.
+val DISHONEST_OID: text = "2222222222222222222222222222222222222222"
+val GARBLED_OID: text = "3333333333333333333333333333333333333333"
+
+fn fake_read(policy: ScvGithubReadPolicyV1, request: ScvGithubReadRequestV1) -> Result<ScvGithubReadResultV1, text>:
+    if request.selector != GOOD_OID and request.selector != CORRUPT_BACKEND_OID:
+        return Err("GithubUnavailableOrHidden")
+    Ok(ScvGithubReadResultV1(repository_id: request.repository_id, github_repository_id: "42",
+        kind: request.kind, selector: request.selector, oid: request.selector, tree_oid: "", parents: [],
+        blob: [0u8, 255u8, 13u8, 10u8, 128u8], requests: 3u64,
+        verification: ScvGithubVerificationV1.BlobGitSha1Verified))
+
+fn answer(config: ScvGatewayConfigV1, token: text, http: HttpRequest) -> HttpResponse:
+    if scv_gateway_authorized_v1(http, token):
+        match scv_gateway_request_decode_v1(http.body, config.repository):
+            case Ok(request):
+                val headers = [("Content-Type", "application/sdn")]
+                if request.ref_or_oid == DISHONEST_OID:
+                    val wire = scv_gateway_response_ok_encode_v1(request, config.repository,
+                        request.ref_or_oid, "blob", [1u8, 2u8]).unwrap()
+                    return HttpResponse(status: HttpStatus.Ok, body: wire, headers: headers)
+                if request.ref_or_oid == GARBLED_OID:
+                    return HttpResponse(status: HttpStatus.Ok, body: "server-internal-detail", headers: headers)
+            case Err(_): pass
+    scv_gateway_handle_v1(config, token, http, fake_read)
+
+fn main() -> i64:
+    val args = get_cli_args()
+    val port = args[0].to_i64() ?? 0
+    val token = env_get(args[1]) ?? ""
+    val repository = ScvGithubRepositoryV1(repository_id: "source", host: "github.com",
+        owner: "owner", repository: "repo", github_repository_id: "42")
+    val config = ScvGatewayConfigV1(repository: "source", listen_host: "127.0.0.1",
+        listen_port: port.to_i32(), bearer_token_env: args[1],
+        github: ScvGithubReadPolicyV1(allowlist: [repository], timeout_ms: 5000,
+            maximum_response_bytes: 2097152, maximum_blob_bytes: 1048576, maximum_requests: 3u64))
+    var router = Router.new()
+    router.set_not_found(\http: answer(config, token, http))
+    var server = SimpleHttpServer.new(config.listen_host, config.listen_port, router)
+    server = server.with_policy(scv_gateway_server_policy_v1("read acceptance fixture").unwrap())
+    server = server.with_inline_accept()
+    match server.start_plaintext(plaintext_development_capability("read acceptance fixture").unwrap()):
+        case Ok(_): 0
+        case Err(_): 1

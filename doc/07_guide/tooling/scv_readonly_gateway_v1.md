@@ -36,7 +36,8 @@ resolution; a successful command prints the validated canonical native response,
 and native failures exit nonzero. Client TLS availability does not qualify the
 server's TLS owner.
 
-Production startup without `--development-loopback` fails with `tls_unavailable`.
+Startup with neither `--development-loopback` nor `--tls-terminated-proxy` fails
+with `tls_unavailable`.
 The current `SimpleHttpServer` TLS owner cannot activate encrypted transport.
 The development flag and a printable 1–256 byte audit reason permit plaintext
 only on loopback. Production exposure requires a separately approved and
@@ -100,3 +101,93 @@ The authored tests and their manual are
 `doc/06_spec/01_unit/app/scv/gateway_service_v1_spec.md`. Run them once only after
 runtime admission, then qualify actual localhost HTTP and GitHub network reads.
 Injected provider tests are not live-network, TLS or operational evidence.
+
+## Runbook
+
+`simple-scv` is the packaged program. From a checkout that has the SDK sources
+use `simple run src/app/scv/gateway_main.spl` in its place. Host names and
+addresses below are placeholders.
+
+### Server
+
+1. Copy `config/examples/scv_gateway_v1.sdn`. Replace the GitHub owner, name and
+   numeric repository ID together.
+2. Log `gh` in for the account that runs the server. Clients need no `gh`.
+3. Put a random token in the variable that `bearer_token_env` names, and give the
+   same value to each client. Keep it out of files in a checkout and off command
+   lines:
+
+   ```sh
+   umask 077 && mkdir -p "$HOME/.config/simple"
+   openssl rand -hex 32 > "$HOME/.config/simple/scv_gateway.token"
+   export SCV_GATEWAY_TOKEN="$(cat "$HOME/.config/simple/scv_gateway.token")"
+   ```
+
+4. Start the server. It listens on `127.0.0.1` only, with either mode flag:
+
+   ```sh
+   simple-scv gateway serve --config gateway.sdn --development-loopback --reason "read test"
+   ```
+
+5. Stop it with Ctrl-C, or send SIGTERM to its process ID. A new token needs a
+   restart.
+
+### Client
+
+On the server host, or through an approved tunnel to it:
+
+```sh
+simple-scv gateway read --endpoint http://127.0.0.1:8877/scv/v1 --repository source \
+  --method capabilities --id read-1 --token-env SCV_GATEWAY_TOKEN --development-loopback
+simple-scv gateway read --endpoint http://127.0.0.1:8877/scv/v1 --repository source \
+  --method read_blob --selector <40-digit blob ID> --id read-2 \
+  --token-env SCV_GATEWAY_TOKEN --development-loopback
+```
+
+Before `read_blob` prints an object, the client computes the Git object ID of the
+received bytes and compares it with `--selector`.
+
+### From another host
+
+The server never listens on a network address, so a remote client needs one of
+these, approved by the owner of the server host:
+
+- **A tunnel**, for example
+  `ssh -N -L 127.0.0.1:8877:127.0.0.1:8877 operator@gateway.example`. The client
+  commands stay the same.
+- **A TLS proxy on the server host.** Start the server with
+  `--tls-terminated-proxy` in place of `--development-loopback`. The client uses
+  `--endpoint https://gateway.example/scv/v1 --tls-address 192.0.2.7` without
+  `--development-loopback`. The proxy must pass on the path, the `Authorization`
+  header and the `application/sdn` type, and answer with `Content-Length` and
+  `Connection: close`, neither chunked nor compressed. No proxy is qualified yet.
+
+**Windows:** native HTTPS is unsupported today. The TLS client of the runtime is
+not built there, so an `https://` read ends with `gateway_unreachable`. Use a
+tunnel.
+
+### Results
+
+Exit code 0 is a validated object. Everything else is exit code 1 with one of
+these `status` values (REQ-SCV-GATEWAY-READ-ERRORS-001). They are stable; `detail`
+is not.
+
+| `status` | Meaning | Look at |
+|---|---|---|
+| `invalid_request` | Unknown, missing or duplicate argument | The command line |
+| `request_refused` | Endpoint, TLS address, ID or selector is invalid; nothing was sent | `--endpoint`, `--tls-address`, `--id`, `--selector` |
+| `credential_unavailable` | The token variable is unset or not a valid token; nothing was sent | `--token-env` |
+| `gateway_unreachable` | No TCP or TLS connection | Server, tunnel, address, certificate |
+| `exchange_failed` | Connected, but there was no usable HTTP 200 answer: refused token (401), refused request or repository (400), timeout or cut connection | Token, then `--repository`, then the server |
+| `response_invalid` | The answer is not a valid response to this request | Server version, proxy |
+| `blob_oid_mismatch` | The bytes do not have the requested Git object ID | Do not use the server until this is explained |
+| `denied`, `not_found`, `error` | The gateway answered with a code in `error` | That code |
+
+`exchange_failed` covers the token and the request because the HTTP client of the
+SDK does not report the status code.
+
+### Evidence
+
+`test/03_system/app/scv/feature/scv_gateway_read_acceptance_spec.spl` runs the
+client against a separate loopback process with a fake backend. It is fixture
+evidence: it does not cover `gateway serve` startup, `gh`, GitHub, TLS or two hosts.

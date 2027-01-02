@@ -54,7 +54,11 @@ pub fn scv_gateway_client_call_v1(config: ScvGatewayClientConfigV1,
     val source = match bounded_http_post_v1(target, token, wire, config.timeout_ms,
             SCV_GATEWAY_MAX_RESPONSE_BYTES_V1):
         case Ok(value): value
-        case Err(_): return Err("gateway_transport_failed")
+        # The HTTP owner does not pass on the status code, so a refused token (401) and a
+        # refused request (400) are one code here, together with a broken exchange.
+        case Err(reason):
+            val connected = reason != "http_connect_failed" and reason != "http_tls_connect_failed"
+            return Err(if connected: "gateway_exchange_failed" else: "gateway_unreachable")
     scv_gateway_client_decode_v1(source, request, config.repository)
 
 export ScvGatewayClientConfigV1, scv_gateway_client_target_v1

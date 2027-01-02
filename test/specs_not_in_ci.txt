@@ -55,6 +55,7 @@ test/03_system/app/orchestrator/feature/worker_auto_registration_system_spec.spl
 test/03_system/app/release/feature/caret_view_and_backend_policy_spec.spl | tests files of the Simple repository, which has this spec too: its install guide, release policy and support tables; line 162, 163, 175, 178
 test/03_system/app/scv/feature/scv_config_command_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
 test/03_system/app/scv/feature/scv_gateway_draft_process_spec.spl | starts Simple source, which the released compiler builds anew at each start: it starts src/app/scv/gateway_main.spl
+test/03_system/app/scv/feature/scv_gateway_read_acceptance_spec.spl | starts Simple source, which the released compiler builds anew at each start: it starts test/fixtures/scv/gateway_read_fixture_server.spl
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_acceptance_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/plan_main.spl
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_perf_spec.spl | needs something CI has not: a Simple binary to start with --version, which specs run natively must not find
 test/03_system/app/scv/feature/scv_jj_git_devhub_spipe_unified_lifecycle_spec.spl | starts Simple source, which the released compiler builds anew at each start: starts src/app/sj/review_main.spl
