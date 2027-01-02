@@ -1,0 +1,384 @@
+# Envelope of the `caret-session` gateway action: one Caret session verb for the
+# caret-serve that the peer's installed profile names.
+#
+# A leaf without IO. The envelope names no path, address, token or server, and a
+# reply carries only the fields listed here, never a server reply as it came.
+# `list` and `resume` belong to the envelope but caret-serve cannot do them yet:
+# they get a typed refusal before the server is asked.
+use app.orchestrator.owned_reply_v1.OrchestratorOwnedReplyV1
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_int_v1, orchestrator_caret_bool_v1}
+use std.common.build_manager.contracts.builder_identifier_valid_v1
+use std.common.sdn.strict_v1.sdn_parse_strict_v1
+use std.common.sdn.strict_types_v1.SdnStrictLimitsV1
+use std.common.sdn.value.SdnValue
+use std.common.sdn.encode.sdn_encode_canonical
+
+pub const CARET_SESSION_ACTION_V1: text = "caret-session"
+pub const CARET_SESSION_UNCONFIRMED_V1: text = "caret-session-outcome-unconfirmed"
+# One loopback line holds 65536 bytes, and a control byte takes six once escaped.
+pub const CARET_SESSION_ENVELOPE_LIMIT_V1: i64 = 65536
+pub const CARET_SESSION_TEXT_LIMIT_V1: i64 = 8192
+# A server frame is at most 262144 bytes; the rest is for the fields around it.
+const CARET_SESSION_REPLY_LIMIT_V1: i64 = 270336
+
+# reason: expected_generation is the pane session generation the server compares
+@allow(primitive_api)
+pub struct CaretSessionRequestV1:
+    request_uid: text
+    controller_id: text
+    verb: text
+    session_id: text
+    expected_generation: i64
+    body: Dict<text, SdnValue>
+
+# One request to caret-serve. `effect`: without a reply its outcome is unknown.
+# reason: effect and slow are local decisions about one loopback call, never serialized
+@allow(primitive_api)
+pub struct CaretSessionCallV1:
+    action: text
+    target: text
+    args: [text]
+    effect: bool
+    slow: bool
+
+fn caret_session_body_keys_v1(verb: text) -> Result<[text], text>:
+    match verb:
+        case "list": Ok([])
+        case "resume": Ok([])
+        case "inspect": Ok([])
+        case "stop": Ok([])
+        case "create": Ok(["args"])
+        case "attach": Ok(["clientId", "cols", "rows"])
+        case "output": Ok(["clientId"])
+        case "detach": Ok(["clientId"])
+        case "take-control": Ok(["clientId", "leaseId", "ttlMs"])
+        case "release-control": Ok(["clientId", "epoch"])
+        case "input": Ok(["clientId", "leaseId", "epoch", "inputSeq", "data"])
+        case _: Err("caret-session-verb")
+
+fn caret_session_reply_keys_v1(verb: text) -> [text]:
+    match verb:
+        case "create": ["containerName", "outcome"]
+        case "inspect": ["agentStatus", "containerState", "exitCode", "screen"]
+        case "attach": ["permission"]
+        case "output": ["hasSnapshot", "snapshotSeq", "snapshot", "frameCount", "frames"]
+        case "take-control": ["leaseId", "epoch", "expiresAtMs"]
+        case "input": ["inputSeq"]
+        case "stop": ["preservedForRelaunch", "worktreeDeleted", "tempFilesDeleted", "outcome"]
+        case _: []
+
+# reason: answers whether caret-serve has an action for the verb
+@allow(primitive_api)
+pub fn caret_session_verb_supported_v1(verb: text) -> bool:
+    verb != "list" and verb != "resume" and caret_session_body_keys_v1(verb).is_ok()
+
+# caret-serve compares the generation for these verbs only.
+fn caret_session_generation_checked_v1(verb: text) -> bool:
+    ["attach", "take-control", "input"].contains(verb)
+
+fn caret_session_fields_v1(source: text, maximum: i64, nodes: i64) -> Result<Dict<text, SdnValue>, text>:
+    if source.byte_len() > maximum: return Err("caret-session-too-large")
+    val parsed = sdn_parse_strict_v1(source, SdnStrictLimitsV1(max_source_bytes: maximum, max_depth: 8,
+        max_nodes: nodes, max_rows: 0, max_cells: 0, max_columns: 16))
+    if parsed.is_err(): return Err("caret-session-syntax")
+    match parsed.unwrap().value:
+        case SdnValue.Dict(fields):
+            # One spelling only: the frame digest then names one request.
+            if sdn_encode_canonical(SdnValue.Dict(fields)) + "\n" != source: return Err("caret-session-noncanonical")
+            Ok(fields)
+        case _: Err("caret-session-syntax")
+
+fn caret_session_exact_keys_v1(fields: Dict<text, SdnValue>, keys: [text]) -> bool:
+    if fields.len() != keys.len(): return false
+    for key in keys:
+        if not fields.contains_key(key): return false
+    true
+
+fn caret_session_text_v1(fields: Dict<text, SdnValue>, key: text) -> Result<text, text>:
+    match fields[key]:
+        case SdnValue.String(value): Ok(value)
+        case _: Err("caret-session-field-type")
+
+fn caret_session_object_v1(fields: Dict<text, SdnValue>, key: text) -> Result<Dict<text, SdnValue>, text>:
+    match fields[key]:
+        case SdnValue.Dict(value): Ok(value)
+        case _: Err("caret-session-field-type")
+
+fn caret_session_maximum_v1(key: text) -> i64:
+    match key:
+        case "cols": 1000
+        case "rows": 1000
+        case "ttlMs": 300000
+        case _: 9007199254740991
+
+# Launch words end in one command line, so none may hold a control byte.
+fn caret_session_words_v1(value: SdnValue) -> Result<[text], text>:
+    val items = match value:
+        case SdnValue.Array(found): found
+        case _: return Err("caret-session-body-args")
+    if items.len() == 0 or items.len() > 64: return Err("caret-session-body-args")
+    var words: [text] = []
+    var total = 0
+    for item in items:
+        val word = match item:
+            case SdnValue.String(found): found
+            case _: return Err("caret-session-body-args")
+        total = total + word.byte_len()
+        if total > CARET_SESSION_TEXT_LIMIT_V1: return Err("caret-session-body-args")
+        for index in 0..word.byte_len():
+            val code = word.byte_at(index) as i64
+            if code < 32 or code == 127: return Err("caret-session-body-args")
+        words.push(word)
+    Ok(words)
+
+fn caret_session_body_check_v1(body: Dict<text, SdnValue>, keys: [text]) -> Result<(), text>:
+    if not caret_session_exact_keys_v1(body, keys): return Err("caret-session-body-fields")
+    for key in keys:
+        if key == "args":
+            val _words = caret_session_words_v1(body[key])?
+        elif key == "data":
+            val data = caret_session_text_v1(body, key)?
+            if data == "" or data.byte_len() > CARET_SESSION_TEXT_LIMIT_V1: return Err("caret-session-body-data")
+        elif key == "clientId" or key == "leaseId":
+            if not builder_identifier_valid_v1(caret_session_text_v1(body, key)?): return Err("caret-session-body-identity")
+        else:
+            val number = orchestrator_caret_int_v1(body, key, 0)
+            if number < 1 or number > caret_session_maximum_v1(key): return Err("caret-session-body-number")
+    Ok(())
+
+pub fn caret_session_request_decode_v1(source: text) -> Result<CaretSessionRequestV1, text>:
+    val fields = caret_session_fields_v1(source, CARET_SESSION_ENVELOPE_LIMIT_V1, 128)?
+    if not caret_session_exact_keys_v1(fields, ["version", "requestUid", "controllerId", "verb", "sessionId",
+            "expectedGeneration", "body"]): return Err("caret-session-fields")
+    if orchestrator_caret_int_v1(fields, "version", 0) != 1: return Err("caret-session-version")
+    val verb = caret_session_text_v1(fields, "verb")?
+    val keys = caret_session_body_keys_v1(verb)?
+    val uid = caret_session_text_v1(fields, "requestUid")?
+    val controller = caret_session_text_v1(fields, "controllerId")?
+    if not builder_identifier_valid_v1(uid) or not builder_identifier_valid_v1(controller):
+        return Err("caret-session-identity")
+    val session = caret_session_text_v1(fields, "sessionId")?
+    if verb == "create" or verb == "list":
+        if session != "": return Err("caret-session-id")
+    elif not builder_identifier_valid_v1(session): return Err("caret-session-id")
+    val generation = orchestrator_caret_int_v1(fields, "expectedGeneration", -1)
+    if generation < 0: return Err("caret-session-generation")
+    if caret_session_generation_checked_v1(verb):
+        if generation == 0: return Err("caret-session-generation")
+    elif generation != 0 and verb != "resume":
+        # Accepting it would promise a comparison nobody makes.
+        return Err("caret-session-generation-not-checked")
+    val body = caret_session_object_v1(fields, "body")?
+    caret_session_body_check_v1(body, keys)?
+    Ok(CaretSessionRequestV1(request_uid: uid, controller_id: controller, verb: verb, session_id: session,
+        expected_generation: generation, body: body))
+
+pub fn caret_session_request_encode_v1(request: CaretSessionRequestV1) -> Result<text, text>:
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "requestUid": SdnValue.String(request.request_uid),
+        "controllerId": SdnValue.String(request.controller_id), "verb": SdnValue.String(request.verb),
+        "sessionId": SdnValue.String(request.session_id),
+        "expectedGeneration": SdnValue.Int(request.expected_generation), "body": SdnValue.Dict(request.body)}
+    val source = sdn_encode_canonical(SdnValue.Dict(fields)) + "\n"
+    val _checked = caret_session_request_decode_v1(source)?
+    Ok(source)
+
+# The gateway request around the envelope must name the same operation.
+pub fn caret_session_bound_request_v1(source: text, controller_id: text,
+        request_uid: text) -> Result<CaretSessionRequestV1, text>:
+    val request = caret_session_request_decode_v1(source)?
+    if request.controller_id != controller_id: return Err("caret-session-controller")
+    if request.request_uid != request_uid: return Err("caret-session-operation")
+    Ok(request)
+
+# `worker_id` and `pane_id` come from the server itself and bind an attach.
+pub fn caret_session_call_v1(request: CaretSessionRequestV1, worker_id: text,
+        pane_id: text) -> Result<CaretSessionCallV1, text>:
+    val body = request.body
+    val client = orchestrator_caret_str_v1(body, "clientId")
+    val lease = orchestrator_caret_str_v1(body, "leaseId")
+    val epoch = orchestrator_caret_int_v1(body, "epoch", 0).to_text()
+    val generation = request.expected_generation.to_text()
+    var call = CaretSessionCallV1(action: "inspect", target: request.session_id, args: [], effect: false, slow: false)
+    match request.verb:
+        case "inspect": pass
+        case "create":
+            call.action = "launch"
+            call.args = caret_session_words_v1(body["args"])?
+            call.effect = true
+            call.slow = true
+        case "stop":
+            call.action = "close"
+            call.effect = true
+            call.slow = true
+        case "attach":
+            call.action = "pane-attach"
+            call.args = [worker_id, pane_id, generation, request.controller_id, client,
+                orchestrator_caret_int_v1(body, "cols", 0).to_text(), orchestrator_caret_int_v1(body, "rows", 0).to_text()]
+            call.effect = true
+        case "output":
+            # Reading takes the frames from the client's queue on the server.
+            call.action = "pane-output"
+            call.args = [client]
+            call.effect = true
+        case "detach":
+            call.action = "pane-detach"
+            call.args = [client]
+            call.effect = true
+        case "take-control":
+            call.action = "pane-take-control"
+            call.args = [generation, request.controller_id, client, lease,
+                orchestrator_caret_int_v1(body, "ttlMs", 0).to_text()]
+            call.effect = true
+        case "release-control":
+            call.action = "pane-release"
+            call.args = [client, epoch]
+            call.effect = true
+        case "input":
+            call.action = "pane-input"
+            call.args = [generation, client, lease, epoch, orchestrator_caret_int_v1(body, "inputSeq", 0).to_text(),
+                caret_session_text_v1(body, "data")?]
+            call.effect = true
+        case _: return Err("caret-session-verb-unsupported")
+    Ok(call)
+
+# reason: exit_code is the gateway frame's process exit status
+@allow(primitive_api)
+fn caret_session_reply_v1(request: CaretSessionRequestV1, host_identity: text, exit_code: i64, code: text,
+        session_id: text, state: text, body: Dict<text, SdnValue>) -> OrchestratorOwnedReplyV1:
+    val generation = if exit_code == 0 and caret_session_generation_checked_v1(request.verb): request.expected_generation else: 0
+    val fields: Dict<text, SdnValue> = {"version": SdnValue.Int(1), "kind": SdnValue.String("caret-session-reply"),
+        "requestUid": SdnValue.String(request.request_uid), "verb": SdnValue.String(request.verb),
+        "ok": SdnValue.Bool(exit_code == 0), "code": SdnValue.String(code),
+        "hostIdentity": SdnValue.String(host_identity), "sessionId": SdnValue.String(session_id),
+        "generation": SdnValue.Int(generation), "state": SdnValue.String(state), "body": SdnValue.Dict(body)}
+    OrchestratorOwnedReplyV1(exit_code: exit_code, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+
+pub fn caret_session_refused_v1(request: CaretSessionRequestV1, host_identity: text, code: text) -> OrchestratorOwnedReplyV1:
+    val none: Dict<text, SdnValue> = {}
+    caret_session_reply_v1(request, host_identity, 1, code, request.session_id, "", none)
+
+pub fn caret_session_unconfirmed_v1(request: CaretSessionRequestV1, host_identity: text) -> OrchestratorOwnedReplyV1:
+    val none: Dict<text, SdnValue> = {}
+    caret_session_reply_v1(request, host_identity, 2, CARET_SESSION_UNCONFIRMED_V1, request.session_id, "", none)
+
+# Without an effect a lost or unusable answer is a refusal: asking again is safe.
+pub fn caret_session_no_answer_v1(request: CaretSessionRequestV1, host_identity: text, effect: bool,
+        code: text) -> OrchestratorOwnedReplyV1:
+    if effect: caret_session_unconfirmed_v1(request, host_identity) else: caret_session_refused_v1(request, host_identity, code)
+
+fn caret_session_frames_v1(value: SdnValue) -> Result<SdnValue, text>:
+    val items = match value:
+        case SdnValue.Array(found): found
+        case _: return Err("caret-session-reply-body")
+    var frames: [SdnValue] = []
+    for item in items:
+        match item:
+            case SdnValue.Dict(frame):
+                if not caret_session_exact_keys_v1(frame, ["seq", "cols", "rows", "data"]): return Err("caret-session-reply-body")
+                for key in ["seq", "cols", "rows"]:
+                    if not frame[key].is_int(): return Err("caret-session-reply-body")
+                val _data = caret_session_text_v1(frame, "data")?
+                frames.push(SdnValue.Dict(frame))
+            case _: return Err("caret-session-reply-body")
+    Ok(SdnValue.Array(frames))
+
+# Copies the named fields and nothing else.
+fn caret_session_reply_body_v1(fields: Dict<text, SdnValue>, keys: [text]) -> Result<Dict<text, SdnValue>, text>:
+    var body: Dict<text, SdnValue> = {}
+    for key in keys:
+        if not fields.contains_key(key): return Err("caret-session-reply-body")
+        if key == "frames": body[key] = caret_session_frames_v1(fields[key])?
+        elif ["exitCode", "snapshotSeq", "frameCount", "epoch", "expiresAtMs", "inputSeq"].contains(key):
+            if not fields[key].is_int(): return Err("caret-session-reply-body")
+            body[key] = fields[key]
+        elif ["hasSnapshot", "preservedForRelaunch", "worktreeDeleted", "tempFilesDeleted"].contains(key):
+            body[key] = SdnValue.Bool(orchestrator_caret_bool_v1(fields, key))
+        else: body[key] = SdnValue.String(caret_session_text_v1(fields, key)?)
+    Ok(body)
+
+fn caret_session_server_code_v1(request: CaretSessionRequestV1, fields: Dict<text, SdnValue>) -> text:
+    val code = orchestrator_caret_str_v1(fields, "code")
+    if code.starts_with("action-unsupported:"): return "caret-session-verb-unsupported"
+    if code == "" and request.verb == "inspect": return "caret-session-not-found"
+    val named = if code != "": code else: orchestrator_caret_str_v1(fields, "status")
+    if builder_identifier_valid_v1(named) and named != CARET_SESSION_UNCONFIRMED_V1: named else: "caret-session-server-refused"
+
+# Makes the answer to the client from the server's reply.
+pub fn caret_session_project_v1(request: CaretSessionRequestV1, host_identity: text, token: text, effect: bool,
+        raw: text) -> OrchestratorOwnedReplyV1:
+    val parsed = orchestrator_caret_parse_dict_v1(raw)
+    if parsed.is_err(): return caret_session_no_answer_v1(request, host_identity, effect, "caret-session-reply-invalid")
+    val fields = parsed.unwrap()
+    if orchestrator_caret_str_v1(fields, "kind") != "orchestrator-caret-reply" or not fields.contains_key("ok"):
+        return caret_session_no_answer_v1(request, host_identity, effect, "caret-session-reply-invalid")
+    caret_session_withhold_v1(request, host_identity, token, effect,
+        caret_session_project_fields_v1(request, host_identity, effect, fields))
+
+# `token` is the bearer token of the server: an answer that holds it anywhere is not sent.
+pub fn caret_session_withhold_v1(request: CaretSessionRequestV1, host_identity: text, token: text, effect: bool,
+        reply: OrchestratorOwnedReplyV1) -> OrchestratorOwnedReplyV1:
+    if token != "" and not reply.output.contains(token): return reply
+    caret_session_no_answer_v1(request, host_identity, effect, "caret-session-reply-withheld")
+
+fn caret_session_project_fields_v1(request: CaretSessionRequestV1, host_identity: text, effect: bool,
+        fields: Dict<text, SdnValue>) -> OrchestratorOwnedReplyV1:
+    val status = orchestrator_caret_str_v1(fields, "status")
+    val state = if builder_identifier_valid_v1(status): status else: ""
+    if not orchestrator_caret_bool_v1(fields, "ok"):
+        val code = caret_session_server_code_v1(request, fields)
+        # The server did the work and could not send its answer.
+        if code == "orchestrator-caret-reply-too-large":
+            return caret_session_no_answer_v1(request, host_identity, effect, code)
+        var body: Dict<text, SdnValue> = {}
+        val outcome = orchestrator_caret_str_v1(fields, "outcome")
+        if outcome != "": body["outcome"] = SdnValue.String(outcome)
+        return caret_session_reply_v1(request, host_identity, 1, code, request.session_id, state, body)
+    val session_key = match request.verb:
+        case "create": "agentId"
+        case "inspect": "agentId"
+        case "stop": "target"
+        case _: "sessionId"
+    val session = orchestrator_caret_str_v1(fields, session_key)
+    val same = if request.verb == "create": builder_identifier_valid_v1(session) else: session == request.session_id
+    val body = caret_session_reply_body_v1(fields, caret_session_reply_keys_v1(request.verb))
+    if not same or state == "" or body.is_err():
+        return caret_session_no_answer_v1(request, host_identity, effect, "caret-session-reply-invalid")
+    caret_session_reply_v1(request, host_identity, 0, "", session, state, body.unwrap())
+
+# The client's check of what the gateway sent: same operation, known fields, and
+# an exit status that says the same as the reply.
+# reason: exit_code is the gateway frame's process exit status
+@allow(primitive_api)
+pub fn caret_session_response_v1(envelope: text, exit_code: i64, response: text) -> Result<text, text>:
+    val request = caret_session_request_decode_v1(envelope)?
+    val fields = caret_session_fields_v1(response, CARET_SESSION_REPLY_LIMIT_V1, 2048)?
+    if not caret_session_exact_keys_v1(fields, ["version", "kind", "requestUid", "verb", "ok", "code", "hostIdentity",
+            "sessionId", "generation", "state", "body"]): return Err("caret-session-reply-fields")
+    if orchestrator_caret_int_v1(fields, "version", 0) != 1 or caret_session_text_v1(fields, "kind")? != "caret-session-reply":
+        return Err("caret-session-reply-version")
+    if caret_session_text_v1(fields, "requestUid")? != request.request_uid or caret_session_text_v1(fields, "verb")? != request.verb:
+        return Err("caret-session-reply-operation")
+    if not builder_identifier_valid_v1(caret_session_text_v1(fields, "hostIdentity")?): return Err("caret-session-reply-host")
+    val session = caret_session_text_v1(fields, "sessionId")?
+    val state = caret_session_text_v1(fields, "state")?
+    val code = caret_session_text_v1(fields, "code")?
+    val ok = orchestrator_caret_bool_v1(fields, "ok")
+    val body = caret_session_object_v1(fields, "body")?
+    if state != "" and not builder_identifier_valid_v1(state): return Err("caret-session-reply-state")
+    val expected_exit = if ok: 0 else: (if code == CARET_SESSION_UNCONFIRMED_V1: 2 else: 1)
+    if not fields["ok"].is_bool() or exit_code != expected_exit: return Err("caret-session-reply-exit")
+    val checked = ok and caret_session_generation_checked_v1(request.verb)
+    val generation = if checked: request.expected_generation else: 0
+    if orchestrator_caret_int_v1(fields, "generation", -1) != generation: return Err("caret-session-reply-generation")
+    if ok:
+        if code != "" or state == "": return Err("caret-session-reply-state")
+        val created = request.verb == "create"
+        if (created and not builder_identifier_valid_v1(session)) or (not created and session != request.session_id):
+            return Err("caret-session-reply-session")
+    elif not builder_identifier_valid_v1(code) or session != request.session_id: return Err("caret-session-reply-session")
+    var keys = caret_session_reply_keys_v1(request.verb)
+    if not ok: keys = if body.contains_key("outcome"): ["outcome"] else: []
+    if not caret_session_exact_keys_v1(body, keys): return Err("caret-session-reply-body")
+    val _body = caret_session_reply_body_v1(body, keys)?
+    Ok(response)

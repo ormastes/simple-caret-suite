@@ -1,0 +1,87 @@
+# Peer side of the `caret-session` gateway action: one envelope to the
+# caret-serve whose runtime directory the installed profile pins.
+#
+# The bearer token is read here and goes only to that server's loopback address.
+use app.orchestrator.owned_reply_v1.OrchestratorOwnedReplyV1
+use app.orchestrator.caret_session_gateway_v1.{CaretSessionRequestV1, caret_session_verb_supported_v1,
+    caret_session_call_v1, caret_session_project_v1, caret_session_refused_v1, caret_session_no_answer_v1,
+    caret_session_withhold_v1}
+use app.orchestrator.caret_session_link_v1.{OrchestratorCaretServerInfoV1, orchestrator_caret_join_path_v1,
+    orchestrator_caret_server_info_load_v1, orchestrator_caret_link_call_v1}
+use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_parse_dict_v1, orchestrator_caret_str_v1,
+    orchestrator_caret_bool_v1}
+use std.nogc_sync_mut.sosix.host.sosix_file_exists
+use std.nogc_sync_mut.io.file_ops.file_mode_bits_opt
+use std.common.build_manager.contracts.builder_identifier_valid_v1
+use std.nogc_sync_mut.sosix.time.sosix_time_now_monotonic_ms
+
+# The client's SSH exchange ends after 120 s. Connecting and writing take at most
+# 20 s, so a slow call that starts at once is given up after 110 s and the client
+# still gets an answer.
+const CARET_RELAY_SLOW_READ_MS_V1: i64 = 90000
+const CARET_RELAY_READ_MS_V1: i64 = 10000
+
+fn caret_relay_info_v1(runtime_dir: text, controller_id: text) -> Result<OrchestratorCaretServerInfoV1, text>:
+    val record = orchestrator_caret_join_path_v1(runtime_dir, "server.sdn")
+    if not sosix_file_exists(record): return Err("orchestrator-caret-server-not-running")
+    val dir_mode = file_mode_bits_opt(runtime_dir) ?? -1
+    val record_mode = file_mode_bits_opt(record) ?? -1
+    if dir_mode != 0o700 or record_mode < 0 or (record_mode & 0o077) != 0:
+        return Err("caret-session-runtime-private-required")
+    val info = orchestrator_caret_server_info_load_v1(runtime_dir)?
+    if info.token == "": return Err("orchestrator-caret-server-info-invalid")
+    # Another controller's server is not this profile's to use.
+    if info.controller_id != controller_id: return Err("caret-session-server-controller-mismatch")
+    Ok(info)
+
+# These two are decided before a byte is written.
+fn caret_relay_unsent_v1(reason: text) -> bool:
+    reason == "orchestrator-caret-connect-failed" or reason == "orchestrator-caret-frame-line-too-long"
+
+fn caret_relay_ask_v1(info: OrchestratorCaretServerInfoV1, host: text, action: text, target: text) -> Result<text, text>:
+    orchestrator_caret_link_call_v1(info, host, "gateway", action, target, [], CARET_RELAY_READ_MS_V1)
+
+# The pane and worker of a session this server runs itself. Only the server names
+# them, and an unknown session ends here: `close` and `pane-output` do not say
+# that they found none.
+fn caret_relay_binding_v1(info: OrchestratorCaretServerInfoV1, host: text,
+        request: CaretSessionRequestV1) -> Result<(text, text), text>:
+    val found = orchestrator_caret_parse_dict_v1(caret_relay_ask_v1(info, host, "inspect", request.session_id)?)?
+    val refusal = orchestrator_caret_str_v1(found, "code")
+    if builder_identifier_valid_v1(refusal): return Err(refusal)
+    if not orchestrator_caret_bool_v1(found, "ok") or orchestrator_caret_str_v1(found, "agentId") != request.session_id:
+        return Err("caret-session-not-found")
+    val pane = orchestrator_caret_str_v1(found, "paneId")
+    if pane == "" and request.verb != "stop": return Err("caret-session-not-running")
+    if request.verb != "attach": return Ok(("", pane))
+    val status = orchestrator_caret_parse_dict_v1(caret_relay_ask_v1(info, host, "status", "")?)?
+    val worker = orchestrator_caret_str_v1(status, "workerId")
+    if worker == "": return Err("caret-session-reply-invalid")
+    Ok((worker, pane))
+
+pub fn caret_session_relay_v1(runtime_dir: text, host_identity: text,
+        request: CaretSessionRequestV1) -> OrchestratorOwnedReplyV1:
+    if not caret_session_verb_supported_v1(request.verb):
+        return caret_session_refused_v1(request, host_identity, "caret-session-verb-unsupported")
+    val loaded = caret_relay_info_v1(runtime_dir, request.controller_id)
+    if loaded.is_err(): return caret_session_refused_v1(request, host_identity, loaded.unwrap_err())
+    val info = loaded.unwrap()
+    val started_ms = sosix_time_now_monotonic_ms()
+    var worker = ""
+    var pane = ""
+    if ["attach", "input", "output", "stop"].contains(request.verb):
+        match caret_relay_binding_v1(info, host_identity, request):
+            case Ok((found_worker, found_pane)):
+                worker = found_worker
+                pane = found_pane
+            # The reason can be a code that the server sent.
+            case Err(reason): return caret_session_withhold_v1(request, host_identity, info.token, false,
+                caret_session_refused_v1(request, host_identity, reason))
+    val planned = caret_session_call_v1(request, worker, pane)
+    if planned.is_err(): return caret_session_refused_v1(request, host_identity, planned.unwrap_err())
+    val call = planned.unwrap()
+    val read_ms = if call.slow: CARET_RELAY_SLOW_READ_MS_V1 - (sosix_time_now_monotonic_ms() - started_ms) else: CARET_RELAY_READ_MS_V1
+    match orchestrator_caret_link_call_v1(info, host_identity, "gateway", call.action, call.target, call.args, read_ms):
+        case Ok(raw): caret_session_project_v1(request, host_identity, info.token, call.effect, raw)
+        case Err(reason): caret_session_no_answer_v1(request, host_identity,
+            call.effect and not caret_relay_unsent_v1(reason), reason)

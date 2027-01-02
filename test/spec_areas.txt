@@ -45,6 +45,7 @@ test/01_unit/app/llm_caret/workbench/roster_order_spec.spl | large_c
 test/01_unit/app/orchestrator/agent_run_plan_v1_spec.spl | large_d
 test/01_unit/app/orchestrator/caret_launch_plan_probe_deadline_spec.spl | large_c
 test/01_unit/app/orchestrator/caret_orchestrator_stop_drain_workers_spec.spl | large_c
+test/01_unit/app/orchestrator/caret_session_gateway_v1_spec.spl | large_c
 test/01_unit/app/orchestrator/caret_session_protocol_v1_spec.spl | large_c
 test/01_unit/app/orchestrator/caret_worker_controller_identity_spec.spl | large_c
 test/01_unit/app/orchestrator/controller_agent_pane_author_v4_spec.spl | large_d

@@ -52,6 +52,48 @@ Local session commands use the local Caret listener. Remote controller intent
 and terminal attachment have separate authorities.
 
 
+## Caret sessions through the gateway
+
+The gateway action `caret-session` carries one session verb to the `caret-serve`
+of the selected server. It is off until the server's gateway profile
+(`orchestrator-gateway.sdn`, mode 0600) grants it and names the runtime directory:
+
+```sdn
+version: 1
+stateRoot: /home/caret/.local/state/simple/controller
+controllerId: workstation
+serverName: xeon
+allowedActions: [inspect, caret-session]
+caretRuntimeDir: /home/caret/.local/state/simple/caret
+```
+
+Grant it only to a client that may run programs as the server account: `create` passes
+the launch words on and `input` types into a live agent.
+
+Start `caret-serve` with the same `--controller-id`. The directory must have mode
+0700. The request names no path, address or token. The gateway reads the token on
+the server and sends it only to `caret-serve` on 127.0.0.1.
+
+The `source` field of the gateway request is a canonical SDN envelope:
+`{version, requestUid, controllerId, verb, sessionId, expectedGeneration, body}`.
+
+| Verb | `body` | `expectedGeneration` |
+|---|---|---|
+| `create` (empty `sessionId`) | `args`: the words of `/launch` | 0 |
+| `inspect`, `stop` | empty | 0 |
+| `attach` | `clientId`, `cols`, `rows` | compared, from 1 |
+| `take-control` | `clientId`, `leaseId`, `ttlMs` | compared |
+| `input` | `clientId`, `leaseId`, `epoch`, `inputSeq`, `data` | compared |
+| `output`, `detach` | `clientId` | 0 |
+| `release-control` | `clientId`, `epoch` | 0 |
+| `list`, `resume` | empty | refused: `caret-session-verb-unsupported` |
+
+The reply has `ok`, `code`, `hostIdentity` (the profile's `serverName`),
+`sessionId`, `generation`, `state` and `body`. Exit 1 is a refusal. Exit 2 with
+`caret-session-outcome-unconfirmed` means that the verb may have taken effect.
+Do not repeat a `create` after it: each `create` starts another session.
+The client waits 120 s for an answer and the gateway 90 s for a launch.
+
 ## Carbon Mouse-First TUI
 
 The Caret workbench runs a mouse-first TUI using SGR 1006 coordinates
