@@ -2,6 +2,12 @@
 # Disposable unprivileged loopback fixture, no changes to account SSH settings.
 set -eu
 remote=$(realpath "$1")
+scope=${2:-all}
+case "$scope" in
+    all) ;;
+    --shs-only) : "${SHS_BIN:?Pass an absolute path to the hosted SHS executable}" ;;
+    *) echo "Usage: $0 REMOTE [--shs-only]" >&2; exit 2 ;;
+esac
 d=$(mktemp -d "$HOME/.caret-ssh.XXXXXX")
 server=
 cleanup() {
@@ -68,10 +74,19 @@ else:
 PY
 if [ -n "${SHS_BIN:-}" ]; then
     ln -s "$(realpath "$SHS_BIN")" "$d/shs"
-    printf "echo caret-runtime-check\n" > "$d/live.shs"
+    # Verify the provider inside the actual SSH session. A host shell
+    # capable of interpreting echo alone cannot establish SHS coverage.
+    expect_code 0 exec fixture shs --version
+    grep -E '^shs [0-9.]+ [(]SimpleOS Hosted Shell[)]$' "$d/out"
+    printf 'echo caret-runtime-check\nexpr 19 + 23\n' > "$d/live.shs"
     expect_code 0 run fixture "$d/live.shs"
-    grep -qx caret-runtime-check "$d/out"
+    printf 'caret-runtime-check\n42\n' > "$d/live.expected"
+    cmp "$d/live.expected" "$d/out"
+    printf 'exit 31\n' > "$d/status.shs"
+    expect_code 31 run fixture "$d/status.shs"
     unlink "$d/shs"
+    echo 'PASS hosted SHS over SSH'
+    if [ "$scope" = --shs-only ]; then exit 0; fi
 fi
 # A recording provider checks the transport contract independently of SHS.
 script="$d/sample '한글'.shs"
