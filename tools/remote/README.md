@@ -9,6 +9,9 @@ spm install simple-caret-suite --source --install-dir="$HOME/packages"
 cd "$HOME/packages/simple-caret-suite"
 sh tools/remote/build.sh
 ./remote shell lab
+./remote workspace lab demo
+./remote workspaces lab
+./remote reconnect lab demo
 ./remote run lab ./report.shs "one argument"
 ./remote exec lab printf '%s\n' 'one argument'
 ```
@@ -145,3 +148,36 @@ red-to-blue change at the viewer's center pixel over authenticated loopback
 SSH. The second viewer failed. A host process-group stop ended the viewer
 within the three-second test budget and removed the grant. These tests did
 not capture a physical desktop or measure frame rate.
+
+## Persistent terminal workspaces
+
+Use a trusted Linux host with /usr/bin/tmux, a verified OpenSSH alias and
+noninteractive authentication. The workspace commands use a dedicated
+per-user tmux socket named `caret-remote` and start the server with an
+empty configuration. They leave the default tmux server alone.
+
+1. Run `./remote workspace lab demo` from a terminal. It creates a named
+   session. Existing names fail. Use letters, digits, underscores and
+   hyphens, up to 48 characters. Do not start a name with a hyphen.
+2. Use Ctrl+B then % to split into side-by-side panes. Ctrl+B then an
+   arrow key moves between panes. Ctrl+B then d detaches.
+3. Run `./remote workspaces lab` to list sessions when detached or after
+   losing connectivity. SSH keepalives are requested every five seconds
+   with three missed replies allowed. An SSH error leaves session state
+   unknown. The client never replays commands or retries automatically.
+4. Run `./remote reconnect lab demo`. Only the exact session name matches.
+   A missing session is never recreated by reconnect. Check the host and
+   session after reconnecting, especially if another client could have
+   replaced a session under the same name. Exit each shell to end the
+   session. A host restart or login cleanup policy can end sessions.
+
+Run `sh tools/remote/smoke.sh ./remote --workspace-only` with tmux and
+the SSH fixture dependencies above. On Linux x86-64 with OpenSSH 10.2p1
+and tmux 3.6, a private loopback PTY resized from 24×80 to 34×112.
+The remote shell reported 33×112 with one status row. OpenSSH's disconnect
+escape interrupted the connection. A listing found the session, a prefix
+failed to attach, and an exact reconnect recovered a shell variable.
+Detach succeeded. A changed host key blocked a new attachment.
+
+This workflow uses the host's tmux provider. It does not expose a smux
+owner token or establish smux, Caret GUI pane or cross-host coverage.

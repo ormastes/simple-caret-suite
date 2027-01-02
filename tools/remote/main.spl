@@ -95,10 +95,51 @@ fn view_display(argv: [text], grant: text) -> i64:
     command.push(shell_word(grant))
     return rt_process_run_inherit("/bin/bash", command)
 
+# The Linux tmux adapter uses its own per-user socket. Create and
+# reconnect are separate operations. No keystrokes are cached or replayed.
+extern fn isatty(fd: i32) -> i32
+
+fn workspace(base: [text], host: text, mode: text, name: text) -> i64:
+    val interactive = mode != "workspaces"
+    if interactive:
+        if name.len() > 48 or not valid_alias(name) or name.contains("."):
+            return usage()
+        if isatty(0) != 1 or isatty(1) != 1:
+            print "An interactive terminal is required"
+            return 2
+    var cmd: [text] = ["-x", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+    for item in base:
+        cmd.push(item)
+    if interactive:
+        cmd.push("-t")
+    else:
+        cmd.push("-T")
+        cmd.push("-n")
+    cmd.push("--")
+    cmd.push(host)
+    cmd.push("exec /usr/bin/tmux -L caret-remote -f /dev/null")
+    if mode == "workspace":
+        cmd.push("new-session -s")
+        cmd.push(shell_word(name))
+    elif mode == "reconnect":
+        # '=' forces exact targeting. Never fall back to prefix matching.
+        cmd.push("attach-session -t")
+        cmd.push(shell_word("=" + name))
+    else:
+        cmd.push("list-sessions")
+    val status = rt_process_run_inherit("/usr/bin/ssh", cmd)
+    if status == 255 or status < 0:
+        print "Disconnected from {host}. Session state unknown. Check workspaces before reconnecting."
+        return 255
+    return status
+
 fn usage() -> i64:
     print "remote [--config /trusted/ssh_config] shell HOST"
     print "remote [--config /trusted/ssh_config] exec HOST PROGRAM [ARG ...]"
     print "remote [--config /trusted/ssh_config] run HOST SCRIPT [ARG ...]"
+    print "remote [--config /trusted/ssh_config] workspace HOST NAME"
+    print "remote [--config /trusted/ssh_config] workspaces HOST"
+    print "remote [--config /trusted/ssh_config] reconnect HOST NAME"
     print "remote share :DISPLAY_NUMBER"
     print "remote [--config /trusted/ssh_config] view HOST GRANT"
     return 2
@@ -122,6 +163,10 @@ fn main() -> i64:
     val host = args[pos + 1]
     if not valid_alias(host):
         return usage()
+    if (mode == "workspace" or mode == "reconnect") and args.len() == pos + 3:
+        return workspace(argv, host, mode, args[pos + 2])
+    if mode == "workspaces" and args.len() == pos + 2:
+        return workspace(argv, host, mode, "")
     if mode == "shell" and args.len() == pos + 2:
         argv.push("-t")
     elif ((mode == "exec" or mode == "run") and args.len() > pos + 2) or (mode == "view" and args.len() == pos + 3):
