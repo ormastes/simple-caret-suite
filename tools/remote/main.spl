@@ -304,6 +304,91 @@ fn pane_command(mode: text, name: text, item: text) -> text:
     return "set -e; rows=$(" + probe + "); printf '%s\\n' \"$rows\" | tr -d '$@%' | grep -Fxq -- " +
         shell_word(item) + " || exit 3; exec " + mux + " attach-session -t " + shell_word(selected)
 
+extern fn rt_stdin_read_line() -> text?
+extern fn rt_stdout_flush()
+extern fn tcflush(fd: i32, queue: i32) -> i32
+
+# Parse only the six metadata fields emitted by pane_command. Never echo
+# raw host output or use an ordinal as the remote target.
+fn pane_label(row: text) -> text:
+    val fields = row.split(" ")
+    if fields.len() != 6 or not pane_ref_valid(fields[0]):
+        return ""
+    if not fields[1].starts_with("window=") or not fields[2].starts_with("pane=") or not fields[5].starts_with("size="):
+        return ""
+    val win = fields[1].substring(7, fields[1].len())
+    val slot = fields[2].substring(5, fields[2].len())
+    val size = fields[5].substring(5, fields[5].len())
+    val dimensions = size.split("x")
+    if dimensions.len() != 2 or not pixel(win) or not pixel(slot):
+        return ""
+    if not pixel(dimensions[0]) or not pixel(dimensions[1]):
+        return ""
+    if fields[3] != "active_window=0" and fields[3] != "active_window=1":
+        return ""
+    if fields[4] != "active_pane=0" and fields[4] != "active_pane=1":
+        return ""
+    var state = ""
+    if fields[4] == "active_pane=1":
+        state = if fields[3] == "active_window=1": "  [current]" else: "  [window selection]"
+    return "Window {win}  Pane {slot}  {size}{state}"
+
+fn choose_pane(cmd: [text], host: text, name: text) -> (text, i64):
+    while true:
+        val (output, diagnostic, code) = rt_process_run("/usr/bin/ssh", cmd)
+        if code != 0:
+            print "Cannot list panes for {host} / {name}. Check the host and session."
+            if code < 0:
+                return ("", 255)
+            return ("", code)
+        val rows = output.trim().split("\n")
+        if rows.len() > 512:
+            print "Too many panes for the picker. Use panes instead."
+            return ("", 3)
+        var labels: [text] = []
+        var refs: [text] = []
+        for row in rows:
+            val label = pane_label(row)
+            if label == "":
+                print "Invalid pane listing. No pane selected."
+                return ("", 3)
+            labels.push(label)
+            refs.push(row.split(" ")[0])
+        var start = 0
+        var refresh = false
+        while not refresh:
+            val end_row = if start + 9 < rows.len(): start + 9 else: rows.len()
+            val first = start + 1
+            val total = rows.len()
+            print "\n{host} / {name}   panes {first}-{end_row} of {total}"
+            var i = start
+            while i < end_row:
+                val ordinal = i - start + 1
+                val label = labels[i]
+                print "  {ordinal}  {label}"
+                i = i + 1
+            print "Choose number   n next   p previous   r refresh   q quit"
+            rt_stdout_flush()
+            val choice = rt_stdin_read_line() ?? "q"
+            if choice == "q":
+                return ("", 0)
+            if choice == "r":
+                refresh = true
+            elif choice == "n" and end_row < rows.len():
+                start = end_row
+            elif choice == "p" and start > 0:
+                start = start - 9
+            elif choice.len() == 1 and pixel(choice) and choice != "0":
+                val index = start + (int(choice) ?? 0) - 1
+                if index >= start and index < end_row:
+                    # Do not forward pasted lines from the picker into a shell.
+                    if tcflush(0, 0) != 0:
+                        return ("", 2)
+                    return (refs[index], 0)
+            else:
+                print "Use a displayed number or menu key."
+    return ("", 3)
+
 fn workspace(base: [text], host: text, mode: text, name: text, item: text) -> i64:
     val interactive = mode == "workspace" or mode == "reconnect" or mode == "pane"
     if mode != "workspaces":
@@ -313,7 +398,7 @@ fn workspace(base: [text], host: text, mode: text, name: text, item: text) -> i6
         return usage()
     if mode == "split" and item != "right" and item != "below":
         return usage()
-    if interactive:
+    if interactive or mode == "pick":
         if isatty(0) != 1 or isatty(1) != 1:
             print "An interactive terminal is required"
             return 2
@@ -327,14 +412,24 @@ fn workspace(base: [text], host: text, mode: text, name: text, item: text) -> i6
         cmd.push("-n")
     cmd.push("--")
     cmd.push(host)
-    if mode == "panes" or mode == "pane" or mode == "split":
-        val operation = pane_command(mode, name, item)
+    if mode == "panes" or mode == "pane" or mode == "split" or mode == "pick":
+        val op = if mode == "pick": "panes" else: mode
+        val operation = pane_command(op, name, item)
         if mode == "pane":
             cmd.push(operation)
         else:
             # Remove tmux's shell metacharacter prefixes in displayed IDs.
             val render = "set -e; rows=$(" + operation + "); printf '%s\\n' \"$rows\" | tr -d '$@%'"
             cmd.push("sh -c")
+            if mode == "pick":
+                cmd.push(shell_word(render + " | head -n 513"))
+                val (chosen, selection_status) = choose_pane(cmd, host, name)
+                if selection_status != 0 or chosen == "":
+                    return selection_status
+                val result = workspace(base, host, "pane", name, chosen)
+                if result == 3:
+                    print "Selection is stale. Reopen the picker."
+                return result
             cmd.push(shell_word(render))
     else:
         cmd.push("exec /usr/bin/tmux -L caret-remote -f /dev/null")
@@ -361,6 +456,7 @@ fn usage() -> i64:
     print "remote [--config /trusted/ssh_config] workspaces HOST"
     print "remote [--config /trusted/ssh_config] reconnect HOST NAME"
     print "remote [--config /trusted/ssh_config] panes HOST NAME"
+    print "remote [--config /trusted/ssh_config] pick HOST NAME"
     print "remote [--config /trusted/ssh_config] split HOST NAME right|below"
     print "remote [--config /trusted/ssh_config] pane HOST NAME PANE_REF"
     print "remote grant-pointer :DISPLAY_NUMBER VIEW_GRANT move|click"
@@ -409,7 +505,7 @@ fn main() -> i64:
         return request_input(argv, host, args[pos + 2], "request", "key", "key")
     if (mode == "pane" or mode == "split") and args.len() == pos + 4:
         return workspace(argv, host, mode, args[pos + 2], args[pos + 3])
-    if (mode == "workspace" or mode == "reconnect" or mode == "panes") and args.len() == pos + 3:
+    if (mode == "workspace" or mode == "reconnect" or mode == "panes" or mode == "pick") and args.len() == pos + 3:
         return workspace(argv, host, mode, args[pos + 2], "")
     if mode == "workspaces" and args.len() == pos + 2:
         return workspace(argv, host, mode, "", "")

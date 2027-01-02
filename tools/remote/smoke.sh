@@ -5,9 +5,9 @@ remote=$(realpath "$1")
 scope=${2:-all}
 case "$scope" in
     all) ;;
-    --view-only|--workspace-only|--panes-only|--pointer-only|--drag-only|--key-only|--motion-only) ;;
+    --view-only|--workspace-only|--panes-only|--picker-only|--pointer-only|--drag-only|--key-only|--motion-only) ;;
     --shs-only) : "${SHS_BIN:?Pass an absolute path to the hosted SHS executable}" ;;
-    *) echo "Usage: $0 REMOTE [--shs-only|--view-only|--workspace-only|--panes-only|--pointer-only|--drag-only|--key-only|--motion-only]" >&2; exit 2 ;;
+    *) echo "Usage: $0 REMOTE [--shs-only|--view-only|--workspace-only|--panes-only|--picker-only|--pointer-only|--drag-only|--key-only|--motion-only]" >&2; exit 2 ;;
 esac
 d=$(mktemp -d "$HOME/.caret-ssh.XXXXXX")
 server=
@@ -77,7 +77,7 @@ if [ "$scope" = --pointer-only ] || [ "$scope" = --drag-only ] || [ "$scope" = -
     sh "$(dirname "$0")/pointer-smoke.sh" "$remote" "$d" "$scope"
     exit 0
 fi
-if [ "$scope" = --workspace-only ] || [ "$scope" = --panes-only ]; then
+if [ "$scope" = --workspace-only ] || [ "$scope" = --panes-only ] || [ "$scope" = --picker-only ]; then
     python3 "$(dirname "$0")/workspace-smoke.py" "$remote" "$d" "$scope"
     exit 0
 fi
