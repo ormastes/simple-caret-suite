@@ -208,7 +208,7 @@ the live SSH stream. Losing the reader lock blocks dispatch. SSH loss
 detection can take time. A click already accepted can finish after
 revocation so the button can be released. If the connection fails before
 acknowledgement, inspect the result locally before issuing another grant.
-No keyboard, open-ended button hold, persistent permission or retry is
+No open-ended button hold, persistent permission or automatic retry is
 provided.
 
 Run `sh tools/remote/smoke.sh ./remote --pointer-only` with xev and the
@@ -241,3 +241,37 @@ and end in X11 events, grant contention, replay and cancellation. It also
 pauses the test provider after a real XTest press, ends the SSH viewer,
 and verifies button release and unchanged pointer position at the start.
 The test uses private Xvfb displays exclusively.
+
+### Host-confirmed navigation key
+
+The host can authorize one Left, Right, Up or Down arrow on a selected,
+unfocused X11 window. This mode requires a live SSH viewer, an attended
+host terminal, xprop and xwininfo in addition to the pointer prerequisites.
+Use trusted desktops and applications only. Do not select a login prompt,
+a password dialog, a terminal with sensitive data, or a window where an
+arrow could trigger an unsafe operation.
+
+1. On the host run `xwininfo -int`, select the intended application window
+   and note its decimal window ID. Return focus to your terminal.
+2. Run `./remote grant-key :0 VIEW_GRANT WINDOW_ID Right`, substituting
+   your display, current view grant and window ID. Give the new one-use
+   token to your trusted viewer. The host chooses both the target and key.
+3. The viewer requests the action with `./remote key lab KEY_GRANT`.
+4. Check the key, target ID and current window on the host. Type the exact
+   confirmation shown on the host within 15 seconds to send one press
+   and release. A wrong answer or Ctrl+C cancels it. The 30-second total
+   grant deadline still applies.
+
+The viewer cannot supply text, modifiers, key names or key sequences.
+The host checks the live view lock and a temporary window property again
+after confirmation. These checks help detect stale targets. They do not
+protect against a malicious peer with control of the same X11 session
+or account. Losing the viewer before confirmation blocks dispatch once
+detected. An already accepted event may finish. Applications may ignore
+synthetic events, so success confirms provider execution only.
+
+`sh tools/remote/smoke.sh ./remote --key-only` uses two private Xvfb
+displays and an xev test window. Linux x86-64 loopback tests observed
+one directed synthetic Right press and release and rejected a wrong
+confirmation, changed target marker, repeated request and loss of the
+viewer during confirmation. No physical desktop was used.
