@@ -57,6 +57,7 @@ pub fn scv_gateway_queue_status_fields_v1(queue: ScvGatewayPublishQueueV1,
                 if age > oldest_age: oldest_age = age
         jobs.push(SdnValue.Dict({"job_key": SdnValue.String(job.key), "request_id": SdnValue.String(job.request_id),
             "topic_ref": SdnValue.String(job.topic_ref), "content_sha256": SdnValue.String(job.content_sha256),
+            "candidate_oid": SdnValue.String(job.candidate_oid), "expected_base_head": SdnValue.String(job.expected_base_head),
             "state": SdnValue.String(job.state), "attempts": SdnValue.Int(job.attempts),
             "admitted_at": (if job.admitted_at < 0: SdnValue.Null else: SdnValue.Int(job.admitted_at)), "not_before": SdnValue.Int(job.not_before),
             "lease_until": SdnValue.Int(job.lease_until), "last_reason": SdnValue.String(job.last_reason)}))
