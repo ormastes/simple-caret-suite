@@ -67,6 +67,9 @@ allowedActions: [inspect, caret-session]
 caretRuntimeDir: /home/caret/.local/state/simple/caret
 ```
 
+Grant it only to a client that may run programs as the server account: `create` passes
+the launch words on and `input` types into a live agent.
+
 Start `caret-serve` with the same `--controller-id`. The directory must have mode
 0700. The request names no path, address or token. The gateway reads the token on
 the server and sends it only to `caret-serve` on 127.0.0.1.
