@@ -1,0 +1,57 @@
+# @req REQ-SCV-GATEWAY-READ-ERRORS-001
+# @cover src/app/scv/gateway_commands_v1.spl 20%
+"""
+# `scv gateway read` failure statuses without a gateway
+
+An operator must be able to tell a bad address, a missing token and an
+unreachable gateway apart. No server runs here. The statuses that need one are
+in `test/03_system/app/scv/feature/scv_gateway_read_acceptance_spec.spl`.
+"""
+use std.spec.*
+use app.scv.gateway_commands_v1.{scv_gateway_command_v1, ScvGatewayCommandResultV1}
+use std.io_runtime.{env_set, env_remove_process}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.nogc_sync_mut.io.tcp.{TcpListener}
+
+val TOKEN_ENV: text = "SCV_READ_CLI_SPEC_TOKEN"
+
+fn read_capabilities(endpoint: text) -> ScvGatewayCommandResultV1:
+    scv_gateway_command_v1(["read", "--endpoint", endpoint, "--repository", "source",
+        "--method", "capabilities", "--id", "read-1", "--token-env", TOKEN_ENV, "--development-loopback"])
+
+fn closed_port() -> text:
+    var listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val port = listener.local_addr().unwrap().split(":")[1]
+    val closed = listener.close()
+    port
+
+describe "scv gateway read failure statuses":
+    it "reports an endpoint refused before the token is read":
+        val removed = env_remove_process(TOKEN_ENV)
+        val result = read_capabilities("http://127.0.0.1:8877/other")
+        expect(result.exit_code).to_equal(1)
+        expect(result.output).to_contain("status: request_refused")
+
+    it "reports an unset token":
+        val removed = env_remove_process(TOKEN_ENV)
+        val result = read_capabilities("http://127.0.0.1:8877/scv/v1")
+        expect(result.exit_code).to_equal(1)
+        expect(result.output).to_contain("status: credential_unavailable")
+
+    it "reports a token that is not header safe without printing it":
+        val stored = env_set(TOKEN_ENV, "not a header safe token, with some spaces")
+        val result = read_capabilities("http://127.0.0.1:8877/scv/v1")
+        val removed = env_remove_process(TOKEN_ENV)
+        expect(result.exit_code).to_equal(1)
+        expect(result.output).to_contain("status: credential_unavailable")
+        expect(result.output.contains("header safe token")).to_equal(false)
+
+    it "reports an unreachable gateway without printing the token":
+        val token = random_hex(32) ?? ""
+        expect(token.len()).to_equal(64)
+        val stored = env_set(TOKEN_ENV, token)
+        val result = read_capabilities("http://127.0.0.1:" + closed_port() + "/scv/v1")
+        val removed = env_remove_process(TOKEN_ENV)
+        expect(result.exit_code).to_equal(1)
+        expect(result.output).to_contain("status: gateway_unreachable")
+        expect(result.output.contains(token)).to_equal(false)

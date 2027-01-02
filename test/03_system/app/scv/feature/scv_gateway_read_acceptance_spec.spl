@@ -1,0 +1,163 @@
+# @req REQ-SCV-GATEWAY-READ-ERRORS-001
+# @cover src/app/scv/gateway_client_v1.spl 80%
+# @cover src/app/scv/gateway_commands_v1.spl 20%
+# @manual_section Read gateway: what the client accepts and refuses
+"""
+# SCV read gateway acceptance (FIXTURE evidence)
+
+Runs `scv gateway read` against a separate loopback server process.
+
+**What is real:** the client command, TCP, HTTP, authentication, request
+decoding, dispatch and the Git object ID check.
+
+**What is a fixture:** the server entry point and its backend
+(`test/fixtures/scv/gateway_read_fixture_server.spl`). It reads no GitHub data.
+A pass is therefore no evidence for `gateway serve` startup, `gh`, GitHub, TLS
+or a read between two hosts. The bearer token is random for each run.
+
+Run with `SIMPLE_BINARY=<path to simple>`.
+"""
+use std.spec.*
+use app.scv.gateway_commands_v1.{scv_gateway_command_v1, ScvGatewayCommandResultV1}
+use std.io_runtime.{env_get, env_set, env_remove_process, thread_sleep, time_now_monotonic_ms}
+use std.nogc_sync_mut.io.crypto_sffi.{random_hex}
+use std.nogc_sync_mut.io.env_ops.{host_os}
+use std.nogc_sync_mut.io.tcp.{TcpListener, TcpStream}
+use std.nogc_sync_mut.io.process_ops.{process_spawn_async, process_kill, process_is_running}
+
+val TOKEN_ENV: text = "SCV_READ_ACCEPTANCE_TOKEN"
+val WRONG_ENV: text = "SCV_READ_ACCEPTANCE_WRONG_TOKEN"
+# Object IDs the fixture server knows; see the constants there.
+val GOOD_OID: text = "ae5d7476257130a0c0360ea80423718e2e45a077"
+val CORRUPT_BACKEND_OID: text = "1111111111111111111111111111111111111111"
+val DISHONEST_OID: text = "2222222222222222222222222222222222222222"
+val GARBLED_OID: text = "3333333333333333333333333333333333333333"
+val UNKNOWN_OID: text = "4444444444444444444444444444444444444444"
+
+struct FixtureServer:
+    pid: i64
+    port: i64
+    token: text
+    ready: bool
+
+fn blocked() -> text:
+    if host_os() == "windows": "BLOCKED: the fixture server is qualified on POSIX hosts only" else: ""
+
+fn free_port() -> i64:
+    var listener = TcpListener.bind("127.0.0.1:0").unwrap()
+    val port = listener.local_addr().unwrap().split(":")[1].to_i64() ?? -1
+    val closed = listener.close()
+    port
+
+fn listening(port: i64) -> bool:
+    match TcpStream.connect("127.0.0.1:{port}"):
+        case Ok(stream):
+            var open = stream
+            val closed = open.close()
+            true
+        case Err(_): false
+
+fn start_server() -> FixtureServer:
+    val token = random_hex(32) ?? ""
+    val stored = env_set(TOKEN_ENV, token)
+    val wrong = env_set(WRONG_ENV, random_hex(32) ?? "")
+    val port = free_port()
+    val binary = env_get("SIMPLE_BINARY") ?? "bin/local/simple"
+    val pid = process_spawn_async(binary, ["run", "test/fixtures/scv/gateway_read_fixture_server.spl", "{port}", TOKEN_ENV])
+    val deadline = time_now_monotonic_ms() + 120000
+    var ready = false
+    while not ready and pid > 0 and time_now_monotonic_ms() < deadline and process_is_running(pid):
+        ready = listening(port)
+        if not ready: thread_sleep(200)
+    FixtureServer(pid: pid, port: port, token: token, ready: ready)
+
+# Stops exactly the process that start_server started. True if its port is free again.
+fn stop_server(server: FixtureServer) -> bool:
+    if server.pid <= 0: return false
+    val killed = process_kill(server.pid)
+    val removed = env_remove_process(TOKEN_ENV)
+    val removed_wrong = env_remove_process(WRONG_ENV)
+    not process_is_running(server.pid) and not listening(server.port)
+
+fn read(server: FixtureServer, repository: text, token_env: text, method: text, selector: text) -> ScvGatewayCommandResultV1:
+    var args = ["read", "--endpoint", "http://127.0.0.1:{server.port}/scv/v1", "--repository", repository,
+        "--method", method, "--id", "read-1", "--token-env", token_env, "--development-loopback"]
+    if selector != "": args = args + ["--selector", selector]
+    scv_gateway_command_v1(args)
+
+# The raw HTTP status line, which the client does not show. "" if there is none: a
+# failure here must not keep the example from stopping its server.
+fn wire_status(server: FixtureServer, token: text, repository: text) -> text:
+    val body = "version: 1\nid: \"read-1\"\nrepository: \"{repository}\"\nmethod: \"capabilities\"\nref_or_oid: \"\"\n"
+    var stream = match TcpStream.connect("127.0.0.1:{server.port}"):
+        case Ok(value): value
+        case Err(_): return ""
+    val bounded = stream.set_read_timeout(Some(10000))
+    val sent = stream.write_text("POST /scv/v1 HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/sdn\r\nConnection: close\r\nContent-Length: {body.len()}\r\n\r\n{body}")
+    val reply = stream.read_text() ?? ""
+    val closed = stream.close()
+    reply.split("\r\n")[0]
+
+describe "scv gateway read against a loopback fixture server":
+    it "returns capabilities and a verified blob":
+        if blocked() != "":
+            pending(blocked())
+            return
+        val server = start_server()
+        val capabilities = read(server, "source", TOKEN_ENV, "capabilities", "")
+        val blob = read(server, "source", TOKEN_ENV, "read_blob", GOOD_OID)
+        val stopped = stop_server(server)
+        expect(server.ready).to_equal(true)
+        expect(capabilities.exit_code).to_equal(0)
+        expect(capabilities.output).to_contain("status: ok")
+        expect(capabilities.output).to_contain("publication: not_publication")
+        expect(blob.exit_code).to_equal(0)
+        expect(blob.output).to_contain("oid: " + GOOD_OID)
+        expect(blob.output).to_contain("payload: \"00ff0d0a80\"")
+        expect((capabilities.output + blob.output).contains(server.token)).to_equal(false)
+        expect(stopped).to_equal(true)
+
+    it "refuses a wrong token and a wrong repository":
+        if blocked() != "":
+            pending(blocked())
+            return
+        val server = start_server()
+        val wrong_value = env_get(WRONG_ENV) ?? ""
+        val wrong_token = read(server, "source", WRONG_ENV, "capabilities", "")
+        val wrong_repository = read(server, "elsewhere", TOKEN_ENV, "capabilities", "")
+        val token_status = wire_status(server, wrong_value, "source")
+        val repository_status = wire_status(server, server.token, "elsewhere")
+        val stopped = stop_server(server)
+        expect(server.ready).to_equal(true)
+        expect(wrong_token.exit_code).to_equal(1)
+        expect(wrong_token.output).to_contain("status: exchange_failed")
+        expect(wrong_token.output.contains(wrong_value)).to_equal(false)
+        expect(token_status).to_contain(" 401 ")
+        expect(wrong_repository.exit_code).to_equal(1)
+        expect(wrong_repository.output).to_contain("status: exchange_failed")
+        expect(wrong_repository.output.contains(server.token)).to_equal(false)
+        expect(repository_status).to_contain(" 400 ")
+        expect(stopped).to_equal(true)
+
+    it "never admits blob bytes that do not match the requested object ID":
+        if blocked() != "":
+            pending(blocked())
+            return
+        val server = start_server()
+        val dishonest = read(server, "source", TOKEN_ENV, "read_blob", DISHONEST_OID)
+        val garbled = read(server, "source", TOKEN_ENV, "read_blob", GARBLED_OID)
+        val corrupt_backend = read(server, "source", TOKEN_ENV, "read_blob", CORRUPT_BACKEND_OID)
+        val unknown = read(server, "source", TOKEN_ENV, "read_blob", UNKNOWN_OID)
+        val stopped = stop_server(server)
+        expect(server.ready).to_equal(true)
+        expect(dishonest.exit_code).to_equal(1)
+        expect(dishonest.output).to_contain("status: blob_oid_mismatch")
+        expect(dishonest.output.contains("0102")).to_equal(false)
+        expect(garbled.exit_code).to_equal(1)
+        expect(garbled.output).to_contain("status: response_invalid")
+        expect(garbled.output.contains("server-internal-detail")).to_equal(false)
+        expect(corrupt_backend.exit_code).to_equal(1)
+        expect(corrupt_backend.output).to_contain("gateway_provider_result_rejected")
+        expect(unknown.exit_code).to_equal(1)
+        expect(unknown.output).to_contain("status: not_found")
+        expect(stopped).to_equal(true)
