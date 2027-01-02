@@ -247,6 +247,7 @@ describe "DevHub, Identity, Project Apps, SCV, Orchestrator, Files & Mail Integr
         expect(out).to_contain("cap_retry=true") # oracle: identical retry of req-1 at 64/64 queue capacity returns Ok
         expect(out).to_contain("cap_err=SCV_QUEUE_AT_CAPACITY") # oracle: 65th distinct request req-65 fails with SCV_QUEUE_AT_CAPACITY
         expect(out).to_contain("orch_stale=STALE_CONTROLLER_GENERATION") # oracle: stale controller rejected
+        expect(out).to_contain("op=simulated;") # oracle: no provider is connected, so no operation is reported as applied
         expect(out).to_contain("ci=executed/skipped_already_completed") # oracle: interrupted CI DAG replay skips completed job
         expect(out).to_contain("del=RETENTION_REFERENCED_BY_EVIDENCE") # oracle: retained evidence blocks file purge
         expect(out).to_contain("dl=SHARE_TICKET_REVOKED_OR_EXPIRED") # oracle: revoked share ticket blocks download

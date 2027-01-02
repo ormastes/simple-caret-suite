@@ -242,7 +242,7 @@ describe "Simple Developer Server End-to-End Qualification":
         expect(out).to_contain("inv_rev=1") # oracle: managed component invocation commits revision 1
         expect(out).to_contain("wiki_rev=2") # oracle: wiki base-revision edit advances to 2
         expect(out).to_contain("fail_state=failed") # oracle: failing SSpec observed before fix
-        expect(out).to_contain("orch=applied") # oracle: orchestrator applies exact reviewed plan digest
+        expect(out).to_contain("orch=simulated") # oracle: the exact reviewed plan digest is accepted, and no container is claimed
         expect(out).to_contain("scv=published:writes=1") # oracle: worker restart after remote write produces exactly 1 topic
         expect(out).to_contain("closed=closed_verified") # oracle: defect closes with reproducer, fix, and test ID
         expect(out).to_contain("pass_state=verified") # oracle: Caret trace transitions to verified after fix

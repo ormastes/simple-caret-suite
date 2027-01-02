@@ -46,7 +46,7 @@ exec captures:
 - paths=META-SPK/service_manifest.sdn|META-SPK/cli_manifest.sdn|META-SPK/composition.sdn;web=SPK_SHAPE_MUST_NOT_BE_WEB_SWA;sha_len=64;sha_eq=true;ext=spk
 - miss=SPK_DESCRIPTOR_MISSING;conf=SPK_CONFLICTING_DESCRIPTORS;dotdot=SPK_PATH_TRAVERSAL;bs=SPK_PATH_TRAVERSAL;pct=SPK_PATH_TRAVERSAL
 - health=200:true;caps=200:true;empty=403:CALLER_NOT_PERMITTED;mallory=403:CALLER_NOT_PERMITTED;iss_404=404:ISSUE_NOT_FOUND;wiki_stale=409:WIKI_BASE_REVISION_CONFLICT;wiki_nested=200:true:200:true;wiki_acl=403:WIKI_ACCESS_DENIED;esc_rt=200:true
-- trace=200:true;upload=200:true;chat_ok=200:true;chat_rev=403:MEMBERSHIP_REVOKED;mtg=200:true;deliv=200:true;plan=200:true;sse=200:true:true
+- trace=200:true;upload=200:true;chat_ok=200:true;chat_rev=403:MEMBERSHIP_REVOKED;mtg=200:true;deliv=200:true;plan=200:true:true;sse=200:true:true;sse_state=true:false:false
 ```
 
 ## Verification and Troubleshooting

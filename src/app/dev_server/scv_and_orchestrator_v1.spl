@@ -145,8 +145,9 @@ pub struct OrchestratorOperationV1:
     plan_id: text
     workload_id: text
     controller_generation: i64
+    # "simulated": this service has no container provider. Applying a plan only
+    # records its desired image; nothing is reserved, dispatched or started.
     state: text
-    real_container_id: text
     cursor: i64
     events: [text]
 
@@ -207,12 +208,10 @@ pub class OrchestratorControlServiceV1:
         self.workloads[plan.workload_id] = plan.desired_image_digest
         val op_id = "op-{self.next_seq}"
         self.next_seq = self.next_seq + 1
-        val container_id = "ctr-" + sha256_text(op_id + ":" + plan.workload_id).slice(0, 12)
         val op = OrchestratorOperationV1(
             operation_id: op_id, plan_id: plan_id, workload_id: plan.workload_id,
-            controller_generation: self.controller_generation, state: "applied",
-            real_container_id: container_id, cursor: 2,
-            events: ["reserved_capacity", "dispatched_signed_grant:" + container_id]
+            controller_generation: self.controller_generation, state: "simulated",
+            cursor: 2, events: ["desired_image_recorded", "no_container_provider_connected"]
         )
         self.operations[op_id] = op
         self.apply_dedup[dedup_key] = op_id
