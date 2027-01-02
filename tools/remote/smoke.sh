@@ -5,9 +5,9 @@ remote=$(realpath "$1")
 scope=${2:-all}
 case "$scope" in
     all) ;;
-    --view-only) ;;
+    --view-only|--workspace-only) ;;
     --shs-only) : "${SHS_BIN:?Pass an absolute path to the hosted SHS executable}" ;;
-    *) echo "Usage: $0 REMOTE [--shs-only|--view-only]" >&2; exit 2 ;;
+    *) echo "Usage: $0 REMOTE [--shs-only|--view-only|--workspace-only]" >&2; exit 2 ;;
 esac
 d=$(mktemp -d "$HOME/.caret-ssh.XXXXXX")
 server=
@@ -30,7 +30,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 AllowUsers $(id -un)
 DisableForwarding yes
-SetEnv PATH=$d:/usr/bin:/bin
+SetEnv PATH=$d:/usr/bin:/bin TMUX_TMPDIR=$d
 SERVER
 cat > "$d/client.conf" <<CLIENT
 Host fixture
@@ -73,6 +73,10 @@ for i in range(50):
 else:
     sys.exit("sshd did not start")
 PY
+if [ "$scope" = --workspace-only ]; then
+    python3 "$(dirname "$0")/workspace-smoke.py" "$remote" "$d"
+    exit 0
+fi
 if [ "$scope" = --view-only ]; then
     sh "$(dirname "$0")/view-smoke.sh" "$remote" "$d"
     exit 0
