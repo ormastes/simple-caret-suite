@@ -181,3 +181,39 @@ Detach succeeded. A changed host key blocked a new attachment.
 
 This workflow uses the host's tmux provider. It does not expose a smux
 owner token or establish smux, Caret GUI pane or cross-host coverage.
+
+## Grant one pointer action
+
+The viewer remains read-only. The host can separately approve one move or
+one left click on a trusted local X11 display. Use the same current CLI on
+both ends, with Bash, util-linux flock and xdotool installed on the host.
+Use a trusted account. Someone with SSH shell access to that account may
+already have wider privileges. These grants limit the Caret action channel.
+
+1. Start a share and connect the viewer as above. From another terminal on
+   that same display, run `./remote grant-pointer :0 VIEW_GRANT move`.
+   Replace :0 with the display being shared. Choose `click` only if you
+   approve a single left click anywhere on that display.
+2. Send the **new** token privately to the intended viewer. The original
+   view token cannot authorize input. Press Ctrl+C in the grant terminal
+   to revoke the pending action. An unused grant expires after 30 seconds.
+3. From the viewer, run `./remote point lab POINTER_GRANT 120 80`.
+   Coordinates are absolute host pixels measured from the upper-left of
+   the display. For a click, the pointer moves there before button 1 fires.
+   Grant text may appear in shell history and process listings.
+
+A private FIFO pair carries a single coordinate request and its result.
+The host checks the display, geometry, bounds and the reader lock held by
+the live SSH stream. Losing the reader lock blocks dispatch. SSH loss
+detection can take time. A click already accepted can finish after
+revocation so the button can be released. If the connection fails before
+acknowledgement, inspect the result locally before issuing another grant.
+No keyboard, dragging, persistent input permission or automatic retry is
+provided.
+
+Run `sh tools/remote/smoke.sh ./remote --pointer-only` with xev and the
+Xvfb fixture dependencies. Linux x86-64 loopback testing on two private
+320×200 displays observed the requested movement and both button events.
+The test rejected a view token, a reused grant, an off-screen coordinate,
+a revoked grant and a request after the viewer disconnected. This evidence
+does not cover a physical desktop, other operating systems or WAN timing.
