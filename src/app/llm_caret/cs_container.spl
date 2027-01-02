@@ -25,6 +25,7 @@ use std.nogc_sync_mut.container_session.podman_session_v1.{PodmanMountV1,
     PodmanSessionSpecV1, podman_session_run_argv_v1, podman_session_reap_v1,
     podman_session_reap_owner_v1, podman_session_host_runner_v1, podman_session_exists_v1,
     podman_session_reap_instance_v1, podman_session_token_valid_v1, podman_session_path_valid_v1}
+use std.common.build_manager.contracts.builder_digest_valid_v1
 use std.common.crypto.sha256.sha256_text
 use std.io_runtime.{getpid, time_now_unix_micros}
 
@@ -220,6 +221,19 @@ fn cs_container_argv(session: text, agent_id: text, exe: text, agent_args: [text
         instance: instance)
     podman_session_run_argv_v1(spec)
 
+# The manual fixture runs the packaged CLI in a Linux guest. No host SDK,
+# workspace, subscription environment or credentials enter this container.
+pub const CS_MANUAL_CLI_V1 = "/usr/local/bin/simple-dev-manual"
+pub fn cs_manual_cli_argv_v1(session: text, agent_id: text, image: text, instance: text) -> Result<[text], text>:
+    if not image.starts_with("sha256:") or not builder_digest_valid_v1(image.substring(7, image.byte_len())):
+        return Err("codex-manual requires an item 2 image config ID")
+    val spec = PodmanSessionSpecV1(name: cs_container_name(session, agent_id),
+        owner: cs_container_owner(session), instance: instance, image: image,
+        command: [CS_MANUAL_CLI_V1], network: "none", tty: true, keep_id: true,
+        workdir: "/tmp", env: ["HOME=/tmp", "TERM=xterm-256color"])
+    val argv = podman_session_run_argv_v1(spec)?
+    Ok(argv.slice(0, 2) + ["--pull=never", "--http-proxy=false"] + argv.slice(2, argv.len()))
+
 # True when this roster spec text was launched with --container.
 fn cs_container_spec_is_container(spec_text: text) -> bool:
     var words: [text] = []
@@ -280,6 +294,7 @@ fn cs_container_real_path(path: text) -> text:
 
 export CsContainerRequest
 export cs_container_request, cs_container_owner, cs_container_name, cs_container_argv
+export CS_MANUAL_CLI_V1, cs_manual_cli_argv_v1
 export cs_container_spec_is_container, cs_container_reap, cs_container_reap_recorded, cs_container_reap_session
 export cs_container_real_path, cs_container_present, cs_container_instance
 export cs_container_mark_launched, cs_container_launched, cs_container_forget

@@ -1,0 +1,11 @@
+# Build in an isolated context containing a relocated Linux Simple SDK (sdk/)
+# and a self-contained Linux Codex executable (codex), both for the target CPU.
+# This is the existing Caret glibc/git userland from caret_agent.Containerfile.
+FROM localhost/simple-caret-agent:1
+COPY sdk/ /opt/simple/
+COPY codex /opt/codex/bin/codex
+COPY simple-dev-manual /usr/local/bin/simple-dev-manual
+ENV PATH=/opt/simple/bin:/opt/codex/bin:/usr/local/bin:/usr/bin:/bin
+RUN simple --version && git --version && codex --version && command -v stty
+WORKDIR /tmp
+CMD ["/usr/local/bin/simple-dev-manual"]

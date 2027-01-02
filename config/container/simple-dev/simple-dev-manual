@@ -1,0 +1,60 @@
+#!/bin/sh
+# The image starts this process on the worker's attached TTY.
+set +x
+set +a
+set -eu
+[ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] || {
+    echo 'Manual input requires an attached terminal and zero arguments.' >&2
+    exit 2
+}
+mode=$(stty -g)
+session_home=
+cleanup() {
+    stty "$mode" 2>/dev/null || :
+    if [ -n "$session_home" ]; then rm -rf -- "$session_home"; fi
+}
+trap cleanup EXIT
+trap 'exit 2' HUP INT TERM
+stty -echo
+printf 'Enter API for manual input or the public fixture token DEMO-ONLY to open Codex: ' >&2
+IFS= read -r response || exit 2
+printf '\n' >&2
+case $response in
+    API)
+        session_home=$(mktemp -d)
+        export CODEX_HOME="$session_home"
+        if ! usage=$(codex login --help </dev/null 2>/dev/null) ||
+                ! printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*--with-api-key([[:space:]]|$)'; then
+            echo 'This Codex does not advertise API input on stdin.' >&2
+            exit 2
+        fi
+        printf 'Manual API input (hidden): ' >&2
+        # Keep the line local to this shell, even if its caller exported that name.
+        unset manual_line
+        IFS= read -r manual_line || exit 2
+        printf '\n' >&2
+        case $manual_line in '') exit 2 ;; esac
+        if ! codex login --with-api-key >/dev/null 2>&1 <<LOGIN_INPUT
+$manual_line
+LOGIN_INPUT
+        then
+            echo 'Codex declined the manual login.' >&2
+            exit 1
+        fi
+        unset manual_line
+        stty "$mode"
+        codex
+        exit $?
+        ;;
+    DEMO-ONLY) ;;
+    *) echo 'Fixture input rejected.' >&2; exit 2 ;;
+esac
+stty "$mode"
+trap - EXIT HUP INT TERM
+unset response
+export SIMPLE_FIXTURE_API_KEY=DEMO-ONLY
+exec codex -c 'model_provider="manual"' \
+    -c 'model_providers.manual.name="Local manual fixture"' \
+    -c 'model_providers.manual.base_url="http://127.0.0.1:1/v1"' \
+    -c 'model_providers.manual.env_key="SIMPLE_FIXTURE_API_KEY"' \
+    -c 'model_providers.manual.wire_api="responses"'
